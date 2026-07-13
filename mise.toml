@@ -1,0 +1,56 @@
+[settings]
+lockfile = true
+lockfile_platforms = ["macos-arm64"]
+locked = true
+
+[tools]
+go = "1.26.4"
+actionlint = "latest"
+zizmor = "latest"
+golangci-lint = "latest"
+goreleaser = "latest"
+
+[shell_alias]
+"work:local" = "go run ."
+
+[tasks.test]
+description = "Run Go tests"
+run = "go test ./..."
+
+[tasks.lint]
+description = "Run Go and GitHub Actions linters"
+run = [
+  "golangci-lint run",
+  "actionlint .github/workflows/*.yml",
+  "zizmor --pedantic --no-ignores .github/workflows",
+]
+
+[tasks.build]
+description = "Build work"
+run = "go build -o ./dist/work ."
+
+[tasks.completions]
+description = "Generate shell completions"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+go build -o ./dist/work .
+mkdir -p ./dist/completions
+./dist/work completion bash > ./dist/completions/work.bash
+./dist/work completion zsh > ./dist/completions/_work
+./dist/work completion fish > ./dist/completions/work.fish
+'''
+
+[tasks.man]
+description = "Generate man pages"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+go build -o ./dist/work .
+mkdir -p ./dist/man
+./dist/work man ./dist/man
+'''
+
+[tasks.clean]
+description = "Remove build outputs"
+run = "rm -rf ./dist"

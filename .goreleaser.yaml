@@ -1,0 +1,43 @@
+version: 2
+
+project_name: work
+
+builds:
+  - id: work
+    main: .
+    binary: work
+    env:
+      - CGO_ENABLED=1
+      - GOFLAGS=-mod=readonly
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: work
+    ids:
+      - work
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+      - docs/images/debian13-mise.Containerfile
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+
+release:
+  github:
+    owner: 2h2d-co
+    name: work
