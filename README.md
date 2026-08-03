@@ -72,3 +72,7 @@ goreleaser check
 ```
 
 GitHub Actions run formatting, module tidiness, `go mod verify`, `go vet`, race tests, build, golangci-lint, actionlint, and zizmor.
+
+## Releases
+
+Release tags must be lightweight tags. Create one with `git tag v<version>`; do not use `git tag -a`, `git tag -s`, `git tag -m`, or `cog bump --annotated`.
