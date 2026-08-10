@@ -8,10 +8,15 @@
 - Maintain `CHANGELOG.md` using the [Keep a Changelog](https://keepachangelog.com/) style.
 - Add changelog entries for changes whose commit would be `feat:` or `fix:`; keep entries under `Unreleased` until a release is made.
 - Release commits should do the following:
-  - update the project version;
-  - move `Unreleased` changelog entries into the new release section;
-  - commit with `release: vX.Y.Z` as the commit message;
-  - create a lightweight tag named `vX.Y.Z` with `git tag vX.Y.Z`; do not use `git tag -a`, `git tag -s`, `git tag -m`, or `cog bump --annotated`.
+  - be created with `scripts/release.sh VERSION` from clean `main` synchronized with `origin/main`;
+  - package CGO artifacts in the read-only `prepare-release.yml` workflow;
+  - locally download and validate the exact immutable preparation artifact;
+  - include the release-manifest digest, source commit, preparation run, and artifact ID in an SSH-signed commit;
+  - move `Unreleased` changelog entries into a dated section for stable releases;
+  - keep prerelease changes under `Unreleased`;
+  - use `release: vVERSION` as the commit subject;
+  - leave the release commit's tree identical to its prepared, signed parent;
+  - create a lightweight `vVERSION` tag and push the commit and tag atomically.
 
 ## Core Constraints
 
@@ -78,7 +83,7 @@ export MISE_TRUSTED_CONFIG_PATHS=$PWD
 - `mise.toml` defines Go, actionlint, zizmor, golangci-lint, and GoReleaser.
 - `mise.lock` is present and should be kept in sync after tool changes.
 - `.golangci.yml` intentionally enables established Go quality/security linters.
-- `.goreleaser.yaml` builds darwin/arm64 releases.
+- `.goreleaser.yaml` describes normalized darwin/arm64 snapshots; the canonical release archive is built by `scripts/package-release.sh`.
 - `Makefile` mirrors common tasks.
 
 ## Documentation/metadata

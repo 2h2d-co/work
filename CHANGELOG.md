@@ -5,3 +5,9 @@
 ### Added
 
 - Add the initial `work` CLI scaffold with configuration, diagnostics, isolated repository cloning, and persisted session state.
+- Add a local signed release command that authorizes an exact GitHub-built Go release manifest.
+
+### Security
+
+- Split third-party validation, GitHub-owned CGO artifact construction, local authorization, and credentialed GitHub publication into separate trust domains.
+- Bind each release to a signed source commit, immutable preparation run and artifact IDs, an exact file manifest, pinned tools, checksums, and GitHub attestations.
