@@ -191,9 +191,7 @@ jobs:
     environment: github-release
     permissions:
       actions: read # Required to revalidate the signed preparation run and artifact.
-      attestations: write # Required to persist release artifact attestations.
       contents: write # Required to create the GitHub release.
-      id-token: write # Required for artifact attestation signing.
     timeout-minutes: 10
     steps:
       - name: Download release artifacts
@@ -321,14 +319,6 @@ jobs:
             echo "$archive contains unexpected files" >&2
             exit 1
           fi
-
-      - name: Attest release artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            release-artifacts/*.tar.gz
-            release-artifacts/checksums.txt
-            release-artifacts/release-manifest.sha256
 
       - name: Create GitHub release
         shell: bash
