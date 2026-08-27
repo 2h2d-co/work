@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.0.1] - 2026-08-27
+
 ### Added
 
 - Add the initial `work` CLI scaffold with configuration, diagnostics, isolated repository cloning, and persisted session state.
