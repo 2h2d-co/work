@@ -9,5 +9,6 @@
 
 ### Security
 
+- Update the Go toolchain to 1.26.7 to include standard-library security fixes.
 - Split third-party validation, GitHub-owned CGO artifact construction, local authorization, and credentialed GitHub publication into separate trust domains.
 - Bind each release to a signed source commit, immutable preparation run and artifact IDs, an exact file manifest, pinned tools, and checksums.

@@ -34,8 +34,8 @@ output=$(cd "$output" && pwd)
 
 archive="work_${version}_darwin_arm64.tar.gz"
 go_bin=${RELEASE_GO_PATH:-go}
-if [[ $("$go_bin" env GOVERSION) != go1.26.5 ]]; then
-	echo "release builds require Go 1.26.5" >&2
+if [[ $("$go_bin" env GOVERSION) != go1.26.7 ]]; then
+	echo "release builds require Go 1.26.7" >&2
 	exit 1
 fi
 
