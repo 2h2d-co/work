@@ -54,3 +54,13 @@ mkdir -p ./dist/man
 [tasks.clean]
 description = "Remove build outputs"
 run = "rm -rf ./dist"
+
+[tasks.check]
+description = "Run all non-writing project checks"
+run = [
+  "go mod verify",
+  "go test -race -mod=readonly ./...",
+  "go build ./...",
+  "hk check --all --check",
+  "goreleaser check",
+]
