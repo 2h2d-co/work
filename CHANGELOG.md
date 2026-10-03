@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Built release binaries with Go 1.27.1, which requires macOS 13 Ventura or later.
+
 ## [0.0.1] - 2026-08-27
 
 ### Added

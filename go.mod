@@ -1,6 +1,6 @@
 module github.com/2h2d-co/work
 
-go 1.26.8
+go 1.27.1
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.52
