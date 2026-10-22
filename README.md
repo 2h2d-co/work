@@ -71,7 +71,7 @@ mise run lint
 goreleaser check
 ```
 
-GitHub Actions run formatting, module tidiness, `go mod verify`, `go vet`, race tests, build, golangci-lint, actionlint, and zizmor.
+GitHub Actions run formatting, module tidiness, `go mod verify`, `go vet`, race tests, build, golangci-lint, jactionlint, and zizmor.
 
 ## Releases
 

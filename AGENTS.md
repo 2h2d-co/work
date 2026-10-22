@@ -77,7 +77,7 @@ export MISE_TRUSTED_CONFIG_PATHS=$PWD
 
 ## Tooling files
 
-- `mise.toml` defines Go, actionlint, zizmor, golangci-lint, and GoReleaser.
+- `mise.toml` defines Go, jactionlint, zizmor, golangci-lint, and GoReleaser.
 - `mise.lock` is present and should be kept in sync after tool changes.
 - `.golangci.yml` intentionally enables established Go quality/security linters.
 - `.goreleaser.yaml` describes normalized darwin/arm64 snapshots; the canonical release archive is built by `scripts/package-release.sh`.
