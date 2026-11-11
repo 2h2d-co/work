@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security
+
+- Build release binaries with Go 1.27.4, which fixes CVE-2026-97033 to CVE-2026-97043 and
+  CVE-2026-97054 in the Go toolchain and standard library. govulncheck reports none of them as
+  reachable from `work`.
+
 ## [0.0.2] - 2026-10-21
 
 ### Changed
