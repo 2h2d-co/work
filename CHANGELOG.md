@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.0.3] - 2026-12-10
+
 ### Security
 
 - Build release binaries with Go 1.27.5. Go 1.27.4 fixes CVE-2026-97033 to CVE-2026-97043 and
