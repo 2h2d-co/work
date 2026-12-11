@@ -3,19 +3,30 @@ package work
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
 )
 
-const stateDBVersion = 1
+const stateDBVersion = 2
 
-var errSessionNotFound = errors.New("session not found")
+const (
+	workspaceModeWorktree  = "worktree"
+	workspaceModeWorkspace = "workspace"
+	workspaceModeClone     = "clone"
+)
+
+var (
+	errSessionNotFound  = errors.New("session not found")
+	errSessionAmbiguous = errors.New("session reference is ambiguous")
+)
 
 type stateStore struct {
 	db *sql.DB
@@ -28,15 +39,28 @@ type projectRecord struct {
 	UpdatedAt  time.Time
 }
 
+type attachedRepo struct {
+	Name         string `json:"name"`
+	SourcePath   string `json:"source_path"`
+	WorktreePath string `json:"worktree_path"`
+	Branch       string `json:"branch"`
+	GitDir       string `json:"git_dir"`
+}
+
 type sessionRecord struct {
 	ID                   string
 	ProjectKey           string
+	SourcePath           string
 	Name                 string
 	RepoPath             string
 	HomePath             string
 	LogsPath             string
 	ContainerProjectPath string
+	ContainerHome        string
 	ContainerName        string
+	Runtime              string
+	WorkspaceMode        string
+	AttachedRepos        []attachedRepo
 	Image                string
 	Shell                string
 	Branch               string
@@ -82,7 +106,7 @@ func openStateStoreReadOnly(root string) (*stateStore, int, error) {
 	if err != nil {
 		return nil, 0, errors.Join(fmt.Errorf("read state database version %s: %w", dbPath, err), store.close())
 	}
-	if version != stateDBVersion {
+	if version < 1 || version > stateDBVersion {
 		return nil, version, errors.Join(fmt.Errorf("unsupported state database version %d", version), store.close())
 	}
 	return store, version, nil
@@ -158,8 +182,9 @@ func migrateStateDB(db *sql.DB) error {
 		return fmt.Errorf("unsupported state database version %d", version)
 	}
 
-	statements := []string{
-		`CREATE TABLE IF NOT EXISTS projects (
+	if version == 0 {
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS projects (
 	project_key TEXT PRIMARY KEY,
 	source_path TEXT NOT NULL UNIQUE,
 	created_at_unix INTEGER NOT NULL,
@@ -168,15 +193,20 @@ func migrateStateDB(db *sql.DB) error {
 	CHECK (source_path <> ''),
 	CHECK (updated_at_unix >= created_at_unix)
 )`,
-		`CREATE TABLE IF NOT EXISTS sessions (
+			`CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	project_key TEXT NOT NULL REFERENCES projects(project_key) ON DELETE CASCADE,
+	source_path TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	repo_path TEXT NOT NULL,
 	home_path TEXT NOT NULL,
 	logs_path TEXT NOT NULL,
 	container_project_path TEXT NOT NULL,
+	container_home TEXT NOT NULL DEFAULT '/home/work',
 	container_name TEXT NOT NULL UNIQUE,
+	runtime TEXT NOT NULL DEFAULT '',
+	workspace_mode TEXT NOT NULL DEFAULT 'worktree',
+	attached_repos_json TEXT NOT NULL DEFAULT '[]',
 	image TEXT NOT NULL,
 	shell TEXT NOT NULL,
 	branch TEXT NOT NULL,
@@ -189,26 +219,43 @@ func migrateStateDB(db *sql.DB) error {
 	CHECK (home_path <> ''),
 	CHECK (logs_path <> ''),
 	CHECK (container_project_path <> ''),
+	CHECK (container_home <> ''),
 	CHECK (container_name <> ''),
 	CHECK (image <> ''),
 	CHECK (shell <> ''),
 	CHECK (status <> ''),
 	CHECK (updated_at_unix >= created_at_unix)
 )`,
-		`CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_key, updated_at_unix DESC)`,
-		`CREATE INDEX IF NOT EXISTS sessions_name_idx ON sessions(name)`,
-		`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
+			`CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_key, updated_at_unix DESC)`,
+			`CREATE INDEX IF NOT EXISTS sessions_name_idx ON sessions(name)`,
+			`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
+			`PRAGMA user_version = 2`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.Exec(statement); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
 	}
-	for _, statement := range statements {
-		if _, err := tx.Exec(statement); err != nil {
-			return err
+
+	if version == 1 {
+		v1ToV2 := []string{
+			`ALTER TABLE sessions ADD COLUMN runtime TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sessions ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'clone'`,
+			`ALTER TABLE sessions ADD COLUMN attached_repos_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE sessions ADD COLUMN container_home TEXT NOT NULL DEFAULT '/home/work'`,
+			`ALTER TABLE sessions ADD COLUMN source_path TEXT NOT NULL DEFAULT ''`,
+			`UPDATE sessions SET source_path = COALESCE((SELECT source_path FROM projects WHERE projects.project_key = sessions.project_key), '') WHERE source_path = ''`,
+			`PRAGMA user_version = 2`,
+		}
+		for _, statement := range v1ToV2 {
+			if _, err := tx.Exec(statement); err != nil {
+				return err
+			}
 		}
 	}
-	if version == 0 {
-		if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
-			return err
-		}
-	}
+
 	return tx.Commit()
 }
 
@@ -220,6 +267,20 @@ func (s *stateStore) createSession(ctx context.Context, project projectRecord, s
 	if project.CreatedAt.IsZero() || project.UpdatedAt.IsZero() || session.CreatedAt.IsZero() || session.UpdatedAt.IsZero() {
 		return errors.New("project and session timestamps are required")
 	}
+	if session.ContainerHome == "" {
+		session.ContainerHome = defaultContainerHome
+	}
+	if session.WorkspaceMode == "" {
+		session.WorkspaceMode = workspaceModeWorktree
+	}
+	if session.SourcePath == "" {
+		session.SourcePath = project.SourcePath
+	}
+	attachedJSON, err := marshalAttachedRepos(session.AttachedRepos)
+	if err != nil {
+		return err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -232,17 +293,28 @@ ON CONFLICT(project_key) DO UPDATE SET
 	updated_at_unix = excluded.updated_at_unix`, project.Key, project.SourcePath, project.CreatedAt.Unix(), project.UpdatedAt.Unix()); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(id, project_key, name, repo_path, home_path, logs_path, container_project_path, container_name, image, shell, branch, status, created_at_unix, updated_at_unix)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, session.ID, project.Key, session.Name, session.RepoPath, session.HomePath, session.LogsPath, session.ContainerProjectPath, session.ContainerName, session.Image, session.Shell, session.Branch, session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(
+	id, project_key, source_path, name, repo_path, home_path, logs_path,
+	container_project_path, container_home, container_name, runtime,
+	workspace_mode, attached_repos_json, image, shell, branch, status,
+	created_at_unix, updated_at_unix
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		session.ID, project.Key, session.SourcePath, session.Name, session.RepoPath, session.HomePath, session.LogsPath,
+		session.ContainerProjectPath, session.ContainerHome, session.ContainerName, session.Runtime,
+		session.WorkspaceMode, attachedJSON, session.Image, session.Shell, session.Branch, session.Status,
+		session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
+const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, s.attached_repos_json, s.image, s.shell, s.branch, s.status, s.created_at_unix, s.updated_at_unix`
+
 func (s *stateStore) listSessions(ctx context.Context) ([]sessionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, project_key, name, repo_path, home_path, logs_path, container_project_path, container_name, image, shell, branch, status, created_at_unix, updated_at_unix
-FROM sessions
-ORDER BY updated_at_unix DESC, created_at_unix DESC, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionSelectColumns+`
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+ORDER BY s.updated_at_unix DESC, s.created_at_unix DESC, s.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -263,14 +335,111 @@ ORDER BY updated_at_unix DESC, created_at_unix DESC, id`)
 }
 
 func (s *stateStore) getSession(ctx context.Context, id string) (sessionRecord, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, project_key, name, repo_path, home_path, logs_path, container_project_path, container_name, image, shell, branch, status, created_at_unix, updated_at_unix
-FROM sessions
-WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+`
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.id = ?`, id)
 	session, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sessionRecord{}, errSessionNotFound
 	}
 	return session, err
+}
+
+func (s *stateStore) resolveSession(ctx context.Context, ref string) (sessionRecord, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return sessionRecord{}, errSessionNotFound
+	}
+	session, err := s.getSession(ctx, trimmed)
+	if err == nil {
+		return session, nil
+	}
+	if !errors.Is(err, errSessionNotFound) {
+		return sessionRecord{}, err
+	}
+
+	sessions, err := s.listSessions(ctx)
+	if err != nil {
+		return sessionRecord{}, err
+	}
+
+	var prefixMatches []sessionRecord
+	for _, candidate := range sessions {
+		if strings.HasPrefix(candidate.ID, trimmed) {
+			prefixMatches = append(prefixMatches, candidate)
+		}
+	}
+	if len(prefixMatches) == 1 {
+		return prefixMatches[0], nil
+	}
+	if len(prefixMatches) > 1 {
+		return sessionRecord{}, fmt.Errorf("%w: %q matches %d session IDs", errSessionAmbiguous, trimmed, len(prefixMatches))
+	}
+
+	var nameMatches []sessionRecord
+	for _, candidate := range sessions {
+		if candidate.Name == trimmed {
+			nameMatches = append(nameMatches, candidate)
+		}
+	}
+	if len(nameMatches) == 1 {
+		return nameMatches[0], nil
+	}
+	if len(nameMatches) > 1 {
+		return sessionRecord{}, fmt.Errorf("%w: %q matches %d sessions by name; pass the session ID", errSessionAmbiguous, trimmed, len(nameMatches))
+	}
+
+	return sessionRecord{}, errSessionNotFound
+}
+
+func (s *stateStore) updateSessionStatus(ctx context.Context, id string, status string, updatedAt time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ?, updated_at_unix = ? WHERE id = ?`, status, updatedAt.Unix(), id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errSessionNotFound
+	}
+	return nil
+}
+
+func (s *stateStore) updateSessionAttachedRepos(ctx context.Context, id string, repos []attachedRepo, updatedAt time.Time) error {
+	attachedJSON, err := marshalAttachedRepos(repos)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET attached_repos_json = ?, updated_at_unix = ? WHERE id = ?`, attachedJSON, updatedAt.Unix(), id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errSessionNotFound
+	}
+	return nil
+}
+
+func (s *stateStore) deleteSession(ctx context.Context, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errSessionNotFound
+	}
+	return nil
 }
 
 type sessionScanner interface {
@@ -279,12 +448,60 @@ type sessionScanner interface {
 
 func scanSession(scanner sessionScanner) (sessionRecord, error) {
 	var session sessionRecord
+	var attachedJSON string
 	var createdAtUnix int64
 	var updatedAtUnix int64
-	if err := scanner.Scan(&session.ID, &session.ProjectKey, &session.Name, &session.RepoPath, &session.HomePath, &session.LogsPath, &session.ContainerProjectPath, &session.ContainerName, &session.Image, &session.Shell, &session.Branch, &session.Status, &createdAtUnix, &updatedAtUnix); err != nil {
+	if err := scanner.Scan(
+		&session.ID,
+		&session.ProjectKey,
+		&session.SourcePath,
+		&session.Name,
+		&session.RepoPath,
+		&session.HomePath,
+		&session.LogsPath,
+		&session.ContainerProjectPath,
+		&session.ContainerHome,
+		&session.ContainerName,
+		&session.Runtime,
+		&session.WorkspaceMode,
+		&attachedJSON,
+		&session.Image,
+		&session.Shell,
+		&session.Branch,
+		&session.Status,
+		&createdAtUnix,
+		&updatedAtUnix,
+	); err != nil {
 		return sessionRecord{}, err
 	}
+	repos, err := unmarshalAttachedRepos(attachedJSON)
+	if err != nil {
+		return sessionRecord{}, fmt.Errorf("decode attached_repos_json for session %s: %w", session.ID, err)
+	}
+	session.AttachedRepos = repos
 	session.CreatedAt = time.Unix(createdAtUnix, 0)
 	session.UpdatedAt = time.Unix(updatedAtUnix, 0)
 	return session, nil
+}
+
+func marshalAttachedRepos(repos []attachedRepo) (string, error) {
+	if len(repos) == 0 {
+		return "[]", nil
+	}
+	data, err := json.Marshal(repos)
+	if err != nil {
+		return "", fmt.Errorf("encode attached_repos_json: %w", err)
+	}
+	return string(data), nil
+}
+
+func unmarshalAttachedRepos(raw string) ([]attachedRepo, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var repos []attachedRepo
+	if err := json.Unmarshal([]byte(raw), &repos); err != nil {
+		return nil, err
+	}
+	return repos, nil
 }

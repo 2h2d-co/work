@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Support both Docker (`docker`) and Apple `container` (`apple`) runtimes with `auto` selection across macOS and Linux (`arm64` and `amd64`).
+- Support lazy linked Git worktrees for both single-repository sessions and whole-workspace sessions at canonical container paths (default `/dev/<name>` and `/home/work`), with native in-container Git access via host `.git` bind mounts.
+- Add `work attach`, `work exec`, `work image build`, and full container lifecycle implementations for `work on`, `work resume`, and `work rm` (including `--detach` and `--json` output).
+- Add remote `--host <ssh-host>` SSH dispatch across session, image, and diagnostic commands.
+- Add host cache sharing (`mise`, `pnpm`, `uv`, `npm` under `/cache`), scoped Pi agent state copying, read-only host Git config mounting, `.env` / `work.toml` project config support, and SQLite v1-to-v2 state schema migration.
+
 ## [0.0.3] - 2026-12-10
 
 ### Security

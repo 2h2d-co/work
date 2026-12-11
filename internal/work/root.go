@@ -1,24 +1,28 @@
 package work
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
 )
 
+type remoteRunnerFunc func(ctx context.Context, host string, allocateTTY bool, args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) error
+
 // App holds process-wide CLI settings shared by work commands.
 type App struct {
-	configPath string
-	verbose    bool
-	debug      bool
-	version    string
-	out        io.Writer
-	errOut     io.Writer
+	configPath     string
+	verbose        bool
+	debug          bool
+	version        string
+	stdin          io.Reader
+	out            io.Writer
+	errOut         io.Writer
+	runtimeFactory func(name string) (containerRuntime, error)
+	remoteRunner   remoteRunnerFunc
 }
 
 // NewRootCommand builds the root work command tree.
@@ -29,33 +33,44 @@ func NewRootCommand(version string) *cobra.Command {
 func newRootCommand(version string, out io.Writer, errOut io.Writer) *cobra.Command {
 	app := &App{
 		version: version,
+		stdin:   os.Stdin,
 		out:     out,
 		errOut:  errOut,
+	}
+	return app.buildRootCommand()
+}
+
+func (a *App) buildRootCommand() *cobra.Command {
+	if a.stdin == nil {
+		a.stdin = os.Stdin
 	}
 
 	root := &cobra.Command{
 		Use:           "work",
-		Short:         "Run coding-agent work inside isolated Apple containers",
-		Long:          "work creates isolated Apple container sessions for coding-agent development while preserving project paths, Git config, and scoped Pi session state.",
-		Version:       version,
+		Short:         "Run coding-agent work inside isolated containers",
+		Long:          "work creates isolated container sessions with lazy Git worktrees, canonical container paths, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
+		Version:       a.version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.SetOut(app.out)
-	root.SetErr(app.errOut)
-	root.PersistentFlags().StringVar(&app.configPath, "config", "", "config file path (overrides WORK_CONFIG; default $XDG_CONFIG_HOME/work/config.toml or ~/.config/work/config.toml)")
-	root.PersistentFlags().BoolVarP(&app.verbose, "verbose", "v", false, "print diagnostics to stderr")
-	root.PersistentFlags().BoolVar(&app.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
+	root.SetOut(a.out)
+	root.SetErr(a.errOut)
+	root.PersistentFlags().StringVar(&a.configPath, "config", "", "config file path (overrides WORK_CONFIG; default $XDG_CONFIG_HOME/work/config.toml or ~/.config/work/config.toml)")
+	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "print diagnostics to stderr")
+	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
 
-	root.AddCommand(app.newInitCommand())
-	root.AddCommand(app.newOnCommand())
-	root.AddCommand(app.newListCommand())
-	root.AddCommand(app.newResumeCommand())
-	root.AddCommand(app.newPathCommand())
-	root.AddCommand(app.newRemoveCommand())
-	root.AddCommand(app.newDoctorCommand())
+	root.AddCommand(a.newInitCommand())
+	root.AddCommand(a.newOnCommand())
+	root.AddCommand(a.newAttachCommand())
+	root.AddCommand(a.newResumeCommand())
+	root.AddCommand(a.newExecCommand())
+	root.AddCommand(a.newListCommand())
+	root.AddCommand(a.newPathCommand())
+	root.AddCommand(a.newRemoveCommand())
+	root.AddCommand(a.newImageCommand())
+	root.AddCommand(a.newDoctorCommand())
 	root.AddCommand(newCompletionCommand(root))
-	root.AddCommand(app.newManCommand(root))
+	root.AddCommand(a.newManCommand(root))
 
 	return root
 }
@@ -77,16 +92,6 @@ func (a *App) verbosef(format string, args ...any) {
 		return
 	}
 	_, _ = fmt.Fprintf(a.errOut, "work: "+format+"\n", args...)
-}
-
-func requireAppleSilicon() error {
-	if runtime.GOOS != "darwin" {
-		return errors.New("work currently supports macOS only")
-	}
-	if runtime.GOARCH != "arm64" {
-		return errors.New("work currently supports Apple Silicon only")
-	}
-	return nil
 }
 
 func newCompletionCommand(root *cobra.Command) *cobra.Command {

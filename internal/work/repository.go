@@ -1,182 +1,185 @@
 package work
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
-	"time"
 )
 
-const sessionStatusCloned = "cloned"
+const (
+	sessionStatusStarting = "starting"
+	sessionStatusRunning  = "running"
+	sessionStatusStopped  = "stopped"
+)
 
-type gitProject struct {
-	Root   string
-	Branch string
-	Key    string
+var skippedWorkspaceDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	".venv":        {},
+	"venv":         {},
+	"dist":         {},
+	"build":        {},
+	"target":       {},
+	"vendor":       {},
+	".cache":       {},
+	"tmp":          {},
+	".tmp":         {},
+	".DS_Store":    {},
 }
 
-func createRepositorySession(ctx context.Context, cfg *Config, name string) (sessionRecord, error) {
-	cwd, err := os.Getwd()
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "git", dir, args...)
 	if err != nil {
-		return sessionRecord{}, fmt.Errorf("get current directory: %w", err)
+		if stderr != "" {
+			return "", fmt.Errorf("git command failed: %w: %s", err, stderr)
+		}
+		return "", fmt.Errorf("git command failed: %w", err)
 	}
-	project, err := detectGitProject(ctx, cwd)
-	if err != nil {
-		return sessionRecord{}, err
-	}
-	if err := ensureGitWorktreeClean(ctx, project.Root); err != nil {
-		return sessionRecord{}, err
-	}
-	stateRoot, err := cfg.StateRootPath()
-	if err != nil {
-		return sessionRecord{}, err
-	}
-	store, err := openStateStore(stateRoot)
-	if err != nil {
-		return sessionRecord{}, err
-	}
-	defer func() { _ = store.close() }()
-
-	id, err := newUUIDv4()
-	if err != nil {
-		return sessionRecord{}, err
-	}
-	sessionRoot, repoPath, homePath, logsPath, err := createSessionDirectories(stateRoot, project.Key, id)
-	if err != nil {
-		return sessionRecord{}, err
-	}
-	if err := cloneGitProject(ctx, project.Root, project.Branch, repoPath); err != nil {
-		return sessionRecord{}, removeSessionRootOnError(sessionRoot, err)
-	}
-
-	now := time.Now()
-	projectRecord := projectRecord{
-		Key:        project.Key,
-		SourcePath: project.Root,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
-	session := sessionRecord{
-		ID:                   id,
-		ProjectKey:           project.Key,
-		Name:                 name,
-		RepoPath:             repoPath,
-		HomePath:             homePath,
-		LogsPath:             logsPath,
-		ContainerProjectPath: project.Root,
-		ContainerName:        "work-" + id,
-		Image:                cfg.Container.BaseImage,
-		Shell:                cfg.Container.Shell,
-		Branch:               project.Branch,
-		Status:               sessionStatusCloned,
-		CreatedAt:            now,
-		UpdatedAt:            now,
-	}
-	if err := store.createSession(ctx, projectRecord, session); err != nil {
-		return sessionRecord{}, removeSessionRootOnError(sessionRoot, err)
-	}
-	return session, nil
+	return stdout, nil
 }
 
-func detectGitProject(ctx context.Context, cwd string) (gitProject, error) {
-	root, err := runGit(ctx, cwd, "rev-parse", "--show-toplevel")
+func gitTopLevel(ctx context.Context, dir string) (string, bool, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "git", dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return gitProject{}, fmt.Errorf("detect git project root: %w", err)
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not a git repository") {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("detect git repository for %s: %w: %s", dir, err, stderr)
 	}
-	root, err = filepath.Abs(strings.TrimSpace(root))
+	absRoot, err := filepath.Abs(strings.TrimSpace(stdout))
 	if err != nil {
-		return gitProject{}, fmt.Errorf("resolve git project root: %w", err)
+		return "", false, fmt.Errorf("resolve git root %s: %w", stdout, err)
 	}
-	branch, err := runGit(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	canonical, err := evalSymlinksOrAbs(absRoot)
 	if err != nil {
-		return gitProject{}, fmt.Errorf("detect source branch for %s: %w; check out a branch before running `work on`", root, err)
+		return "", false, err
 	}
-	branch = strings.TrimSpace(branch)
-	if branch == "" {
-		return gitProject{}, fmt.Errorf("detect source branch for %s: git returned an empty branch", root)
-	}
-	return gitProject{Root: root, Branch: branch, Key: projectKeyForPath(root)}, nil
+	return canonical, true, nil
 }
 
-func ensureGitWorktreeClean(ctx context.Context, root string) error {
-	status, err := runGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=all")
+func gitCommonDir(ctx context.Context, repoPath string) (string, error) {
+	out, err := runGit(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
-		return fmt.Errorf("check git status for %s: %w", root, err)
+		return "", fmt.Errorf("resolve git common dir for %s: %w", repoPath, err)
 	}
-	status = strings.TrimSpace(status)
-	if status == "" {
+	return evalSymlinksOrAbs(strings.TrimSpace(out))
+}
+
+func gitBranchExists(ctx context.Context, repoPath string, branch string) bool {
+	_, _, err := runProcessCapture(ctx, "git", repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	return err == nil
+}
+
+func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo string, worktreePath string, branch string) (attachedRepo, error) {
+	canonicalSource, err := evalSymlinksOrAbs(sourceRepo)
+	if err != nil {
+		return attachedRepo{}, fmt.Errorf("resolve source repo %s: %w", sourceRepo, err)
+	}
+	gitDir, err := gitCommonDir(ctx, canonicalSource)
+	if err != nil {
+		return attachedRepo{}, err
+	}
+	parentDir := filepath.Dir(worktreePath)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return attachedRepo{}, fmt.Errorf("create worktree parent %s: %w", parentDir, err)
+	}
+	canonicalParent, err := evalSymlinksOrAbs(parentDir)
+	if err != nil {
+		return attachedRepo{}, err
+	}
+	canonicalWorktree := filepath.Join(canonicalParent, filepath.Base(worktreePath))
+
+	var args []string
+	if gitBranchExists(ctx, canonicalSource, branch) {
+		args = []string{"worktree", "add", canonicalWorktree, branch}
+	} else {
+		args = []string{"worktree", "add", "-b", branch, canonicalWorktree, "HEAD"}
+	}
+	if _, err := runGit(ctx, canonicalSource, args...); err != nil {
+		return attachedRepo{}, fmt.Errorf("create git worktree for %s at %s: %w", canonicalSource, canonicalWorktree, err)
+	}
+	return attachedRepo{
+		Name:         repoName,
+		SourcePath:   canonicalSource,
+		WorktreePath: canonicalWorktree,
+		Branch:       branch,
+		GitDir:       gitDir,
+	}, nil
+}
+
+func removeLinkedWorktree(ctx context.Context, sourceRepo string, worktreePath string) error {
+	if strings.TrimSpace(sourceRepo) == "" || strings.TrimSpace(worktreePath) == "" {
 		return nil
 	}
-	return fmt.Errorf("working tree %s is dirty; commit, stash, or discard changes before running `work on`:\n%s", root, limitedLines(status, 20))
+	if _, err := os.Stat(sourceRepo); errors.Is(err, os.ErrNotExist) {
+		return os.RemoveAll(worktreePath)
+	}
+	_, err := runGit(ctx, sourceRepo, "worktree", "remove", "--force", worktreePath)
+	if err == nil {
+		return nil
+	}
+	removeErr := os.RemoveAll(worktreePath)
+	_, pruneErr := runGit(ctx, sourceRepo, "worktree", "prune")
+	if removeErr == nil && pruneErr == nil {
+		return nil
+	}
+	return errors.Join(err, removeErr, pruneErr)
 }
 
-func cloneGitProject(ctx context.Context, sourceRoot, branch, repoPath string) error {
-	if _, err := runGit(ctx, "", "clone", "--no-local", "--no-hardlinks", "--branch", branch, "--", sourceRoot, repoPath); err != nil {
-		return fmt.Errorf("clone %s to %s: %w", sourceRoot, repoPath, err)
-	}
-	if err := copyGitRemotes(ctx, sourceRoot, repoPath); err != nil {
-		return fmt.Errorf("copy git remotes from %s to %s: %w", sourceRoot, repoPath, err)
-	}
-	return nil
+func isGitRepoDir(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil
 }
 
-func copyGitRemotes(ctx context.Context, sourceRoot, repoPath string) error {
-	if _, err := runGit(ctx, repoPath, "remote", "remove", "origin"); err != nil {
-		return err
-	}
-	remoteOutput, err := runGit(ctx, sourceRoot, "remote")
+func discoverChildGitRepos(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("read workspace directory %s: %w", root, err)
 	}
-	for _, remote := range nonEmptyLines(remoteOutput) {
-		fetchURLs, err := gitRemoteURLs(ctx, sourceRoot, remote, false)
-		if err != nil {
-			return err
-		}
-		if len(fetchURLs) == 0 {
+	var repos []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, skip := skippedWorkspaceDirs[name]; skip {
 			continue
 		}
-		if _, err := runGit(ctx, repoPath, "remote", "add", remote, fetchURLs[0]); err != nil {
-			return err
-		}
-		for _, url := range fetchURLs[1:] {
-			if _, err := runGit(ctx, repoPath, "remote", "set-url", "--add", remote, url); err != nil {
-				return err
-			}
-		}
-		pushURLs, err := gitRemoteURLs(ctx, sourceRoot, remote, true)
-		if err != nil {
-			return err
-		}
-		if sameStrings(fetchURLs, pushURLs) {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
-		for _, url := range pushURLs {
-			if _, err := runGit(ctx, repoPath, "remote", "set-url", "--add", "--push", remote, url); err != nil {
-				return err
+		childPath := filepath.Join(root, name)
+		if isGitRepoDir(childPath) {
+			repos = append(repos, name)
+			continue
+		}
+		// Also check one level deeper for grouped repo directories (e.g. apps/web).
+		if name == ".pi" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		subEntries, subErr := os.ReadDir(childPath)
+		if subErr != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			subName := sub.Name()
+			if _, skip := skippedWorkspaceDirs[subName]; skip {
+				continue
+			}
+			if sub.Type()&os.ModeSymlink != 0 || !sub.IsDir() {
+				continue
+			}
+			subPath := filepath.Join(childPath, subName)
+			if isGitRepoDir(subPath) {
+				repos = append(repos, filepath.ToSlash(filepath.Join(name, subName)))
 			}
 		}
 	}
-	return nil
-}
-
-func gitRemoteURLs(ctx context.Context, repoPath, remote string, push bool) ([]string, error) {
-	args := []string{"remote", "get-url"}
-	if push {
-		args = append(args, "--push")
-	}
-	args = append(args, "--all", remote)
-	output, err := runGit(ctx, repoPath, args...)
-	if err != nil {
-		return nil, err
-	}
-	return nonEmptyLines(output), nil
+	sort.Strings(repos)
+	return repos, nil
 }
 
 func createSessionDirectories(stateRoot, projectKey, id string) (string, string, string, string, error) {
@@ -194,7 +197,7 @@ func createSessionDirectories(stateRoot, projectKey, id string) (string, string,
 	if err := ensurePrivateDir(sessionRoot, "session directory"); err != nil {
 		return "", "", "", "", removeSessionRootOnError(sessionRoot, err)
 	}
-	repoPath := filepath.Join(sessionRoot, "repo")
+	workspacePath := filepath.Join(sessionRoot, "workspace")
 	homePath := filepath.Join(sessionRoot, "home")
 	logsPath := filepath.Join(sessionRoot, "logs")
 	for _, dir := range []struct {
@@ -211,7 +214,7 @@ func createSessionDirectories(stateRoot, projectKey, id string) (string, string,
 			return "", "", "", "", removeSessionRootOnError(sessionRoot, err)
 		}
 	}
-	return sessionRoot, repoPath, homePath, logsPath, nil
+	return sessionRoot, workspacePath, homePath, logsPath, nil
 }
 
 func removeSessionRootOnError(sessionRoot string, cause error) error {
@@ -230,6 +233,40 @@ func projectKeyForPath(path string) string {
 	return "--" + replacer.Replace(cleaned) + "--"
 }
 
+func slugifyName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range lower {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlphaNum {
+			b.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "session"
+	}
+	if len(slug) > 40 {
+		slug = strings.TrimRight(slug[:40], "-")
+	}
+	return slug
+}
+
+func defaultWorkBranch(name string, sessionID string) string {
+	shortID := sessionID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	return "work/" + slugifyName(name) + "-" + shortID
+}
+
 func newUUIDv4() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -240,53 +277,17 @@ func newUUIDv4() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	// #nosec G204 -- git is invoked directly without a shell; arguments are never shell-interpreted.
-	cmd := exec.CommandContext(ctx, "git", args...)
-	if dir != "" {
-		cmd.Dir = dir
+func evalSymlinksOrAbs(path string) (string, error) {
+	absPath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return "", err
 	}
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		message := strings.TrimSpace(stderr.String())
-		if message != "" {
-			return "", fmt.Errorf("git command failed: %w: %s", err, message)
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return absPath, nil
 		}
-		return "", fmt.Errorf("git command failed: %w", err)
+		return absPath, nil
 	}
-	return strings.TrimSpace(stdout.String()), nil
-}
-
-func nonEmptyLines(text string) []string {
-	var lines []string
-	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return lines
-}
-
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func limitedLines(text string, maxLines int) string {
-	lines := strings.Split(text, "\n")
-	if len(lines) <= maxLines {
-		return text
-	}
-	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n... %d more line(s)", len(lines)-maxLines)
+	return resolved, nil
 }

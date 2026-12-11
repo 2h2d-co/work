@@ -19,7 +19,15 @@ func TestInitCommandWritesConfigAndStateRoot(t *testing.T) {
 	var out bytes.Buffer
 	var errOut bytes.Buffer
 	cmd := newRootCommand("test", &out, &errOut)
-	cmd.SetArgs([]string{"--config", configPath, "init", "--base-image", "example:latest", "--shell", "/bin/sh"})
+	cmd.SetArgs([]string{
+		"--config", configPath,
+		"init",
+		"--runtime", "docker",
+		"--base-image", "example:latest",
+		"--shell", "/bin/sh",
+		"--canonical-root", "/workspaces",
+		"--home", "/home/agent",
+	})
 
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
@@ -35,11 +43,20 @@ func TestInitCommandWritesConfigAndStateRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.Container.EffectiveRuntime() != runtimeDocker {
+		t.Fatalf("runtime = %q, want docker", cfg.Container.EffectiveRuntime())
+	}
 	if cfg.Container.BaseImage != "example:latest" {
 		t.Fatalf("base image = %q", cfg.Container.BaseImage)
 	}
 	if cfg.Container.Shell != "/bin/sh" {
 		t.Fatalf("shell = %q", cfg.Container.Shell)
+	}
+	if cfg.Container.EffectiveCanonicalRoot() != "/workspaces" {
+		t.Fatalf("canonical root = %q", cfg.Container.EffectiveCanonicalRoot())
+	}
+	if cfg.Container.EffectiveHome() != "/home/agent" {
+		t.Fatalf("home = %q", cfg.Container.EffectiveHome())
 	}
 	if !cfg.Container.SSH {
 		t.Fatal("ssh default is false")
@@ -94,7 +111,7 @@ func TestInitCommandForceOverwritesConfig(t *testing.T) {
 	}
 
 	cmd = newRootCommand("test", &bytes.Buffer{}, &bytes.Buffer{})
-	cmd.SetArgs([]string{"--config", configPath, "init", "--force", "--base-image", "second:latest", "--shell", "/bin/bash"})
+	cmd.SetArgs([]string{"--config", configPath, "init", "--force", "--runtime", "apple", "--base-image", "second:latest", "--shell", "/bin/bash"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +119,9 @@ func TestInitCommandForceOverwritesConfig(t *testing.T) {
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Container.EffectiveRuntime() != runtimeApple {
+		t.Fatalf("runtime = %q", cfg.Container.EffectiveRuntime())
 	}
 	if cfg.Container.BaseImage != "second:latest" {
 		t.Fatalf("base image = %q", cfg.Container.BaseImage)

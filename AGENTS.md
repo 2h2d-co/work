@@ -1,6 +1,6 @@
 # work CLI Project Instructions
 
-`work` is a Go-based, macOS-only CLI for launching isolated Apple `container` sessions for coding-agent development.
+`work` is a Go-based, cross-platform (macOS and Linux) CLI for launching isolated container sessions for coding-agent development using Docker or Apple `container`.
 
 ## Conventions
 
@@ -20,34 +20,28 @@
 
 ## Core Constraints
 
-- Target macOS 26+ on Apple Silicon.
-- Initial runtime is Apple `container` only.
+- Target macOS (`arm64` / `amd64`) and Linux (`arm64` / `amd64`).
+- Support both Docker (`docker`) and Apple `container` (`apple`) runtimes via `container.runtime = "auto" | "docker" | "apple"` and `--runtime`.
 - Global config is `$XDG_CONFIG_HOME/work/config.toml`, falling back to `~/.config/work/config.toml`.
 - `--config PATH` is supported for testing/development.
 - Runtime commands must not invent a base image if config is missing; tell the user to run `work init`.
-- `work init` writes user-editable defaults, including `container.base_image` and `container.shell`.
-- Default generated base image is `debian:13-slim`.
-- Default generated shell is `/bin/bash`.
-- Local state root defaults to `~/.local/state/work`; sqlite state will live at `~/.local/state/work/work.db`.
+- `work init` writes user-editable defaults, including `container.runtime`, `container.base_image`, `container.shell`, `container.canonical_root`, and `container.home`.
+- Default generated runtime is `auto`, base image is `debian:13-slim`, shell is `/bin/bash`, canonical root is `/dev`, and container home is `/home/work`.
+- Local state root defaults to `~/.local/state/work`; SQLite state (schema v2) lives at `~/.local/state/work/work.db`.
 
-## Isolation decisions
+## Isolation and Workspace Rules
 
-- Use full independent git clones for sessions, not git worktrees.
-- Preserve the original absolute project path inside the container.
-- Use a synthetic per-session home mounted at `/Users/kaan` inside the container.
+- Use lazy linked Git worktrees (`git worktree add`) for both single-repository sessions and whole-workspace sessions.
+- Whole-workspace sessions copy non-repo root control files (skipping child Git repos and heavy directories) and lazily attach child repos via `--repos` (auto-attaching when a workspace has at most 4 child repos) or `work attach`.
+- Mount session workspaces at canonical container paths (`<canonical_root>/<name>`, default `/dev/<name>`) and bind-mount each attached repo's host `.git` common directory at its exact host path so Git works natively inside containers.
+- Use a synthetic per-session home mounted at `container.home` (default `/home/work`).
 - Do not writable-mount host `~/.pi/agent`.
 - Copy host `~/.pi/agent` into the session home, excluding `sessions/` and `notes-telemetry/`.
-- Bind-mount only the current project's Pi `sessions/<project-key>` and `notes-telemetry/<project-key>` directories writable.
-- Host global Git config should be mounted read-only.
-- Use Apple `container --ssh` for SSH agent forwarding rather than mounting private SSH keys writable.
-
-## Current implementation status
-
-- `work init` is functional and tested.
-- `work doctor` has initial config/platform/tool checks.
-- `work on` creates an isolated repository clone and records the session, but container launch is not implemented yet.
-- `work list` and `work path` read persisted session state.
-- `work resume` and `work rm` are registered placeholders until container lifecycle and cleanup work lands.
+- Bind-mount only the current project's Pi `sessions/<project-key>` and `notes-telemetry/<project-key>` directories writable when present.
+- Mount host global Git config (`~/.gitconfig`, `~/.config/git`) read-only when present.
+- Share existing host package/tool caches (`mise`, `pnpm`, `uv`, `npm`) under `/cache` with `XDG_CACHE_HOME=/cache` and `MISE_TRUSTED_CONFIG_PATHS`.
+- Forward SSH agent via `--ssh` on Apple `container` and via host SSH agent socket forwarding on Docker rather than mounting private SSH keys.
+- Support remote `--host <ssh-host>` dispatch over SSH for session and diagnostic commands.
 
 ## Linting/security expectations
 
@@ -80,11 +74,11 @@ export MISE_TRUSTED_CONFIG_PATHS=$PWD
 - `mise.toml` defines Go, jactionlint, zizmor, golangci-lint, and GoReleaser.
 - `mise.lock` is present and should be kept in sync after tool changes.
 - `.golangci.yml` intentionally enables established Go quality/security linters.
-- `.goreleaser.yaml` describes normalized darwin/arm64 snapshots; the canonical release archive is built by `scripts/package-release.sh`.
+- `.goreleaser.yaml` describes normalized archive builds; the canonical release archive is built by `scripts/package-release.sh`.
 - `Makefile` mirrors common tasks.
 
 ## Documentation/metadata
 
 - License: MIT, copyright `Two Humans and Two Dogs LLC (2h2d.co)`.
 - Repo URL: `https://github.com/2h2d-co/work`.
-- Keep README, command help, shell completions, manpage support, and `docs/images/debian13-mise.Containerfile` aligned with CLI behavior.
+- Keep README, command help, shell completions, manpage support, `internal/work/assets/debian13-mise.Containerfile`, and `docs/images/debian13-mise.Containerfile` aligned with CLI behavior.

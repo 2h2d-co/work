@@ -12,36 +12,54 @@ import (
 )
 
 const (
-	initBaseImage = "debian:13-slim"
-	initShell     = "/bin/bash"
-	initStateRoot = "~/.local/state/work"
+	initRuntime       = runtimeAuto
+	initBaseImage     = "debian:13-slim"
+	initShell         = "/bin/bash"
+	initCanonicalRoot = defaultCanonicalRoot
+	initHome          = defaultContainerHome
+	initStateRoot     = "~/.local/state/work"
 )
 
 func (a *App) newInitCommand() *cobra.Command {
+	runtimeName := initRuntime
 	baseImage := initBaseImage
 	shell := initShell
+	canonicalRoot := initCanonicalRoot
+	containerHome := initHome
 	force := false
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize global work configuration",
-		Long:  "Initialize ~/.config/work/config.toml with user-editable defaults for the base image, shell, and state root.",
+		Long:  "Initialize ~/.config/work/config.toml with user-editable defaults for the container runtime, base image, shell, canonical mount root, container home, and state root.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return a.runInit(baseImage, shell, force)
+			return a.runInit(runtimeName, baseImage, shell, canonicalRoot, containerHome, force)
 		},
 	}
+	cmd.Flags().StringVar(&runtimeName, "runtime", initRuntime, "container runtime to write into config.toml (auto, docker, or apple)")
 	cmd.Flags().StringVar(&baseImage, "base-image", initBaseImage, "base image to write into config.toml")
 	cmd.Flags().StringVar(&shell, "shell", initShell, "container shell to write into config.toml")
+	cmd.Flags().StringVar(&canonicalRoot, "canonical-root", initCanonicalRoot, "canonical container root directory for mounted workspaces")
+	cmd.Flags().StringVar(&containerHome, "home", initHome, "container $HOME mount path")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing config.toml")
 	return cmd
 }
 
-func (a *App) runInit(baseImage string, shell string, force bool) error {
+func (a *App) runInit(runtimeName string, baseImage string, shell string, canonicalRoot string, containerHome string, force bool) error {
+	if err := validateRuntimeName(runtimeName, false); err != nil {
+		return err
+	}
 	if strings.TrimSpace(baseImage) == "" {
 		return fmt.Errorf("--base-image is required")
 	}
 	if strings.TrimSpace(shell) == "" {
 		return fmt.Errorf("--shell is required")
+	}
+	if err := validateContainerAbsPath("--canonical-root", canonicalRoot); err != nil {
+		return err
+	}
+	if err := validateContainerAbsPath("--home", containerHome); err != nil {
+		return err
 	}
 	path, err := resolveConfigPath(a.configPath)
 	if err != nil {
@@ -57,10 +75,13 @@ func (a *App) runInit(baseImage string, shell string, force bool) error {
 
 	cfg := configFile{
 		Container: ContainerConfig{
-			BaseImage:    baseImage,
-			Shell:        shell,
-			SSH:          true,
-			ReadOnlyRoot: true,
+			Runtime:       strings.TrimSpace(runtimeName),
+			BaseImage:     baseImage,
+			Shell:         shell,
+			CanonicalRoot: filepath.Clean(strings.TrimSpace(canonicalRoot)),
+			Home:          filepath.Clean(strings.TrimSpace(containerHome)),
+			SSH:           true,
+			ReadOnlyRoot:  true,
 		},
 		State: StateConfig{Root: initStateRoot},
 	}
@@ -97,7 +118,7 @@ func (a *App) runInit(baseImage string, shell string, force bool) error {
 func renderInitialConfig(cfg configFile) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString("# work global configuration\n")
-	buf.WriteString("# Edit this file to change the default base image or shell.\n\n")
+	buf.WriteString("# Edit this file to change the default runtime, base image, shell, or container paths.\n\n")
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return nil, fmt.Errorf("render config: %w", err)
 	}

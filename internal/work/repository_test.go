@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -16,130 +17,278 @@ func TestProjectKeyForPathMatchesPiSessionKey(t *testing.T) {
 	}
 }
 
-func TestCreateRepositorySessionClonesCleanProject(t *testing.T) {
+func TestSingleRepoLazyWorktreeAndCleanup(t *testing.T) {
 	ctx := context.Background()
 	source := initTestGitRepo(t)
-	originURL := "git@example.com:2h2d/work-test.git"
-	if _, err := runGit(ctx, source, "remote", "add", "origin", originURL); err != nil {
+	if err := os.WriteFile(filepath.Join(source, ".env"), []byte("API_KEY=local\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	nested := filepath.Join(source, "nested")
-	if err := os.Mkdir(nested, 0o750); err != nil {
+
+	target, err := detectWorkspaceTarget(ctx, source, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(nested)
+	if target.Mode != workspaceModeWorktree {
+		t.Fatalf("mode = %q, want worktree", target.Mode)
+	}
 
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	cfg := testRepositoryConfig(stateRoot)
-	session, err := createRepositorySession(ctx, cfg, "feature")
+	session, _, sessionRoot, err := materializeSessionWorkspace(
+		ctx, cfg, ProjectConfig{}, target,
+		sessionCreateOptions{Name: "Fix Auth", CopyEnv: true},
+		runtimeDocker, "debian:13-slim", "/bin/bash",
+	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
+
+	if session.ContainerProjectPath != "/dev/source" {
+		t.Fatalf("container path = %q, want /dev/source", session.ContainerProjectPath)
+	}
+	if session.ContainerHome != "/home/work" {
+		t.Fatalf("container home = %q, want /home/work", session.ContainerHome)
+	}
+	if !strings.HasPrefix(session.Branch, "work/fix-auth-") {
+		t.Fatalf("branch = %q, want work/fix-auth-*", session.Branch)
+	}
+	if len(session.AttachedRepos) != 1 {
+		t.Fatalf("attached repos = %+v, want 1", session.AttachedRepos)
 	}
 
-	if session.Name != "feature" {
-		t.Fatalf("session name = %q, want feature", session.Name)
+	// Verify .env was copied and worktree is a real linked worktree pointing at source .git.
+	envData, err := os.ReadFile(filepath.Join(session.RepoPath, ".env"))
+	if err != nil || string(envData) != "API_KEY=local\n" {
+		t.Fatalf("copied .env = %q, %v", string(envData), err)
 	}
-	if session.Branch != "main" {
-		t.Fatalf("session branch = %q, want main", session.Branch)
+	dotGit, err := os.ReadFile(filepath.Join(session.RepoPath, ".git"))
+	if err != nil || !strings.Contains(string(dotGit), session.AttachedRepos[0].GitDir) {
+		t.Fatalf("worktree .git file = %q, want gitdir containing %q", string(dotGit), session.AttachedRepos[0].GitDir)
 	}
-	if session.Status != sessionStatusCloned {
-		t.Fatalf("session status = %q, want %q", session.Status, sessionStatusCloned)
-	}
-	if session.ContainerProjectPath != source {
-		t.Fatalf("container project path = %q, want %q", session.ContainerProjectPath, source)
-	}
-	wantRepoPath := filepath.Join(stateRoot, projectKeyForPath(source), session.ID, "repo")
-	if session.RepoPath != wantRepoPath {
-		t.Fatalf("repo path = %q, want %q", session.RepoPath, wantRepoPath)
-	}
-	assertPrivatePath(t, filepath.Dir(session.RepoPath), true, 0o700)
-	assertPrivatePath(t, session.HomePath, true, 0o700)
-	assertPrivatePath(t, session.LogsPath, true, 0o700)
-
-	cloneRoot, err := runGit(ctx, session.RepoPath, "rev-parse", "--show-toplevel")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonicalRepoPath, err := filepath.EvalSymlinks(session.RepoPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cloneRoot != canonicalRepoPath {
-		t.Fatalf("clone root = %q, want %q", cloneRoot, canonicalRepoPath)
-	}
-	cloneBranch, err := runGit(ctx, session.RepoPath, "branch", "--show-current")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cloneBranch != "main" {
-		t.Fatalf("clone branch = %q, want main", cloneBranch)
-	}
-	if _, err := os.Stat(filepath.Join(session.RepoPath, "README.md")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(session.RepoPath, ".git", "objects", "info", "alternates")); !os.IsNotExist(err) {
-		t.Fatalf("clone should not use alternates; stat error = %v", err)
-	}
-	cloneOriginURL, err := runGit(ctx, session.RepoPath, "remote", "get-url", "origin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cloneOriginURL != originURL {
-		t.Fatalf("clone origin URL = %q, want %q", cloneOriginURL, originURL)
+	gotBranch, err := runGit(ctx, session.RepoPath, "branch", "--show-current")
+	if err != nil || gotBranch != session.Branch {
+		t.Fatalf("worktree branch = %q (%v), want %q", gotBranch, err, session.Branch)
 	}
 
-	store, err := openStateStore(stateRoot)
+	// Clean removal via removeLinkedWorktree.
+	if err := removeLinkedWorktree(ctx, session.AttachedRepos[0].SourcePath, session.AttachedRepos[0].WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	wtList, err := runGit(ctx, source, "worktree", "list", "--porcelain")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.close() }()
-	persisted, err := store.getSession(ctx, session.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.RepoPath != session.RepoPath || persisted.ContainerProjectPath != source {
-		t.Fatalf("persisted session = %+v", persisted)
+	if strings.Contains(wtList, session.RepoPath) {
+		t.Fatalf("worktree still registered after remove:\n%s", wtList)
 	}
 }
 
-func TestCreateRepositorySessionRejectsDirtyProject(t *testing.T) {
+func TestWholeWorkspaceLazyMaterializationAndAttach(t *testing.T) {
 	ctx := context.Background()
-	source := initTestGitRepo(t)
-	if err := os.WriteFile(filepath.Join(source, "untracked.txt"), []byte("dirty\n"), 0o600); err != nil {
+	wsRoot := filepath.Join(t.TempDir(), "my-org")
+	if err := os.MkdirAll(filepath.Join(wsRoot, ".pi"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(source)
-
-	_, err := createRepositorySession(ctx, testRepositoryConfig(filepath.Join(t.TempDir(), "state")), "dirty")
-	if err == nil {
-		t.Fatal("createRepositorySession succeeded for dirty worktree")
+	if err := os.WriteFile(filepath.Join(wsRoot, "AGENTS.md"), []byte("# Workspace rules\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "working tree") || !strings.Contains(err.Error(), "untracked.txt") {
-		t.Fatalf("dirty error = %v", err)
+	if err := os.WriteFile(filepath.Join(wsRoot, ".pi", "settings.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-}
+	if err := os.MkdirAll(filepath.Join(wsRoot, "node_modules", "bigpkg"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "node_modules", "bigpkg", "index.js"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-func TestDetectGitProjectRejectsDetachedHead(t *testing.T) {
-	ctx := context.Background()
-	source := initTestGitRepo(t)
-	commit, err := runGit(ctx, source, "rev-parse", "HEAD")
+	// Create 5 child git repos (> lazyAutoAttachRepoLimit of 4).
+	for _, repoName := range []string{"alpha", "beta", "gamma", "delta", "epsilon"} {
+		initTestGitRepoAt(t, filepath.Join(wsRoot, repoName))
+	}
+
+	target, err := detectWorkspaceTarget(ctx, wsRoot, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runGit(ctx, source, "checkout", "--detach", commit); err != nil {
+	if target.Mode != workspaceModeWorkspace {
+		t.Fatalf("mode = %q, want workspace", target.Mode)
+	}
+
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	cfg := testRepositoryConfig(stateRoot)
+	session, _, sessionRoot, err := materializeSessionWorkspace(
+		ctx, cfg, ProjectConfig{}, target,
+		sessionCreateOptions{Name: "lazy-ws"},
+		runtimeDocker, "debian:13-slim", "/bin/bash",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
+
+	if session.ContainerProjectPath != "/dev/my-org" {
+		t.Fatalf("container path = %q, want /dev/my-org", session.ContainerProjectPath)
+	}
+	// Because there are 5 repos (> 4) and --repos was omitted, 0 repos should be attached up front!
+	if len(session.AttachedRepos) != 0 {
+		t.Fatalf("expected 0 lazily attached repos for 5-repo workspace, got %+v", session.AttachedRepos)
+	}
+	// Control files copied, heavy node_modules skipped, child repos not copied.
+	if _, err := os.Stat(filepath.Join(session.RepoPath, "AGENTS.md")); err != nil {
+		t.Fatalf("AGENTS.md missing from session workspace: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.RepoPath, ".pi", "settings.json")); err != nil {
+		t.Fatalf(".pi/settings.json missing from session workspace: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.RepoPath, "node_modules")); !os.IsNotExist(err) {
+		t.Fatalf("node_modules should not be copied into session workspace")
+	}
+	if _, err := os.Stat(filepath.Join(session.RepoPath, "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("child repo alpha should not exist before attach")
+	}
+
+	// Lazily attach alpha and beta.
+	newly, err := attachReposToSession(ctx, &session, []string{"alpha", "beta"}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newly) != 2 || len(session.AttachedRepos) != 2 {
+		t.Fatalf("attached = %d / total = %d, want 2/2", len(newly), len(session.AttachedRepos))
+	}
+
+	// Re-attaching alpha is idempotent.
+	again, err := attachReposToSession(ctx, &session, []string{"alpha"}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("expected idempotent re-attach to return 0, got %d", len(again))
+	}
+
+	// Verify alpha worktree works natively with git.
+	statusOut, err := runGit(ctx, filepath.Join(session.RepoPath, "alpha"), "status", "--porcelain")
+	if err != nil || statusOut != "" {
+		t.Fatalf("alpha worktree status = %q (%v)", statusOut, err)
+	}
+}
+
+func TestWholeWorkspaceAutoAttachesSmallWorkspace(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := filepath.Join(t.TempDir(), "small-ws")
+	for _, repoName := range []string{"api", "web"} {
+		initTestGitRepoAt(t, filepath.Join(wsRoot, repoName))
+	}
+
+	target, err := detectWorkspaceTarget(ctx, wsRoot, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	session, _, sessionRoot, err := materializeSessionWorkspace(
+		ctx, testRepositoryConfig(stateRoot), ProjectConfig{}, target,
+		sessionCreateOptions{Name: "small"},
+		runtimeDocker, "debian:13-slim", "/bin/bash",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
+
+	if len(session.AttachedRepos) != 2 {
+		t.Fatalf("expected 2 auto-attached repos for small workspace, got %+v", session.AttachedRepos)
+	}
+}
+
+func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
+	hostHome := filepath.Join(t.TempDir(), "host-home")
+	sessionHome := filepath.Join(t.TempDir(), "session-home")
+	if err := os.MkdirAll(hostHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sessionHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = detectGitProject(ctx, source)
-	if err == nil || !strings.Contains(err.Error(), "check out a branch") {
-		t.Fatalf("detached HEAD error = %v", err)
+	// Seed host gitconfig, ~/.config/git, ~/.pi/agent (with sessions & notes-telemetry), and caches.
+	if err := os.WriteFile(filepath.Join(hostHome, ".gitconfig"), []byte("[user]\n\tname = Test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostHome, ".config", "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	piKey := projectKeyForPath("/dev/my-org")
+	for _, dir := range []string{
+		filepath.Join(hostHome, ".pi", "agent", "sessions", piKey),
+		filepath.Join(hostHome, ".pi", "agent", "sessions", "--other-project--"),
+		filepath.Join(hostHome, ".pi", "agent", "notes-telemetry", piKey),
+		filepath.Join(hostHome, ".npm"),
+		filepath.Join(hostHome, ".cache", "uv"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(hostHome, ".pi", "agent", "settings.json"), []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostHome, ".pi", "agent", "sessions", "--other-project--", "secret.jsonl"), []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mounts, err := prepareSessionHomeAndMounts(sessionHome, "/home/work", "/dev/my-org", hostHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// settings.json copied, other project's sessions NOT copied!
+	if _, err := os.Stat(filepath.Join(sessionHome, ".pi", "agent", "settings.json")); err != nil {
+		t.Fatalf("settings.json was not copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".pi", "agent", "sessions", "--other-project--")); !os.IsNotExist(err) {
+		t.Fatal("other project's Pi sessions must not be copied into session home")
+	}
+
+	hasMount := func(target string, ro bool) bool {
+		for _, m := range mounts {
+			if m.Target == target && m.ReadOnly == ro {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasMount("/home/work/.gitconfig", true) {
+		t.Fatalf("missing read-only .gitconfig mount: %+v", mounts)
+	}
+	if !hasMount("/home/work/.config/git", true) {
+		t.Fatalf("missing read-only .config/git mount: %+v", mounts)
+	}
+	if !hasMount("/home/work/.pi/agent/sessions/"+piKey, false) {
+		t.Fatalf("missing scoped Pi sessions mount: %+v", mounts)
+	}
+	if !hasMount("/home/work/.pi/agent/notes-telemetry/"+piKey, false) {
+		t.Fatalf("missing scoped Pi notes-telemetry mount: %+v", mounts)
+	}
+
+	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "linux")
+	if len(cacheMounts) < 2 {
+		t.Fatalf("expected npm and uv cache mounts, got %+v", cacheMounts)
+	}
+	if !slices.Contains(cacheEnv, "XDG_CACHE_HOME=/cache") || !slices.Contains(cacheEnv, "NPM_CONFIG_CACHE=/cache/npm") || !slices.Contains(cacheEnv, "UV_CACHE_DIR=/cache/uv") {
+		t.Fatalf("unexpected cache env: %+v", cacheEnv)
 	}
 }
 
 func initTestGitRepo(t *testing.T) string {
 	t.Helper()
+	return initTestGitRepoAt(t, filepath.Join(t.TempDir(), "source"))
+}
+
+func initTestGitRepoAt(t *testing.T, repo string) string {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	ctx := context.Background()
-	repo := filepath.Join(t.TempDir(), "source")
 	if _, err := runGit(ctx, "", "init", "-b", "main", repo); err != nil {
 		t.Fatal(err)
 	}
@@ -165,14 +314,23 @@ func initTestGitRepo(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return root
+	canonical, err := evalSymlinksOrAbs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical
 }
 
 func testRepositoryConfig(stateRoot string) *Config {
 	return &Config{
 		Container: ContainerConfig{
-			BaseImage: "debian:13-slim",
-			Shell:     "/bin/bash",
+			Runtime:       runtimeDocker,
+			BaseImage:     "debian:13-slim",
+			Shell:         "/bin/bash",
+			CanonicalRoot: "/dev",
+			Home:          "/home/work",
+			SSH:           true,
+			ReadOnlyRoot:  true,
 		},
 		State: StateConfig{Root: stateRoot},
 	}

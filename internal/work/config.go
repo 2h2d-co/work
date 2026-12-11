@@ -11,7 +11,12 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const configEnv = "WORK_CONFIG"
+const (
+	configEnv            = "WORK_CONFIG"
+	defaultCanonicalRoot = "/dev"
+	defaultContainerHome = "/home/work"
+	defaultBuiltImage    = "work-base:debian13-mise"
+)
 
 // Config is the global work configuration loaded from config.toml.
 type Config struct {
@@ -24,10 +29,39 @@ type Config struct {
 
 // ContainerConfig contains defaults used when a project does not override them.
 type ContainerConfig struct {
-	BaseImage    string `toml:"base_image"`
-	Shell        string `toml:"shell"`
-	SSH          bool   `toml:"ssh"`
-	ReadOnlyRoot bool   `toml:"read_only_root"`
+	Runtime       string `toml:"runtime,omitempty"`
+	BaseImage     string `toml:"base_image"`
+	Shell         string `toml:"shell"`
+	CanonicalRoot string `toml:"canonical_root,omitempty"`
+	Home          string `toml:"home,omitempty"`
+	SSH           bool   `toml:"ssh"`
+	ReadOnlyRoot  bool   `toml:"read_only_root"`
+	CPUs          int    `toml:"cpus,omitempty"`
+	Memory        string `toml:"memory,omitempty"`
+}
+
+// EffectiveRuntime returns the configured container runtime or "auto".
+func (c ContainerConfig) EffectiveRuntime() string {
+	if strings.TrimSpace(c.Runtime) == "" {
+		return runtimeAuto
+	}
+	return strings.TrimSpace(c.Runtime)
+}
+
+// EffectiveCanonicalRoot returns the configured canonical container mount root or "/dev".
+func (c ContainerConfig) EffectiveCanonicalRoot() string {
+	if strings.TrimSpace(c.CanonicalRoot) == "" {
+		return defaultCanonicalRoot
+	}
+	return filepath.Clean(strings.TrimSpace(c.CanonicalRoot))
+}
+
+// EffectiveHome returns the configured container home directory or "/home/work".
+func (c ContainerConfig) EffectiveHome() string {
+	if strings.TrimSpace(c.Home) == "" {
+		return defaultContainerHome
+	}
+	return filepath.Clean(strings.TrimSpace(c.Home))
 }
 
 // StateConfig contains local state paths.
@@ -38,6 +72,43 @@ type StateConfig struct {
 type configFile struct {
 	Container ContainerConfig `toml:"container"`
 	State     StateConfig     `toml:"state"`
+}
+
+// ProjectConfig holds optional per-project or per-workspace settings from work.toml.
+type ProjectConfig struct {
+	Container   ProjectContainerConfig `toml:"container"`
+	CopyIgnored []string               `toml:"copy_ignored"`
+	Init        []string               `toml:"init"`
+}
+
+// ProjectContainerConfig holds optional container overrides in work.toml.
+type ProjectContainerConfig struct {
+	Runtime       string   `toml:"runtime"`
+	Image         string   `toml:"image"`
+	Containerfile string   `toml:"containerfile"`
+	Shell         string   `toml:"shell"`
+	CanonicalRoot string   `toml:"canonical_root"`
+	Home          string   `toml:"home"`
+	SSH           *bool    `toml:"ssh"`
+	ReadOnlyRoot  *bool    `toml:"read_only_root"`
+	CPUs          int      `toml:"cpus"`
+	Memory        string   `toml:"memory"`
+	CopyIgnored   []string `toml:"copy_ignored"`
+	Init          []string `toml:"init"`
+}
+
+func (p ProjectConfig) effectiveCopyIgnored() []string {
+	result := make([]string, 0, len(p.CopyIgnored)+len(p.Container.CopyIgnored))
+	result = append(result, p.CopyIgnored...)
+	result = append(result, p.Container.CopyIgnored...)
+	return result
+}
+
+func (p ProjectConfig) effectiveInit() []string {
+	result := make([]string, 0, len(p.Init)+len(p.Container.Init))
+	result = append(result, p.Init...)
+	result = append(result, p.Container.Init...)
+	return result
 }
 
 // DefaultConfigDir returns the global work config directory.
@@ -99,6 +170,34 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func loadProjectConfig(root string) (ProjectConfig, bool, error) {
+	path := filepath.Clean(filepath.Join(root, "work.toml"))
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, false, nil
+	}
+	if err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("read project config %s: %w", path, err)
+	}
+	var cfg ProjectConfig
+	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("parse project config %s: %w", path, err)
+	}
+	if err := validateRuntimeName(cfg.Container.Runtime, true); err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
+	if err := validateContainerAbsPath("container.canonical_root", cfg.Container.CanonicalRoot); err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
+	if err := validateContainerAbsPath("container.home", cfg.Container.Home); err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
+	if cfg.Container.CPUs < 0 {
+		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: container.cpus must be >= 0", path)
+	}
+	return cfg, true, nil
+}
+
 func resolveConfigPath(path string) (string, error) {
 	if path == "" {
 		path = os.Getenv(configEnv)
@@ -128,17 +227,59 @@ func (c *Config) load(data []byte) error {
 }
 
 func (c *Config) validate() error {
+	if err := validateRuntimeName(c.Container.Runtime, true); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.Container.BaseImage) == "" {
 		return errors.New("container.base_image is required")
 	}
 	if strings.TrimSpace(c.Container.Shell) == "" {
 		return errors.New("container.shell is required")
 	}
+	if err := validateContainerAbsPath("container.canonical_root", c.Container.CanonicalRoot); err != nil {
+		return err
+	}
+	if err := validateContainerAbsPath("container.home", c.Container.Home); err != nil {
+		return err
+	}
+	if c.Container.CPUs < 0 {
+		return errors.New("container.cpus must be >= 0")
+	}
 	if strings.TrimSpace(c.State.Root) == "" {
 		return errors.New("state.root is required")
 	}
 	if _, err := expandPath(c.State.Root); err != nil {
 		return fmt.Errorf("state.root: %w", err)
+	}
+	return nil
+}
+
+func validateRuntimeName(name string, allowEmpty bool) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		if allowEmpty {
+			return nil
+		}
+		return errors.New("container.runtime is required")
+	}
+	switch trimmed {
+	case runtimeAuto, runtimeDocker, runtimeApple:
+		return nil
+	default:
+		return fmt.Errorf("unsupported container.runtime %q; expected auto, docker, or apple", trimmed)
+	}
+}
+
+func validateContainerAbsPath(field string, value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%s must not contain NUL", field)
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("%s must be an absolute path starting with /", field)
 	}
 	return nil
 }
