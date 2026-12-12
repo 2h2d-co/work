@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-12
+
 ### Added
 
 - Support both Docker (`docker`) and Apple `container` (`apple`) runtimes with `auto` selection across macOS and Linux (`arm64` and `amd64`).
