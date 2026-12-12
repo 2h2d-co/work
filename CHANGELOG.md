@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Add host-side copy-on-write (`clonefile` on macOS APFS, `FICLONE` on Linux XFS/Btrfs) file and tree cloning, and lockfile-hashed dependency auto-seeding on `work on` and `work attach` (auto-detecting `pnpm-lock.yaml` and `package-lock.json`, supporting monorepo nested `node_modules`, near-hit delta pre-cloning, `work.toml` `[seed]` overrides, `container.auto_seed`, `--no-seed`, and `work prune` seed retention cleanup).
+- Mount a shared container-safe Go build cache (`GOCACHE=/cache/go/build`) and set `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries inside containers.
+
+### Fixed
+
+- Ensure baked `/mise/config.toml`, `/mise/mise.lock`, and `/mise/locks` in `debian13-mise.Containerfile` are world-readable (`0644` / `a+rX`) so non-root Linux Docker containers (`--user <uid>:<gid>`) can run baked Mise shims and `mise activate` without permission errors.
+- Retry transient `EACCES`/`EBUSY` errors briefly when removing session directories after container removal so macOS Docker VirtioFS nested mount teardown does not fail `work rm`.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

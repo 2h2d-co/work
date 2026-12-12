@@ -39,8 +39,9 @@ type pruneReportItem struct {
 }
 
 type pruneJSONOutput struct {
-	DryRun bool              `json:"dry_run"`
-	Items  []pruneReportItem `json:"items"`
+	DryRun      bool              `json:"dry_run"`
+	Items       []pruneReportItem `json:"items"`
+	PrunedSeeds []string          `json:"pruned_seeds,omitempty"`
 }
 
 func sessionToJSON(session sessionRecord, host string) sessionJSONOutput {
@@ -164,6 +165,7 @@ func (a *App) newOnCommand() *cobra.Command {
 	var runtimeFlag string
 	var host string
 	var copyEnv bool
+	var noSeed bool
 	var detach bool
 	var jsonOutput bool
 
@@ -182,7 +184,7 @@ func (a *App) newOnCommand() *cobra.Command {
 				optionalCfg, name, workspacePath, workspaceRoot, repos, runtimeFlag, host,
 			)
 			if isRemoteHost(rHost) {
-				remoteArgs := buildOnRemoteArgs(rName, rWS, rWSRoot, rRepos, branch, mountPath, rRuntime, copyEnv, detach, jsonOutput, trailingCmd)
+				remoteArgs := buildOnRemoteArgs(rName, rWS, rWSRoot, rRepos, branch, mountPath, rRuntime, copyEnv, noSeed, detach, jsonOutput, trailingCmd)
 				interactive := !detach && !jsonOutput
 				return a.dispatchRemoteWithOptions(cmd.Context(), rHost, interactive, forwardAgent, remoteArgs)
 			}
@@ -202,6 +204,7 @@ func (a *App) newOnCommand() *cobra.Command {
 				MountPath:          mountPath,
 				RuntimeOverride:    rRuntime,
 				CopyEnv:            copyEnv,
+				NoSeed:             noSeed,
 			}, detach, jsonOutput, trailingCmd)
 		},
 	}
@@ -214,12 +217,13 @@ func (a *App) newOnCommand() *cobra.Command {
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&copyEnv, "copy-env", false, "copy .env* files from source into the session workspace")
+	cmd.Flags().BoolVar(&noSeed, "no-seed", false, "skip copy-on-write dependency seeding for attached repositories")
 	cmd.Flags().BoolVarP(&detach, "detach", "d", false, "start container in the background without attaching a shell")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print session details as JSON (implies --detach unless a command is given)")
 	return cmd
 }
 
-func buildOnRemoteArgs(name, workspacePath string, workspaceRoot bool, repos []string, branch, mountPath, runtimeFlag string, copyEnv, detach, jsonOutput bool, trailingCmd []string) []string {
+func buildOnRemoteArgs(name, workspacePath string, workspaceRoot bool, repos []string, branch, mountPath, runtimeFlag string, copyEnv, noSeed, detach, jsonOutput bool, trailingCmd []string) []string {
 	args := []string{"on", name}
 	if workspacePath != "" {
 		args = append(args, "--workspace", workspacePath)
@@ -241,6 +245,9 @@ func buildOnRemoteArgs(name, workspacePath string, workspaceRoot bool, repos []s
 	}
 	if copyEnv {
 		args = append(args, "--copy-env")
+	}
+	if noSeed {
+		args = append(args, "--no-seed")
 	}
 	if detach {
 		args = append(args, "--detach")
@@ -313,6 +320,13 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		return err
 	}
 
+	if err := a.seedAttachedRepos(ctx, cfg, rt, session, session.AttachedRepos, opts.NoSeed); err != nil {
+		_ = rt.Remove(ctx, session.ContainerName)
+		_ = store.deleteSession(ctx, session.ID)
+		cleanupSessionArtifacts(ctx, session, sessionRoot)
+		return err
+	}
+
 	for _, initCmd := range projectCfg.effectiveInit() {
 		trimmed := strings.TrimSpace(initCmd)
 		if trimmed == "" {
@@ -366,13 +380,14 @@ func cleanupSessionArtifacts(ctx context.Context, session sessionRecord, session
 		_ = removeLinkedWorktree(ctx, repo.SourcePath, repo.WorktreePath)
 	}
 	if sessionRoot != "" {
-		_ = os.RemoveAll(sessionRoot)
+		_ = removeAllWithRetry(sessionRoot)
 	}
 }
 
 func (a *App) newAttachCommand() *cobra.Command {
 	var branch string
 	var copyEnv bool
+	var noSeed bool
 	var noRestart bool
 	var host string
 	var jsonOutput bool
@@ -393,6 +408,9 @@ func (a *App) newAttachCommand() *cobra.Command {
 				}
 				if copyEnv {
 					remoteArgs = append(remoteArgs, "--copy-env")
+				}
+				if noSeed {
+					remoteArgs = append(remoteArgs, "--no-seed")
 				}
 				if noRestart {
 					remoteArgs = append(remoteArgs, "--no-restart")
@@ -434,6 +452,17 @@ func (a *App) newAttachCommand() *cobra.Command {
 				}
 			}
 
+			if len(newlyAttached) > 0 && !noSeed && cfg.Container.AutoSeedEnabled() {
+				rt, rtErr := a.resolveSessionRuntime(cmd.Context(), cfg, session, "")
+				if rtErr == nil && rt.Available(cmd.Context()) == nil {
+					if err := a.seedAttachedRepos(cmd.Context(), cfg, rt, session, newlyAttached, noSeed); err != nil {
+						return err
+					}
+				} else if err := a.seedAttachedRepos(cmd.Context(), cfg, nil, session, newlyAttached, noSeed); err != nil {
+					return err
+				}
+			}
+
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(sessionToJSON(session, "local"))
 			}
@@ -449,6 +478,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&branch, "branch", "", "branch name for newly attached worktrees (defaults to session branch)")
 	cmd.Flags().BoolVar(&copyEnv, "copy-env", false, "copy .env* files from attached source repositories")
+	cmd.Flags().BoolVar(&noSeed, "no-seed", false, "skip copy-on-write dependency seeding for newly attached repositories")
 	cmd.Flags().BoolVar(&noRestart, "no-restart", false, "do not recreate a running container if a new .git mount is missing")
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print updated session details as JSON")
@@ -890,7 +920,7 @@ func (a *App) newRemoveCommand() *cobra.Command {
 				return err
 			}
 			sessionDir := filepath.Join(stateRoot, session.ProjectKey, session.ID)
-			if err := os.RemoveAll(sessionDir); err != nil && !force {
+			if err := removeAllWithRetry(sessionDir); err != nil && !force {
 				return fmt.Errorf("remove session directory %s: %w", sessionDir, err)
 			}
 			if err := store.deleteSession(cmd.Context(), session.ID); err != nil {
@@ -966,7 +996,7 @@ func (a *App) newPruneCommand() *cobra.Command {
 						_ = removeLinkedWorktree(cmd.Context(), repo.SourcePath, repo.WorktreePath)
 					}
 					sessionDir := filepath.Join(stateRoot, session.ProjectKey, session.ID)
-					_ = os.RemoveAll(sessionDir)
+					_ = removeAllWithRetry(sessionDir)
 					if delErr := store.deleteSession(cmd.Context(), session.ID); delErr != nil {
 						return delErr
 					}
@@ -974,11 +1004,17 @@ func (a *App) newPruneCommand() *cobra.Command {
 				items = append(items, item)
 			}
 
+			prunedSeeds := pruneAllSeeds(stateRoot, defaultSeedKeep, dryRun)
+
 			if jsonOutput {
-				return json.NewEncoder(a.out).Encode(pruneJSONOutput{DryRun: dryRun, Items: items})
+				return json.NewEncoder(a.out).Encode(pruneJSONOutput{
+					DryRun:      dryRun,
+					Items:       items,
+					PrunedSeeds: prunedSeeds,
+				})
 			}
-			if len(items) == 0 {
-				_, _ = fmt.Fprintln(a.out, "No stale sessions found.")
+			if len(items) == 0 && len(prunedSeeds) == 0 {
+				_, _ = fmt.Fprintln(a.out, "No stale sessions or seeds found.")
 				return nil
 			}
 			for _, item := range items {
@@ -987,6 +1023,13 @@ func (a *App) newPruneCommand() *cobra.Command {
 					action = "Would prune"
 				}
 				_, _ = fmt.Fprintf(a.out, "%s %s (%s): %s\n", action, item.ID, item.Name, item.Reason)
+			}
+			for _, seedPath := range prunedSeeds {
+				action := "Pruned seed"
+				if dryRun {
+					action = "Would prune seed"
+				}
+				_, _ = fmt.Fprintf(a.out, "%s %s\n", action, seedPath)
 			}
 			return nil
 		},

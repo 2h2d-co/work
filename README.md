@@ -8,8 +8,8 @@ It creates fast, lazy linked Git worktrees for both single repositories and mult
 
 ```sh
 work init [--runtime auto|docker|apple] [--base-image IMAGE] [--shell SHELL] [--canonical-root PATH] [--home PATH] [--mise-config PATH] [--mise-exclude t1,t2] [--cache-root PATH] [--force]
-work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--copy-env] [--detach] [--json] [-- cmd...]
-work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
+work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--copy-env] [--no-seed] [--detach] [--json] [-- cmd...]
+work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-seed] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
 work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [-- cmd...]
 work stop <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
 work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--host SSH_HOST|ALIAS] [--tty] -- <cmd...>
@@ -37,6 +37,7 @@ read_only_root = true
 mise_config = "~/.config/mise/config.toml"
 mise_exclude = []
 env_passthrough = []
+auto_seed = true
 
 [state]
 root = "~/.local/state/work"
@@ -76,7 +77,24 @@ memory = "8G"
 copy_ignored = [".env", ".env.local"]
 env_passthrough = ["CLOUDFLARE_API_TOKEN"]
 init = ["mise trust"]
+
+# Optional copy-on-write dependency seeding overrides:
+# [seed]
+# enabled = true
+# lockfile = "pnpm-lock.yaml"
+# command = "pnpm install --frozen-lockfile"
+# paths = ["node_modules"]
+# keep = 2
 ```
+
+## Copy-on-write (CoW) dependency seeding & caches
+
+When `state.root` lives on a copy-on-write filesystem (macOS APFS `clonefile` or Linux XFS/Btrfs `FICLONE`), `work on` and `work attach` automatically seed Linux-native dependencies for each newly attached repository (disable globally with `container.auto_seed = false`, per project with `[seed] enabled = false` in `work.toml`, or per invocation with `--no-seed`):
+
+- **Auto-detection:** detects `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`) or `package-lock.json` (`npm ci --ignore-scripts`), or uses explicit `[seed]` overrides in `work.toml`.
+- **Exact hit:** hashes the lockfile and CoW-clones `<state.root>/seeds/<linux-platform>/<repo-key>/<hash>/tree/*` directly into the new worktree on the host filesystem (sub-100ms, zero extra disk blocks, works for monorepo nested `node_modules`).
+- **Near-hit & cold miss:** on a lockfile bump, CoW-clones the newest prior seed before running the container install so only the delta is applied, then snapshots the result atomically and retains the newest `keep` (default `2`) seeds per repository. Stale seeds are also cleaned up by `work prune`.
+- **Caches:** mounts `GOCACHE=/cache/go/build` alongside `MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, and `GOMODCACHE`, and sets `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries. On non-CoW filesystems (e.g. ext4), auto-seeding skips cleanly.
 
 ## Workspaces, lazy worktrees, and zero-restart attach
 

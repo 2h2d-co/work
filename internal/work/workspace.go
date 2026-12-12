@@ -36,6 +36,7 @@ type sessionCreateOptions struct {
 	MountPath          string
 	RuntimeOverride    string
 	CopyEnv            bool
+	NoSeed             bool
 }
 
 func detectWorkspaceTarget(ctx context.Context, targetDir string, forceWorkspaceRoot bool) (workspaceTarget, error) {
@@ -409,7 +410,7 @@ func materializeWorkspaceControlFiles(sourceRoot string, destRoot string) error 
 			continue
 		}
 		if info.Mode().IsRegular() && info.Size() <= maxControlFileSizeBytes {
-			if err := copyFile(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
@@ -469,7 +470,7 @@ func copyWorkspaceDirSkippingRepos(srcDir string, dstDir string) error {
 			continue
 		}
 		if info.Mode().IsRegular() && info.Size() <= maxControlFileSizeBytes {
-			if err := copyFile(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
@@ -508,7 +509,7 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			return err
 		}
-		if err := copyFile(src, dst, info.Mode().Perm()); err != nil {
+		if err := cloneFileCoW(src, dst, info.Mode().Perm()); err != nil {
 			return err
 		}
 	}
@@ -717,10 +718,11 @@ func prepareSessionHomeAndMounts(
 // discoverHostCacheMounts returns OS-safe package/download cache bind mounts.
 // It deliberately never mounts host MISE_DATA_DIR (~/.local/share/mise) because
 // installed tool binaries are OS/architecture-specific (e.g. macOS Mach-O vs Linux ELF).
-func discoverHostCacheMounts(hostHome string, cacheRootOverride string, goos string) ([]mountSpec, []string) {
+func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoot string, goos string) ([]mountSpec, []string) {
 	var mounts []mountSpec
 	env := []string{
 		"XDG_CACHE_HOME=" + containerCacheMountPoint,
+		"UV_LINK_MODE=copy",
 	}
 
 	if strings.TrimSpace(cacheRootOverride) != "" {
@@ -735,6 +737,7 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, goos str
 			{sub: "uv", target: path.Join(containerCacheMountPoint, "uv"), envKey: "UV_CACHE_DIR"},
 			{sub: "npm", target: path.Join(containerCacheMountPoint, "npm"), envKey: "NPM_CONFIG_CACHE"},
 			{sub: filepath.Join("go", "pkg", "mod"), target: path.Join(containerCacheMountPoint, "go", "pkg", "mod"), envKey: "GOMODCACHE"},
+			{sub: filepath.Join("go", "build"), target: path.Join(containerCacheMountPoint, "go", "build"), envKey: "GOCACHE"},
 		}
 		for _, e := range entries {
 			src := filepath.Join(root, e.sub)
@@ -745,6 +748,17 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, goos str
 			env = append(env, e.envKey+"="+e.target)
 		}
 		return mounts, env
+	}
+
+	// Provision a container-safe Go build cache under stateRoot so repeated `go test` / `go build`
+	// runs across sessions reuse compiled packages without sharing macOS host build artifacts.
+	if strings.TrimSpace(stateRoot) != "" {
+		goBuildDir := filepath.Join(filepath.Clean(stateRoot), "cache", "go-build")
+		if err := os.MkdirAll(goBuildDir, 0o750); err == nil {
+			goBuildTarget := path.Join(containerCacheMountPoint, "go", "build")
+			mounts = append(mounts, mountSpec{Source: goBuildDir, Target: goBuildTarget})
+			env = append(env, "GOCACHE="+goBuildTarget)
+		}
 	}
 
 	if strings.TrimSpace(hostHome) == "" {
@@ -916,7 +930,11 @@ func buildContainerStartSpec(
 	if err != nil {
 		return containerStartSpec{}, err
 	}
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, runtime.GOOS)
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return containerStartSpec{}, err
+	}
+	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, stateRoot, runtime.GOOS)
 	mounts = append(mounts, cacheMounts...)
 
 	env := []string{
@@ -987,7 +1005,7 @@ func copyDirExcluding(srcDir string, dstDir string, excludeTop map[string]struct
 			continue
 		}
 		if info.Mode().IsRegular() {
-			if err := copyFile(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}

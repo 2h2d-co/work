@@ -116,7 +116,7 @@ func (a *App) runInit(
 	if err := ensurePrivateDir(filepath.Dir(path), "config directory"); err != nil {
 		return err
 	}
-	if err := atomicWriteFileMode(path, data, 0o600); err != nil {
+	if err := atomicWritePrivateFile(path, data); err != nil {
 		return err
 	}
 

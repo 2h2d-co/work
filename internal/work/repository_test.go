@@ -273,11 +273,14 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatalf("missing scoped Pi notes-telemetry mount: %+v", mounts)
 	}
 
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "", "linux")
+	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "", "", "linux")
 	if len(cacheMounts) < 2 {
 		t.Fatalf("expected npm and uv cache mounts, got %+v", cacheMounts)
 	}
-	if !slices.Contains(cacheEnv, "XDG_CACHE_HOME=/cache") || !slices.Contains(cacheEnv, "NPM_CONFIG_CACHE=/cache/npm") || !slices.Contains(cacheEnv, "UV_CACHE_DIR=/cache/uv") {
+	if !slices.Contains(cacheEnv, "XDG_CACHE_HOME=/cache") ||
+		!slices.Contains(cacheEnv, "NPM_CONFIG_CACHE=/cache/npm") ||
+		!slices.Contains(cacheEnv, "UV_CACHE_DIR=/cache/uv") ||
+		!slices.Contains(cacheEnv, "UV_LINK_MODE=copy") {
 		t.Fatalf("unexpected cache env: %+v", cacheEnv)
 	}
 }

@@ -27,7 +27,8 @@ func TestDiscoverHostCacheMountsNeverMountsHostMiseDataDir(t *testing.T) {
 		}
 	}
 
-	mounts, env := discoverHostCacheMounts(home, "", "darwin")
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	mounts, env := discoverHostCacheMounts(home, "", stateRoot, "darwin")
 	for _, m := range mounts {
 		if strings.Contains(m.Source, filepath.Join(".local", "share", "mise")) {
 			t.Fatalf("host MISE_DATA_DIR must never be mounted into Linux containers: %+v", m)
@@ -38,18 +39,25 @@ func TestDiscoverHostCacheMountsNeverMountsHostMiseDataDir(t *testing.T) {
 			t.Fatalf("discoverHostCacheMounts must not override MISE_DATA_DIR: %v", env)
 		}
 	}
-	if !slices.Contains(env, "MISE_CACHE_DIR=/cache/mise") || !slices.Contains(env, "PNPM_STORE_DIR=/cache/pnpm/store") || !slices.Contains(env, "GOMODCACHE=/cache/go/pkg/mod") {
+	if !slices.Contains(env, "MISE_CACHE_DIR=/cache/mise") ||
+		!slices.Contains(env, "PNPM_STORE_DIR=/cache/pnpm/store") ||
+		!slices.Contains(env, "GOMODCACHE=/cache/go/pkg/mod") ||
+		!slices.Contains(env, "GOCACHE=/cache/go/build") ||
+		!slices.Contains(env, "UV_LINK_MODE=copy") {
 		t.Fatalf("expected OS-safe cache env vars, got %v", env)
 	}
 }
 
 func TestDiscoverHostCacheMountsUsesExplicitCacheRoot(t *testing.T) {
 	cacheRoot := filepath.Join(t.TempDir(), "srv-cache")
-	mounts, env := discoverHostCacheMounts("/ignored", cacheRoot, "linux")
-	if len(mounts) != 5 {
-		t.Fatalf("expected 5 cache mounts under cache_root, got %d: %+v", len(mounts), mounts)
+	mounts, env := discoverHostCacheMounts("/ignored", cacheRoot, "", "linux")
+	if len(mounts) != 6 {
+		t.Fatalf("expected 6 cache mounts under cache_root, got %d: %+v", len(mounts), mounts)
 	}
-	if !slices.Contains(env, "MISE_CACHE_DIR=/cache/mise") || !slices.Contains(env, "UV_CACHE_DIR=/cache/uv") {
+	if !slices.Contains(env, "MISE_CACHE_DIR=/cache/mise") ||
+		!slices.Contains(env, "UV_CACHE_DIR=/cache/uv") ||
+		!slices.Contains(env, "GOCACHE=/cache/go/build") ||
+		!slices.Contains(env, "UV_LINK_MODE=copy") {
 		t.Fatalf("env = %v", env)
 	}
 }

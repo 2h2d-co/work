@@ -113,7 +113,7 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 		if sshOverride {
 			needsSSHOverride = true
 		}
-		if err := atomicWriteFileMode(filepath.Join(sessionHome, ".gitconfig"), []byte(sanitized), 0o600); err != nil {
+		if err := atomicWritePrivateFile(filepath.Join(sessionHome, ".gitconfig"), []byte(sanitized)); err != nil {
 			return nil, fmt.Errorf("write session .gitconfig: %w", err)
 		}
 	}
@@ -146,7 +146,7 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 				if sshOverride {
 					needsSSHOverride = true
 				}
-				if err := atomicWriteFileMode(dstPath, []byte(sanitized), 0o600); err != nil {
+				if err := atomicWritePrivateFile(dstPath, []byte(sanitized)); err != nil {
 					return nil, fmt.Errorf("write session git config: %w", err)
 				}
 				continue

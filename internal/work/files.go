@@ -6,9 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
-func atomicWriteFileMode(path string, data []byte, mode os.FileMode) (err error) {
+func atomicWritePrivateFile(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
@@ -24,7 +25,7 @@ func atomicWriteFileMode(path string, data []byte, mode os.FileMode) (err error)
 		}
 	}()
 
-	if err := tmp.Chmod(mode); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		return errors.Join(err, tmp.Close())
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -127,4 +128,33 @@ func ensurePrivateInfo(path string, label string, info os.FileInfo, wantDir bool
 		return fmt.Errorf("%s %s is owned by uid %d, want uid %d", label, path, ownerUID, currentUID)
 	}
 	return nil
+}
+
+// removeAllWithRetry removes path and retries briefly on transient permission/busy
+// errors caused by macOS Docker/VirtioFS releasing nested bind-mount points
+// asynchronously after container removal.
+func removeAllWithRetry(path string) error {
+	backoffs := []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		600 * time.Millisecond,
+		800 * time.Millisecond,
+	}
+	err := os.RemoveAll(path)
+	for _, wait := range backoffs {
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, os.ErrPermission) &&
+			!errors.Is(err, syscall.EACCES) &&
+			!errors.Is(err, syscall.EBUSY) &&
+			!errors.Is(err, syscall.ENOTEMPTY) {
+			return err
+		}
+		time.Sleep(wait)
+		err = os.RemoveAll(path)
+	}
+	return err
 }

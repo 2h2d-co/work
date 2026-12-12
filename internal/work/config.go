@@ -44,6 +44,12 @@ type ContainerConfig struct {
 	MiseConfig     string   `toml:"mise_config,omitempty"`
 	MiseExclude    []string `toml:"mise_exclude,omitempty"`
 	EnvPassthrough []string `toml:"env_passthrough,omitempty"`
+	AutoSeed       *bool    `toml:"auto_seed,omitempty"`
+}
+
+// AutoSeedEnabled reports whether copy-on-write dependency auto-seeding is enabled (default true).
+func (c ContainerConfig) AutoSeedEnabled() bool {
+	return boolOrDefault(c.AutoSeed, true)
 }
 
 // EffectiveRuntime returns the configured container runtime or "auto".
@@ -142,6 +148,7 @@ type configFile struct {
 // ProjectConfig holds optional per-project or per-workspace settings from work.toml.
 type ProjectConfig struct {
 	Container      ProjectContainerConfig `toml:"container"`
+	Seed           SeedConfig             `toml:"seed,omitempty"`
 	CopyIgnored    []string               `toml:"copy_ignored"`
 	Init           []string               `toml:"init"`
 	EnvPassthrough []string               `toml:"env_passthrough"`

@@ -382,6 +382,8 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 }
 
 func TestRemoteHostDispatch(t *testing.T) {
+	t.Setenv("WORK_CONFIG", filepath.Join(t.TempDir(), "nonexistent.toml"))
+
 	type remoteCall struct {
 		host        string
 		allocateTTY bool
