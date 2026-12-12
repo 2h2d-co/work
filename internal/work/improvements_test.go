@@ -163,6 +163,8 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	for _, dir := range []string{
 		filepath.Join(hostHome, ".pi", "agent"),
 		filepath.Join(hostHome, ".gemini", "antigravity-cli"),
+		filepath.Join(hostHome, ".codex"),
+		filepath.Join(hostHome, ".claude"),
 		filepath.Join(hostHome, ".config", "gh"),
 		filepath.Join(hostHome, ".azure"),
 		filepath.Join(hostHome, ".config", ".wrangler"),
@@ -170,6 +172,12 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(hostHome, ".gemini", "oauth_creds.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostHome, ".claude.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(hostHome, ".pi", "agent", "settings.json"), []byte(`{"ok":true}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -197,6 +205,18 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	}
 	if _, ok := targets["/home/work/.gemini/antigravity-cli"]; !ok {
 		t.Fatalf("missing agy mount: %+v", mounts)
+	}
+	if _, ok := targets["/home/work/.gemini/oauth_creds.json"]; !ok {
+		t.Fatalf("missing agy oauth_creds mount: %+v", mounts)
+	}
+	if _, ok := targets["/home/work/.codex"]; !ok {
+		t.Fatalf("missing codex mount: %+v", mounts)
+	}
+	if _, ok := targets["/home/work/.claude"]; !ok {
+		t.Fatalf("missing claude mount: %+v", mounts)
+	}
+	if _, ok := targets["/home/work/.claude.json"]; !ok {
+		t.Fatalf("missing claude.json mount: %+v", mounts)
 	}
 	if ghMount, ok := targets["/home/work/.config/gh"]; !ok || !ghMount.ReadOnly {
 		t.Fatalf("expected read-only gh mount, got %+v", mounts)

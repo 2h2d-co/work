@@ -32,12 +32,23 @@ fi
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
 
-archive="work_${version}_darwin_arm64.tar.gz"
 go_bin=${RELEASE_GO_PATH:-go}
 if [[ $("$go_bin" env GOVERSION) != go1.27.5 ]]; then
 	echo "release builds require Go 1.27.5" >&2
 	exit 1
 fi
+
+goos=$("$go_bin" env GOOS)
+goarch=$("$go_bin" env GOARCH)
+case "${goos}_${goarch}" in
+	darwin_arm64 | linux_amd64 | linux_arm64) ;;
+	*)
+		echo "unsupported release target: ${goos}_${goarch}" >&2
+		exit 1
+		;;
+esac
+
+archive="work_${version}_${goos}_${goarch}.tar.gz"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
@@ -63,25 +74,37 @@ TZ=UTC touch -t 197001010000 \
 	"$stage/docs/images/debian13-mise.Containerfile" \
 	"$stage/work"
 
-(
-	cd "$stage"
-	COPYFILE_DISABLE=1 /usr/bin/tar \
-		--format=ustar \
-		--uid 0 \
-		--gid 0 \
-		--uname root \
-		--gname root \
-		-cf - \
-		LICENSE \
-		README.md \
-		docs/images/debian13-mise.Containerfile \
-		work
-) | /usr/bin/gzip -n >"$output/$archive"
+if [[ $goos == darwin ]]; then
+	(
+		cd "$stage"
+		COPYFILE_DISABLE=1 /usr/bin/tar \
+			--format=ustar \
+			--uid 0 \
+			--gid 0 \
+			--uname root \
+			--gname root \
+			-cf - \
+			LICENSE \
+			README.md \
+			docs/images/debian13-mise.Containerfile \
+			work
+	) | /usr/bin/gzip -n >"$output/$archive"
+else
+	(
+		cd "$stage"
+		tar \
+			--format=ustar \
+			--sort=name \
+			--mtime='UTC 1970-01-01' \
+			--owner=0 \
+			--group=0 \
+			--numeric-owner \
+			-cf - \
+			LICENSE \
+			README.md \
+			docs/images/debian13-mise.Containerfile \
+			work
+	) | gzip -n >"$output/$archive"
+fi
 
-(
-	cd "$output"
-	shasum -a 256 "$archive" >checksums.txt
-	shasum -a 256 checksums.txt "$archive" >release-manifest.sha256
-)
-
-scripts/validate-release.sh "$version" "$output"
+echo "$output/$archive"

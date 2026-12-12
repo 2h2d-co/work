@@ -576,10 +576,11 @@ func prepareSessionHomeAndMounts(
 		}
 	}
 
-	// Antigravity CLI (agy): bind-mount ~/.gemini/antigravity-cli when present so auth and
-	// canonical-path conversations persist across container sessions on the same host.
+	// Antigravity CLI (agy): bind-mount ~/.gemini/antigravity-cli (plus OAuth/config files
+	// under ~/.gemini when present) so auth and canonical-path conversations persist on the host.
 	if tools.AgyEnabled() {
-		hostAgyDir := filepath.Join(hostHome, ".gemini", "antigravity-cli")
+		hostGeminiDir := filepath.Join(hostHome, ".gemini")
+		hostAgyDir := filepath.Join(hostGeminiDir, "antigravity-cli")
 		if info, err := os.Stat(hostAgyDir); err == nil && info.IsDir() {
 			if err := os.MkdirAll(filepath.Join(sessionHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
 				return nil, nil, err
@@ -587,6 +588,72 @@ func prepareSessionHomeAndMounts(
 			mounts = append(mounts, mountSpec{
 				Source: hostAgyDir,
 				Target: path.Join(containerHome, ".gemini", "antigravity-cli"),
+			})
+			for _, extra := range []struct {
+				name     string
+				readOnly bool
+				isDir    bool
+			}{
+				{name: "oauth_creds.json", readOnly: false},
+				{name: "google_accounts.json", readOnly: true},
+				{name: "settings.json", readOnly: true},
+				{name: "skills", readOnly: true, isDir: true},
+			} {
+				src := filepath.Join(hostGeminiDir, extra.name)
+				eInfo, eErr := os.Stat(src)
+				if eErr != nil {
+					continue
+				}
+				if extra.isDir && !eInfo.IsDir() || !extra.isDir && !eInfo.Mode().IsRegular() {
+					continue
+				}
+				if extra.isDir {
+					if err := os.MkdirAll(filepath.Join(sessionHome, ".gemini", extra.name), 0o700); err != nil {
+						return nil, nil, err
+					}
+				}
+				mounts = append(mounts, mountSpec{
+					Source:   src,
+					Target:   path.Join(containerHome, ".gemini", extra.name),
+					ReadOnly: extra.readOnly,
+				})
+			}
+		}
+	}
+
+	// OpenAI Codex CLI: bind-mount ~/.codex when present so auth.json, sessions, and
+	// global state persist across container sessions on the same host.
+	if tools.CodexEnabled() {
+		hostCodexDir := filepath.Join(hostHome, ".codex")
+		if info, err := os.Stat(hostCodexDir); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".codex"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostCodexDir,
+				Target: path.Join(containerHome, ".codex"),
+			})
+		}
+	}
+
+	// Claude Code: bind-mount ~/.claude and ~/.claude.json when present so Linux credentials,
+	// settings, and project transcripts persist across container sessions on the same host.
+	if tools.ClaudeEnabled() {
+		hostClaudeDir := filepath.Join(hostHome, ".claude")
+		if info, err := os.Stat(hostClaudeDir); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".claude"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostClaudeDir,
+				Target: path.Join(containerHome, ".claude"),
+			})
+		}
+		hostClaudeJSON := filepath.Join(hostHome, ".claude.json")
+		if info, err := os.Stat(hostClaudeJSON); err == nil && info.Mode().IsRegular() {
+			mounts = append(mounts, mountSpec{
+				Source: hostClaudeJSON,
+				Target: path.Join(containerHome, ".claude.json"),
 			})
 		}
 	}

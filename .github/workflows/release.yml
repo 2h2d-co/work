@@ -283,11 +283,15 @@ jobs:
           fi
 
           cd release-artifacts
-          archive="work_${VERSION}_darwin_arm64.tar.gz"
+          archives=(
+            "work_${VERSION}_darwin_arm64.tar.gz"
+            "work_${VERSION}_linux_amd64.tar.gz"
+            "work_${VERSION}_linux_arm64.tar.gz"
+          )
           expected_files=$(printf '%s\n' \
             "checksums.txt" \
             "release-manifest.sha256" \
-            "$archive")
+            "${archives[@]}" | LC_ALL=C sort)
           actual_files=$(find . -maxdepth 1 -type f -print | sed 's|^\./||' | LC_ALL=C sort)
           if [[ $actual_files != "$expected_files" ]]; then
             echo "release artifact contains unexpected files" >&2
@@ -300,13 +304,13 @@ jobs:
             exit 1
           fi
           manifest_files=$(awk '{print $2}' release-manifest.sha256)
-          expected_manifest_files=$(printf '%s\n' "checksums.txt" "$archive")
+          expected_manifest_files=$(printf '%s\n' "checksums.txt" "${archives[@]}")
           if [[ $manifest_files != "$expected_manifest_files" ]]; then
             echo "release manifest does not contain the exact expected assets" >&2
             exit 1
           fi
           shasum -a 256 -c release-manifest.sha256
-          shasum -a 256 "$archive" > "$RUNNER_TEMP/expected-checksums.txt"
+          shasum -a 256 "${archives[@]}" > "$RUNNER_TEMP/expected-checksums.txt"
           cmp "$RUNNER_TEMP/expected-checksums.txt" checksums.txt
 
           expected_archive_files=$(printf '%s\n' \
@@ -314,11 +318,13 @@ jobs:
             "README.md" \
             "docs/images/debian13-mise.Containerfile" \
             "work")
-          actual_archive_files=$(tar -tzf "$archive" | LC_ALL=C sort)
-          if [[ $actual_archive_files != "$expected_archive_files" ]]; then
-            echo "$archive contains unexpected files" >&2
-            exit 1
-          fi
+          for archive in "${archives[@]}"; do
+            actual_archive_files=$(tar -tzf "$archive" | LC_ALL=C sort)
+            if [[ $actual_archive_files != "$expected_archive_files" ]]; then
+              echo "$archive contains unexpected files" >&2
+              exit 1
+            fi
+          done
 
       - name: Create GitHub release
         shell: bash

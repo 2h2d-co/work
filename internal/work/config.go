@@ -80,6 +80,8 @@ type StateConfig struct {
 type ToolsConfig struct {
 	Pi         *bool `toml:"pi,omitempty"`
 	Agy        *bool `toml:"agy,omitempty"`
+	Codex      *bool `toml:"codex,omitempty"`
+	Claude     *bool `toml:"claude,omitempty"`
 	GH         *bool `toml:"gh,omitempty"`
 	Azure      *bool `toml:"azure,omitempty"`
 	Cloudflare *bool `toml:"cloudflare,omitempty"`
@@ -97,6 +99,12 @@ func (t ToolsConfig) PiEnabled() bool { return boolOrDefault(t.Pi, true) }
 
 // AgyEnabled reports whether host Antigravity CLI state mounting is enabled.
 func (t ToolsConfig) AgyEnabled() bool { return boolOrDefault(t.Agy, true) }
+
+// CodexEnabled reports whether host Codex CLI state mounting is enabled.
+func (t ToolsConfig) CodexEnabled() bool { return boolOrDefault(t.Codex, true) }
+
+// ClaudeEnabled reports whether host Claude Code state mounting is enabled.
+func (t ToolsConfig) ClaudeEnabled() bool { return boolOrDefault(t.Claude, true) }
 
 // GHEnabled reports whether read-only host gh config mounting is enabled.
 func (t ToolsConfig) GHEnabled() bool { return boolOrDefault(t.GH, true) }

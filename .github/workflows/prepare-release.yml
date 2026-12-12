@@ -74,12 +74,22 @@ jobs:
           go test -race -mod=readonly ./...
 
   build:
-    name: Build release artifacts
+    name: Build ${{ matrix.target }}
     needs: validate
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin_arm64
+            runner: macos-15
+          - target: linux_amd64
+            runner: ubuntu-24.04
+          - target: linux_arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +105,7 @@ jobs:
           check-latest: false
           cache: false
 
-      - name: Build release artifacts
+      - name: Build target archive
         shell: bash
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -127,9 +137,71 @@ jobs:
             exit 1
           fi
           git -c tag.gpgSign=false tag "$tag"
-          release_dir="$RUNNER_TEMP/go-release"
+          release_dir="$RUNNER_TEMP/go-target-release"
           RELEASE_GO_PATH=$(command -v go) \
             scripts/package-release.sh "$VERSION" "$release_dir"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: work-archive-${{ matrix.target }}-${{ inputs.version }}-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/go-target-release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Assemble prepared release artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Download darwin_arm64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: work-archive-darwin_arm64-${{ inputs.version }}-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/go-release
+
+      - name: Download linux_amd64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: work-archive-linux_amd64-${{ inputs.version }}-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/go-release
+
+      - name: Download linux_arm64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: work-archive-linux_arm64-${{ inputs.version }}-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/go-release
+
+      - name: Generate and validate manifest
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          release_dir="$RUNNER_TEMP/go-release"
+          archives=(
+            "work_${VERSION}_darwin_arm64.tar.gz"
+            "work_${VERSION}_linux_amd64.tar.gz"
+            "work_${VERSION}_linux_arm64.tar.gz"
+          )
+          (
+            cd "$release_dir"
+            shasum -a 256 "${archives[@]}" > checksums.txt
+            shasum -a 256 checksums.txt "${archives[@]}" > release-manifest.sha256
+          )
+          scripts/validate-release.sh "$VERSION" "$release_dir"
 
       - name: Upload prepared release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -45,6 +45,8 @@ root = "~/.local/state/work"
 [tools]
 pi = true
 agy = true
+codex = true
+claude = true
 gh = true
 azure = false
 cloudflare = false
@@ -103,7 +105,9 @@ When baking from a host `mise.toml`, `work` automatically filters macOS-only too
 - **Git & SSH commit signing:** `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) into the session home, sanitizes host Git config paths from host `$HOME` to container `$HOME`, strips macOS-only signing helpers (overriding `gpg.ssh.program=ssh-keygen`), and forwards the SSH agent socket.
 - **Agent & CLI integration (`[tools]`):**
   - `pi` (default `true`): copies host `~/.pi/agent` excluding `sessions/` and `notes-telemetry/`, and creates & bind-mounts the canonical project's `sessions/<key>` directory writable so transcripts persist across `work rm`.
-  - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` when present.
+  - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` plus `~/.gemini/{oauth_creds.json,google_accounts.json,settings.json,skills}` when present.
+  - `codex` (default `true`): bind-mounts host `~/.codex` when present so `auth.json`, sessions, and global state persist across container sessions.
+  - `claude` (default `true`): bind-mounts host `~/.claude` and `~/.claude.json` when present so Linux credentials, settings, and project transcripts persist across container sessions.
   - `gh` (default `true`): bind-mounts host `~/.config/gh` read-only when present.
   - `azure` / `cloudflare` (opt-in `false`): bind-mounts `~/.azure` and `~/.config/.wrangler` / `~/.wrangler` when enabled and present.
 
