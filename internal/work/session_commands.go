@@ -31,6 +31,18 @@ type sessionJSONOutput struct {
 	Status        string   `json:"status"`
 }
 
+type pruneReportItem struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+	Pruned bool   `json:"pruned"`
+}
+
+type pruneJSONOutput struct {
+	DryRun bool              `json:"dry_run"`
+	Items  []pruneReportItem `json:"items"`
+}
+
 func sessionToJSON(session sessionRecord, host string) sessionJSONOutput {
 	if host == "" {
 		host = "local"
@@ -70,6 +82,79 @@ func splitNameAndTrailingCommand(cmd *cobra.Command, args []string) (string, []s
 	return args[0], args[dash:], nil
 }
 
+// resolveOnAliases expands workspace/host aliases from config.toml for `work on`.
+// Supports both `--workspace <alias>` and `<workspace-alias>/<session-name>` shorthand.
+func resolveOnAliases(
+	cfg *Config,
+	name string,
+	workspacePath string,
+	workspaceRoot bool,
+	repos []string,
+	runtimeFlag string,
+	host string,
+) (resolvedName, resolvedWorkspace string, resolvedWorkspaceRoot bool, resolvedRepos []string, resolvedRuntime, resolvedHost string, forwardAgent bool) {
+	resolvedName = name
+	resolvedWorkspace = workspacePath
+	resolvedWorkspaceRoot = workspaceRoot
+	resolvedRepos = repos
+	resolvedRuntime = runtimeFlag
+	resolvedHost = host
+
+	var matchedWS WorkspaceAliasConfig
+	var hasWS bool
+
+	if cfg != nil {
+		if resolvedWorkspace == "" {
+			if slash := strings.IndexByte(resolvedName, '/'); slash > 0 && slash < len(resolvedName)-1 {
+				alias := resolvedName[:slash]
+				if ws, ok := cfg.ResolveWorkspaceAlias(alias); ok {
+					resolvedName = resolvedName[slash+1:]
+					matchedWS = ws
+					hasWS = true
+				}
+			}
+		} else if ws, ok := cfg.ResolveWorkspaceAlias(resolvedWorkspace); ok {
+			matchedWS = ws
+			hasWS = true
+		}
+
+		if hasWS {
+			resolvedWorkspace = matchedWS.Path
+			if !resolvedWorkspaceRoot && matchedWS.WorkspaceRoot {
+				resolvedWorkspaceRoot = true
+			}
+			if len(resolvedRepos) == 0 && len(matchedWS.Repos) > 0 {
+				resolvedRepos = append([]string(nil), matchedWS.Repos...)
+			}
+			if resolvedRuntime == "" && strings.TrimSpace(matchedWS.Runtime) != "" {
+				resolvedRuntime = strings.TrimSpace(matchedWS.Runtime)
+			}
+			if resolvedHost == "" && strings.TrimSpace(matchedWS.Host) != "" {
+				resolvedHost = strings.TrimSpace(matchedWS.Host)
+			}
+		}
+
+		if isRemoteHost(resolvedHost) {
+			sshTarget, fwd, hostRuntime := cfg.ResolveHostAlias(resolvedHost)
+			resolvedHost = sshTarget
+			forwardAgent = fwd
+			if resolvedRuntime == "" && hostRuntime != "" {
+				resolvedRuntime = hostRuntime
+			}
+		}
+	}
+
+	return resolvedName, resolvedWorkspace, resolvedWorkspaceRoot, resolvedRepos, resolvedRuntime, resolvedHost, forwardAgent
+}
+
+func (a *App) loadOptionalConfig() *Config {
+	cfg, err := LoadConfig(a.configPath)
+	if err != nil || !cfg.Exists {
+		return nil
+	}
+	return cfg
+}
+
 func (a *App) newOnCommand() *cobra.Command {
 	var workspacePath string
 	var workspaceRoot bool
@@ -85,17 +170,21 @@ func (a *App) newOnCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "on NAME [flags] [-- COMMAND [ARG...]]",
 		Short: "Create and enter a new isolated work session",
-		Long:  "Create a lazy worktree or whole-workspace session, start an isolated container at a canonical path, and enter an interactive shell (or run COMMAND). Use --detach --json for non-interactive automation.",
+		Long:  "Create a lazy worktree or whole-workspace session, start an isolated container at a canonical path, and enter an interactive shell (or run COMMAND). Supports configured workspace aliases (e.g. `work on 2h2d-co/fix-auth` or `--workspace 2h2d-co`) and remote SSH hosts (`--host`).",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name, trailingCmd, err := splitNameAndTrailingCommand(cmd, args)
 			if err != nil {
 				return err
 			}
-			if isRemoteHost(host) {
-				remoteArgs := buildOnRemoteArgs(name, workspacePath, workspaceRoot, repos, branch, mountPath, runtimeFlag, copyEnv, detach, jsonOutput, trailingCmd)
+			optionalCfg := a.loadOptionalConfig()
+			rName, rWS, rWSRoot, rRepos, rRuntime, rHost, forwardAgent := resolveOnAliases(
+				optionalCfg, name, workspacePath, workspaceRoot, repos, runtimeFlag, host,
+			)
+			if isRemoteHost(rHost) {
+				remoteArgs := buildOnRemoteArgs(rName, rWS, rWSRoot, rRepos, branch, mountPath, rRuntime, copyEnv, detach, jsonOutput, trailingCmd)
 				interactive := !detach && !jsonOutput
-				return a.dispatchRemote(cmd.Context(), host, interactive, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), rHost, interactive, forwardAgent, remoteArgs)
 			}
 			if err := requireSupportedPlatform(); err != nil {
 				return err
@@ -105,25 +194,25 @@ func (a *App) newOnCommand() *cobra.Command {
 				return err
 			}
 			return a.runOnLocal(cmd.Context(), cfg, sessionCreateOptions{
-				Name:               name,
-				WorkspacePath:      workspacePath,
-				ForceWorkspaceRoot: workspaceRoot,
-				Repos:              repos,
+				Name:               rName,
+				WorkspacePath:      rWS,
+				ForceWorkspaceRoot: rWSRoot,
+				Repos:              rRepos,
 				Branch:             branch,
 				MountPath:          mountPath,
-				RuntimeOverride:    runtimeFlag,
+				RuntimeOverride:    rRuntime,
 				CopyEnv:            copyEnv,
 			}, detach, jsonOutput, trailingCmd)
 		},
 	}
 
-	cmd.Flags().StringVar(&workspacePath, "workspace", "", "target repository or workspace directory (defaults to current working directory)")
+	cmd.Flags().StringVar(&workspacePath, "workspace", "", "target repository, workspace directory, or configured workspace alias (defaults to current working directory)")
 	cmd.Flags().BoolVar(&workspaceRoot, "workspace-root", false, "treat target directory as a whole workspace root even if inside a Git repository")
 	cmd.Flags().StringSliceVar(&repos, "repos", nil, "comma-separated child repositories to lazily attach in whole-workspace mode")
 	cmd.Flags().StringVar(&branch, "branch", "", "branch name to create or check out for linked worktrees")
 	cmd.Flags().StringVar(&mountPath, "mount-path", "", "override canonical container mount path (default <canonical_root>/<name>)")
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&copyEnv, "copy-env", false, "copy .env* files from source into the session workspace")
 	cmd.Flags().BoolVarP(&detach, "detach", "d", false, "start container in the background without attaching a shell")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print session details as JSON (implies --detach unless a command is given)")
@@ -175,6 +264,19 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	if err != nil {
 		return err
 	}
+
+	store, err := a.openConfiguredStateStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.close() }()
+
+	if existing, found, err := store.findSessionByName(ctx, opts.Name); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name)
+	}
+
 	runtimeRequested, image, shell, _, _, _, _ := resolveEffectiveContainerSettings(cfg, projectCfg, opts.RuntimeOverride)
 	rt, err := a.resolveRuntime(ctx, runtimeRequested)
 	if err != nil {
@@ -183,21 +285,15 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	if err := rt.Available(ctx); err != nil {
 		return err
 	}
-	if err := a.ensureImageReady(ctx, rt, image, target.SourcePath, projectCfg); err != nil {
+	if err := a.ensureImageReady(ctx, rt, cfg, image, target.SourcePath, projectCfg); err != nil {
 		return err
 	}
+	imageID, _ := rt.ImageID(ctx, image)
 
 	session, project, sessionRoot, err := materializeSessionWorkspace(ctx, cfg, projectCfg, target, opts, rt.Name(), image, shell)
 	if err != nil {
 		return err
 	}
-
-	store, err := a.openConfiguredStateStore(cfg)
-	if err != nil {
-		cleanupSessionArtifacts(ctx, session, sessionRoot)
-		return err
-	}
-	defer func() { _ = store.close() }()
 
 	if err := store.createSession(ctx, project, session); err != nil {
 		cleanupSessionArtifacts(ctx, session, sessionRoot)
@@ -205,7 +301,7 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	}
 
 	hostHome, _ := os.UserHomeDir()
-	spec, err := buildContainerStartSpec(cfg, projectCfg, session, hostHome)
+	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, session, hostHome, imageID)
 	if err != nil {
 		_ = store.deleteSession(ctx, session.ID)
 		cleanupSessionArtifacts(ctx, session, sessionRoot)
@@ -289,6 +385,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 			sessionRef := args[0]
 			repos := args[1:]
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
 				remoteArgs := []string{"attach", sessionRef}
 				remoteArgs = append(remoteArgs, repos...)
 				if branch != "" {
@@ -303,7 +400,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 				if jsonOutput {
 					remoteArgs = append(remoteArgs, "--json")
 				}
-				return a.dispatchRemote(cmd.Context(), host, false, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 			if err := requireSupportedPlatform(); err != nil {
 				return err
@@ -332,7 +429,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 			}
 
 			if len(newlyAttached) > 0 && !noRestart {
-				if err := a.refreshRunningContainerMounts(cmd.Context(), cfg, &session); err != nil {
+				if err := a.refreshRunningContainerMountsIfNeeded(cmd.Context(), cfg, &session, newlyAttached); err != nil {
 					return err
 				}
 			}
@@ -352,13 +449,13 @@ func (a *App) newAttachCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&branch, "branch", "", "branch name for newly attached worktrees (defaults to session branch)")
 	cmd.Flags().BoolVar(&copyEnv, "copy-env", false, "copy .env* files from attached source repositories")
-	cmd.Flags().BoolVar(&noRestart, "no-restart", false, "do not recreate a running container to add the new .git mounts")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().BoolVar(&noRestart, "no-restart", false, "do not recreate a running container if a new .git mount is missing")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print updated session details as JSON")
 	return cmd
 }
 
-func (a *App) refreshRunningContainerMounts(ctx context.Context, cfg *Config, session *sessionRecord) error {
+func (a *App) refreshRunningContainerMountsIfNeeded(ctx context.Context, cfg *Config, session *sessionRecord, newlyAttached []attachedRepo) error {
 	rt, err := a.resolveSessionRuntime(ctx, cfg, *session, "")
 	if err != nil {
 		return err
@@ -374,12 +471,33 @@ func (a *App) refreshRunningContainerMounts(ctx context.Context, cfg *Config, se
 	if state == containerStateMissing {
 		return nil
 	}
+
+	// Zero-restart fast path: if every newly attached repo's .git common dir is already
+	// bind-mounted in the running container (e.g. pre-mounted at session start), keep
+	// the running container and all its processes/agents alive untouched.
+	needsRecreate := false
+	for _, repo := range newlyAttached {
+		if strings.TrimSpace(repo.GitDir) == "" {
+			continue
+		}
+		mounted, mountErr := rt.HasMount(ctx, session.ContainerName, repo.GitDir)
+		if mountErr != nil || !mounted {
+			needsRecreate = true
+			break
+		}
+	}
+	if !needsRecreate {
+		a.verbosef("all newly attached .git directories are already mounted in %s; skipping container restart", session.ContainerName)
+		return nil
+	}
+
 	projectCfg, _, err := loadProjectConfig(session.SourcePath)
 	if err != nil {
 		return err
 	}
+	imageID, _ := rt.ImageID(ctx, session.Image)
 	hostHome, _ := os.UserHomeDir()
-	spec, err := buildContainerStartSpec(cfg, projectCfg, *session, hostHome)
+	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, *session, hostHome, imageID)
 	if err != nil {
 		return err
 	}
@@ -407,15 +525,20 @@ func (a *App) newResumeCommand() *cobra.Command {
 				return err
 			}
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
 				remoteArgs := []string{"resume", sessionRef}
-				if runtimeFlag != "" {
-					remoteArgs = append(remoteArgs, "--runtime", runtimeFlag)
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
 				}
 				if len(trailingCmd) > 0 {
 					remoteArgs = append(remoteArgs, "--")
 					remoteArgs = append(remoteArgs, trailingCmd...)
 				}
-				return a.dispatchRemote(cmd.Context(), host, true, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, true, forwardAgent, remoteArgs)
 			}
 			if err := requireSupportedPlatform(); err != nil {
 				return err
@@ -454,7 +577,70 @@ func (a *App) newResumeCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	return cmd
+}
+
+func (a *App) newStopCommand() *cobra.Command {
+	var runtimeFlag string
+	var host string
+
+	cmd := &cobra.Command{
+		Use:   "stop SESSION",
+		Short: "Stop a running work session container without removing its workspace",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
+				remoteArgs := []string{"stop", args[0]}
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+			}
+			if err := requireSupportedPlatform(); err != nil {
+				return err
+			}
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			store, err := a.openConfiguredStateStore(cfg)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.close() }()
+
+			session, err := store.resolveSession(cmd.Context(), args[0])
+			if err != nil {
+				return formatSessionLookupError(args[0], err)
+			}
+			rt, err := a.resolveSessionRuntime(cmd.Context(), cfg, session, runtimeFlag)
+			if err != nil {
+				return err
+			}
+			if err := rt.Available(cmd.Context()); err != nil {
+				return err
+			}
+			if err := rt.StopContainer(cmd.Context(), session.ContainerName); err != nil {
+				return err
+			}
+			session.Status = sessionStatusStopped
+			session.UpdatedAt = time.Now()
+			if err := store.updateSessionStatus(cmd.Context(), session.ID, session.Status, session.UpdatedAt); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(a.out, "Stopped session %s\n", session.ID)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	return cmd
 }
 
@@ -475,9 +661,14 @@ func (a *App) newExecCommand() *cobra.Command {
 				return errors.New("pass a command to execute")
 			}
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
 				remoteArgs := []string{"exec", sessionRef}
-				if runtimeFlag != "" {
-					remoteArgs = append(remoteArgs, "--runtime", runtimeFlag)
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
 				}
 				if workdir != "" {
 					remoteArgs = append(remoteArgs, "--workdir", workdir)
@@ -487,7 +678,7 @@ func (a *App) newExecCommand() *cobra.Command {
 				}
 				remoteArgs = append(remoteArgs, "--")
 				remoteArgs = append(remoteArgs, execCmd...)
-				return a.dispatchRemote(cmd.Context(), host, tty, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, tty, forwardAgent, remoteArgs)
 			}
 			if err := requireSupportedPlatform(); err != nil {
 				return err
@@ -532,7 +723,7 @@ func (a *App) newExecCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
 	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "override working directory inside the container")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVarP(&tty, "tty", "t", false, "allocate a TTY and attach stdin")
 	return cmd
 }
@@ -547,11 +738,12 @@ func (a *App) newListCommand() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
 				remoteArgs := []string{"list"}
 				if jsonOutput {
 					remoteArgs = append(remoteArgs, "--json")
 				}
-				return a.dispatchRemote(cmd.Context(), host, false, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 			cfg, err := a.loadConfig()
 			if err != nil {
@@ -594,7 +786,7 @@ func (a *App) newListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
@@ -608,7 +800,8 @@ func (a *App) newPathCommand() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if isRemoteHost(host) {
-				return a.dispatchRemote(cmd.Context(), host, false, []string{"path", args[0]})
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, []string{"path", args[0]})
 			}
 			cfg, err := a.loadConfig()
 			if err != nil {
@@ -628,7 +821,7 @@ func (a *App) newPathCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	return cmd
 }
 
@@ -636,6 +829,7 @@ func (a *App) newRemoveCommand() *cobra.Command {
 	var runtimeFlag string
 	var host string
 	var force bool
+	var deleteBranch bool
 
 	cmd := &cobra.Command{
 		Use:     "rm SESSION",
@@ -644,14 +838,22 @@ func (a *App) newRemoveCommand() *cobra.Command {
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
 				remoteArgs := []string{"rm", args[0]}
-				if runtimeFlag != "" {
-					remoteArgs = append(remoteArgs, "--runtime", runtimeFlag)
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
 				}
 				if force {
 					remoteArgs = append(remoteArgs, "--force")
 				}
-				return a.dispatchRemote(cmd.Context(), host, false, remoteArgs)
+				if deleteBranch {
+					remoteArgs = append(remoteArgs, "--delete-branch")
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 			cfg, err := a.loadConfig()
 			if err != nil {
@@ -676,6 +878,11 @@ func (a *App) newRemoveCommand() *cobra.Command {
 				if err := removeLinkedWorktree(cmd.Context(), repo.SourcePath, repo.WorktreePath); err != nil && !force {
 					return fmt.Errorf("remove worktree %s: %w", repo.WorktreePath, err)
 				}
+				if deleteBranch {
+					if err := deleteLocalGitBranch(cmd.Context(), repo.SourcePath, repo.Branch, force); err != nil && !force {
+						return fmt.Errorf("delete branch %s in %s: %w", repo.Branch, repo.SourcePath, err)
+					}
+				}
 			}
 
 			stateRoot, err := cfg.StateRootPath()
@@ -695,9 +902,121 @@ func (a *App) newRemoveCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore container or worktree cleanup errors")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore container or worktree cleanup errors (and force-delete branches with --delete-branch)")
+	cmd.Flags().BoolVar(&deleteBranch, "delete-branch", false, "delete local Git branches created for attached worktrees")
 	return cmd
+}
+
+func (a *App) newPruneCommand() *cobra.Command {
+	var host string
+	var dryRun bool
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "prune",
+		Short: "Clean up stale sessions whose workspace directory or container is missing",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
+				remoteArgs := []string{"prune"}
+				if dryRun {
+					remoteArgs = append(remoteArgs, "--dry-run")
+				}
+				if jsonOutput {
+					remoteArgs = append(remoteArgs, "--json")
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+			}
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			store, err := a.openConfiguredStateStore(cfg)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.close() }()
+
+			sessions, err := store.listSessions(cmd.Context())
+			if err != nil {
+				return err
+			}
+			stateRoot, err := cfg.StateRootPath()
+			if err != nil {
+				return err
+			}
+
+			items := make([]pruneReportItem, 0)
+			for _, session := range sessions {
+				reason := a.detectStaleSessionReason(cmd.Context(), cfg, session)
+				if reason == "" {
+					continue
+				}
+				item := pruneReportItem{
+					ID:     session.ID,
+					Name:   session.Name,
+					Reason: reason,
+					Pruned: !dryRun,
+				}
+				if !dryRun {
+					_ = a.removeSessionContainer(cmd.Context(), cfg, session, "", true)
+					for _, repo := range session.AttachedRepos {
+						_ = removeLinkedWorktree(cmd.Context(), repo.SourcePath, repo.WorktreePath)
+					}
+					sessionDir := filepath.Join(stateRoot, session.ProjectKey, session.ID)
+					_ = os.RemoveAll(sessionDir)
+					if delErr := store.deleteSession(cmd.Context(), session.ID); delErr != nil {
+						return delErr
+					}
+				}
+				items = append(items, item)
+			}
+
+			if jsonOutput {
+				return json.NewEncoder(a.out).Encode(pruneJSONOutput{DryRun: dryRun, Items: items})
+			}
+			if len(items) == 0 {
+				_, _ = fmt.Fprintln(a.out, "No stale sessions found.")
+				return nil
+			}
+			for _, item := range items {
+				action := "Pruned"
+				if dryRun {
+					action = "Would prune"
+				}
+				_, _ = fmt.Fprintf(a.out, "%s %s (%s): %s\n", action, item.ID, item.Name, item.Reason)
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview stale sessions without deleting them")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
+	return cmd
+}
+
+func (a *App) detectStaleSessionReason(ctx context.Context, cfg *Config, session sessionRecord) string {
+	if _, err := os.Stat(session.RepoPath); errors.Is(err, os.ErrNotExist) {
+		return "workspace directory missing"
+	}
+	rt, err := a.resolveSessionRuntime(ctx, cfg, session, "")
+	if err != nil {
+		return ""
+	}
+	if err := rt.Available(ctx); err != nil {
+		return ""
+	}
+	state, err := rt.InspectState(ctx, session.ContainerName)
+	if err != nil {
+		return ""
+	}
+	if state == containerStateMissing {
+		return "container missing"
+	}
+	return ""
 }
 
 func (a *App) removeSessionContainer(ctx context.Context, cfg *Config, session sessionRecord, runtimeOverride string, force bool) error {
@@ -747,11 +1066,12 @@ func (a *App) ensureSessionContainerRunning(ctx context.Context, cfg *Config, st
 		if err != nil {
 			return nil, err
 		}
-		if err := a.ensureImageReady(ctx, rt, session.Image, session.SourcePath, projectCfg); err != nil {
+		if err := a.ensureImageReady(ctx, rt, cfg, session.Image, session.SourcePath, projectCfg); err != nil {
 			return nil, err
 		}
+		imageID, _ := rt.ImageID(ctx, session.Image)
 		hostHome, _ := os.UserHomeDir()
-		spec, err := buildContainerStartSpec(cfg, projectCfg, *session, hostHome)
+		spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, *session, hostHome, imageID)
 		if err != nil {
 			return nil, err
 		}

@@ -28,26 +28,52 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 	var file string
 	var runtimeFlag string
 	var host string
+	var miseConfig string
+	var miseExclude []string
+	var noMiseBake bool
 
 	cmd := &cobra.Command{
 		Use:   "build",
 		Short: "Build a work base container image",
-		Long:  "Build the embedded debian13-mise.Containerfile (or a custom Containerfile) with the configured container runtime.",
+		Long:  "Build the embedded debian13-mise.Containerfile (or a custom Containerfile) with optional baked Mise tooling from config.toml or --mise-config.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var loadedCfg *Config
+			if cfg, err := LoadConfig(a.configPath); err == nil && cfg.Exists {
+				loadedCfg = cfg
+			}
+
 			if isRemoteHost(host) {
-				remoteArgs := buildImageBuildRemoteArgs(tag, file, runtimeFlag)
-				return a.dispatchRemote(cmd.Context(), host, false, remoteArgs)
+				sshTarget, forwardAgent, hostRuntime := loadedCfg.ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
+				remoteArgs := buildImageBuildRemoteArgs(tag, file, effectiveRuntime, miseConfig, miseExclude, noMiseBake)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 			if err := requireSupportedPlatform(); err != nil {
 				return err
 			}
 			requestedRuntime := runtimeFlag
-			if requestedRuntime == "" {
-				if cfg, err := LoadConfig(a.configPath); err == nil && cfg.Exists {
-					requestedRuntime = cfg.Container.EffectiveRuntime()
+			if requestedRuntime == "" && loadedCfg != nil {
+				requestedRuntime = loadedCfg.Container.EffectiveRuntime()
+			}
+			effectiveMiseConfig := miseConfig
+			effectiveMiseExclude := miseExclude
+			if !noMiseBake && loadedCfg != nil {
+				if effectiveMiseConfig == "" {
+					effectiveMiseConfig = loadedCfg.Container.MiseConfig
+				}
+				if len(effectiveMiseExclude) == 0 {
+					effectiveMiseExclude = loadedCfg.Container.MiseExclude
 				}
 			}
+			if noMiseBake {
+				effectiveMiseConfig = ""
+				effectiveMiseExclude = nil
+			}
+
 			rt, err := a.resolveRuntime(cmd.Context(), requestedRuntime)
 			if err != nil {
 				return err
@@ -55,7 +81,7 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 			if err := rt.Available(cmd.Context()); err != nil {
 				return err
 			}
-			if err := a.buildContainerImage(cmd.Context(), rt, tag, file); err != nil {
+			if err := a.buildContainerImage(cmd.Context(), rt, tag, file, effectiveMiseConfig, effectiveMiseExclude); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(a.out, "Built image %s with %s\n", tag, rt.Name())
@@ -66,10 +92,13 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&file, "file", "f", "", "path to a custom Containerfile (defaults to embedded debian13-mise.Containerfile)")
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&miseConfig, "mise-config", "", "path to a host mise config.toml to bake into the image")
+	cmd.Flags().StringSliceVar(&miseExclude, "mise-exclude", nil, "comma-separated mise tool names to exclude when baking")
+	cmd.Flags().BoolVar(&noMiseBake, "no-mise-bake", false, "skip baking tools from container.mise_config")
 	return cmd
 }
 
-func buildImageBuildRemoteArgs(tag, file, runtimeFlag string) []string {
+func buildImageBuildRemoteArgs(tag, file, runtimeFlag, miseConfig string, miseExclude []string, noMiseBake bool) []string {
 	args := []string{"image", "build"}
 	if tag != "" {
 		args = append(args, "--tag", tag)
@@ -80,10 +109,19 @@ func buildImageBuildRemoteArgs(tag, file, runtimeFlag string) []string {
 	if runtimeFlag != "" {
 		args = append(args, "--runtime", runtimeFlag)
 	}
+	if miseConfig != "" {
+		args = append(args, "--mise-config", miseConfig)
+	}
+	if len(miseExclude) > 0 {
+		args = append(args, "--mise-exclude", strings.Join(miseExclude, ","))
+	}
+	if noMiseBake {
+		args = append(args, "--no-mise-bake")
+	}
 	return args
 }
 
-func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, image string, sourceRoot string, projectCfg ProjectConfig) error {
+func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, cfg *Config, image string, sourceRoot string, projectCfg ProjectConfig) error {
 	containerfile := ""
 	if strings.TrimSpace(projectCfg.Container.Containerfile) != "" {
 		candidate := strings.TrimSpace(projectCfg.Container.Containerfile)
@@ -105,10 +143,23 @@ func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, image s
 	}
 
 	a.verbosef("image %s not found locally; building with %s", image, rt.Name())
-	return a.buildContainerImage(ctx, rt, image, containerfile)
+	var miseConfig string
+	var miseExclude []string
+	if cfg != nil {
+		miseConfig = cfg.Container.MiseConfig
+		miseExclude = cfg.Container.MiseExclude
+	}
+	return a.buildContainerImage(ctx, rt, image, containerfile, miseConfig, miseExclude)
 }
 
-func (a *App) buildContainerImage(ctx context.Context, rt containerRuntime, tag string, customFile string) error {
+func (a *App) buildContainerImage(
+	ctx context.Context,
+	rt containerRuntime,
+	tag string,
+	customFile string,
+	miseConfigPath string,
+	miseExclude []string,
+) error {
 	if strings.TrimSpace(tag) == "" {
 		return fmt.Errorf("image tag is required")
 	}
@@ -127,6 +178,9 @@ func (a *App) buildContainerImage(ctx context.Context, rt containerRuntime, tag 
 	containerfilePath := filepath.Join(tmpDir, "Containerfile")
 	if err := os.WriteFile(containerfilePath, embeddedDefaultContainerfile, 0o600); err != nil {
 		return fmt.Errorf("write embedded Containerfile: %w", err)
+	}
+	if err := stageMiseBuildContext(tmpDir, miseConfigPath, miseExclude); err != nil {
+		return err
 	}
 	return rt.BuildImage(ctx, tag, containerfilePath, tmpDir, a.out, a.errOut)
 }

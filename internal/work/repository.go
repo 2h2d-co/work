@@ -132,6 +132,24 @@ func removeLinkedWorktree(ctx context.Context, sourceRepo string, worktreePath s
 	return errors.Join(err, removeErr, pruneErr)
 }
 
+func deleteLocalGitBranch(ctx context.Context, sourceRepo string, branch string, force bool) error {
+	if strings.TrimSpace(sourceRepo) == "" || strings.TrimSpace(branch) == "" {
+		return nil
+	}
+	if _, err := os.Stat(sourceRepo); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if !gitBranchExists(ctx, sourceRepo, branch) {
+		return nil
+	}
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	_, err := runGit(ctx, sourceRepo, "branch", flag, branch)
+	return err
+}
+
 func isGitRepoDir(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, ".git"))
 	return err == nil

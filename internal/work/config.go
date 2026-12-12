@@ -20,24 +20,30 @@ const (
 
 // Config is the global work configuration loaded from config.toml.
 type Config struct {
-	Path      string
-	Dir       string
-	Exists    bool
-	Container ContainerConfig
-	State     StateConfig
+	Path       string
+	Dir        string
+	Exists     bool
+	Container  ContainerConfig
+	State      StateConfig
+	Tools      ToolsConfig
+	Hosts      map[string]HostConfig
+	Workspaces map[string]WorkspaceAliasConfig
 }
 
 // ContainerConfig contains defaults used when a project does not override them.
 type ContainerConfig struct {
-	Runtime       string `toml:"runtime,omitempty"`
-	BaseImage     string `toml:"base_image"`
-	Shell         string `toml:"shell"`
-	CanonicalRoot string `toml:"canonical_root,omitempty"`
-	Home          string `toml:"home,omitempty"`
-	SSH           bool   `toml:"ssh"`
-	ReadOnlyRoot  bool   `toml:"read_only_root"`
-	CPUs          int    `toml:"cpus,omitempty"`
-	Memory        string `toml:"memory,omitempty"`
+	Runtime        string   `toml:"runtime,omitempty"`
+	BaseImage      string   `toml:"base_image"`
+	Shell          string   `toml:"shell"`
+	CanonicalRoot  string   `toml:"canonical_root,omitempty"`
+	Home           string   `toml:"home,omitempty"`
+	SSH            bool     `toml:"ssh"`
+	ReadOnlyRoot   bool     `toml:"read_only_root"`
+	CPUs           int      `toml:"cpus,omitempty"`
+	Memory         string   `toml:"memory,omitempty"`
+	MiseConfig     string   `toml:"mise_config,omitempty"`
+	MiseExclude    []string `toml:"mise_exclude,omitempty"`
+	EnvPassthrough []string `toml:"env_passthrough,omitempty"`
 }
 
 // EffectiveRuntime returns the configured container runtime or "auto".
@@ -64,37 +70,90 @@ func (c ContainerConfig) EffectiveHome() string {
 	return filepath.Clean(strings.TrimSpace(c.Home))
 }
 
-// StateConfig contains local state paths.
+// StateConfig contains local state and cache paths.
 type StateConfig struct {
-	Root string `toml:"root"`
+	Root      string `toml:"root"`
+	CacheRoot string `toml:"cache_root,omitempty"`
+}
+
+// ToolsConfig controls host agent and CLI state integration inside containers.
+type ToolsConfig struct {
+	Pi         *bool `toml:"pi,omitempty"`
+	Agy        *bool `toml:"agy,omitempty"`
+	GH         *bool `toml:"gh,omitempty"`
+	Azure      *bool `toml:"azure,omitempty"`
+	Cloudflare *bool `toml:"cloudflare,omitempty"`
+}
+
+func boolOrDefault(v *bool, fallback bool) bool {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}
+
+// PiEnabled reports whether host Pi config and project-scoped session mounts are enabled.
+func (t ToolsConfig) PiEnabled() bool { return boolOrDefault(t.Pi, true) }
+
+// AgyEnabled reports whether host Antigravity CLI state mounting is enabled.
+func (t ToolsConfig) AgyEnabled() bool { return boolOrDefault(t.Agy, true) }
+
+// GHEnabled reports whether read-only host gh config mounting is enabled.
+func (t ToolsConfig) GHEnabled() bool { return boolOrDefault(t.GH, true) }
+
+// AzureEnabled reports whether host Azure CLI config mounting is enabled.
+func (t ToolsConfig) AzureEnabled() bool { return boolOrDefault(t.Azure, false) }
+
+// CloudflareEnabled reports whether host Wrangler/Cloudflare config mounting is enabled.
+func (t ToolsConfig) CloudflareEnabled() bool { return boolOrDefault(t.Cloudflare, false) }
+
+// HostConfig defines a named remote SSH host alias in config.toml.
+type HostConfig struct {
+	SSH          string `toml:"ssh,omitempty"`
+	ForwardAgent bool   `toml:"forward_agent,omitempty"`
+	Runtime      string `toml:"runtime,omitempty"`
+}
+
+// WorkspaceAliasConfig defines a named workspace alias in config.toml.
+type WorkspaceAliasConfig struct {
+	Path          string   `toml:"path"`
+	Host          string   `toml:"host,omitempty"`
+	Repos         []string `toml:"repos,omitempty"`
+	Runtime       string   `toml:"runtime,omitempty"`
+	WorkspaceRoot bool     `toml:"workspace_root,omitempty"`
 }
 
 type configFile struct {
-	Container ContainerConfig `toml:"container"`
-	State     StateConfig     `toml:"state"`
+	Container  ContainerConfig                 `toml:"container"`
+	State      StateConfig                     `toml:"state"`
+	Tools      ToolsConfig                     `toml:"tools,omitempty"`
+	Hosts      map[string]HostConfig           `toml:"hosts,omitempty"`
+	Workspaces map[string]WorkspaceAliasConfig `toml:"workspaces,omitempty"`
 }
 
 // ProjectConfig holds optional per-project or per-workspace settings from work.toml.
 type ProjectConfig struct {
-	Container   ProjectContainerConfig `toml:"container"`
-	CopyIgnored []string               `toml:"copy_ignored"`
-	Init        []string               `toml:"init"`
+	Container      ProjectContainerConfig `toml:"container"`
+	CopyIgnored    []string               `toml:"copy_ignored"`
+	Init           []string               `toml:"init"`
+	EnvPassthrough []string               `toml:"env_passthrough"`
 }
 
 // ProjectContainerConfig holds optional container overrides in work.toml.
 type ProjectContainerConfig struct {
-	Runtime       string   `toml:"runtime"`
-	Image         string   `toml:"image"`
-	Containerfile string   `toml:"containerfile"`
-	Shell         string   `toml:"shell"`
-	CanonicalRoot string   `toml:"canonical_root"`
-	Home          string   `toml:"home"`
-	SSH           *bool    `toml:"ssh"`
-	ReadOnlyRoot  *bool    `toml:"read_only_root"`
-	CPUs          int      `toml:"cpus"`
-	Memory        string   `toml:"memory"`
-	CopyIgnored   []string `toml:"copy_ignored"`
-	Init          []string `toml:"init"`
+	Runtime        string   `toml:"runtime"`
+	Image          string   `toml:"image"`
+	Containerfile  string   `toml:"containerfile"`
+	Shell          string   `toml:"shell"`
+	CanonicalRoot  string   `toml:"canonical_root"`
+	Home           string   `toml:"home"`
+	SSH            *bool    `toml:"ssh"`
+	ReadOnlyRoot   *bool    `toml:"read_only_root"`
+	CPUs           int      `toml:"cpus"`
+	Memory         string   `toml:"memory"`
+	CopyIgnored    []string `toml:"copy_ignored"`
+	Init           []string `toml:"init"`
+	EnvPassthrough []string `toml:"env_passthrough"`
 }
 
 func (p ProjectConfig) effectiveCopyIgnored() []string {
@@ -108,6 +167,25 @@ func (p ProjectConfig) effectiveInit() []string {
 	result := make([]string, 0, len(p.Init)+len(p.Container.Init))
 	result = append(result, p.Init...)
 	result = append(result, p.Container.Init...)
+	return result
+}
+
+func (p ProjectConfig) effectiveEnvPassthrough(global []string) []string {
+	seen := make(map[string]struct{}, len(global)+len(p.EnvPassthrough)+len(p.Container.EnvPassthrough))
+	result := make([]string, 0, len(global)+len(p.EnvPassthrough)+len(p.Container.EnvPassthrough))
+	for _, list := range [][]string{global, p.EnvPassthrough, p.Container.EnvPassthrough} {
+		for _, raw := range list {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			result = append(result, name)
+		}
+	}
 	return result
 }
 
@@ -223,6 +301,9 @@ func (c *Config) load(data []byte) error {
 	}
 	c.Container = file.Container
 	c.State = file.State
+	c.Tools = file.Tools
+	c.Hosts = file.Hosts
+	c.Workspaces = file.Workspaces
 	return nil
 }
 
@@ -245,13 +326,90 @@ func (c *Config) validate() error {
 	if c.Container.CPUs < 0 {
 		return errors.New("container.cpus must be >= 0")
 	}
+	if strings.TrimSpace(c.Container.MiseConfig) != "" {
+		if _, err := expandPath(c.Container.MiseConfig); err != nil {
+			return fmt.Errorf("container.mise_config: %w", err)
+		}
+	}
 	if strings.TrimSpace(c.State.Root) == "" {
 		return errors.New("state.root is required")
 	}
 	if _, err := expandPath(c.State.Root); err != nil {
 		return fmt.Errorf("state.root: %w", err)
 	}
+	if strings.TrimSpace(c.State.CacheRoot) != "" {
+		if _, err := expandPath(c.State.CacheRoot); err != nil {
+			return fmt.Errorf("state.cache_root: %w", err)
+		}
+	}
+	for alias, hostCfg := range c.Hosts {
+		if strings.TrimSpace(alias) == "" {
+			return errors.New("hosts alias name must not be empty")
+		}
+		target := strings.TrimSpace(hostCfg.SSH)
+		if target == "" {
+			target = alias
+		}
+		if _, err := validateRemoteHost(target); err != nil {
+			return fmt.Errorf("hosts.%s: %w", alias, err)
+		}
+		if err := validateRuntimeName(hostCfg.Runtime, true); err != nil {
+			return fmt.Errorf("hosts.%s: %w", alias, err)
+		}
+	}
+	for alias, wsCfg := range c.Workspaces {
+		if strings.TrimSpace(alias) == "" {
+			return errors.New("workspaces alias name must not be empty")
+		}
+		if strings.TrimSpace(wsCfg.Path) == "" {
+			return fmt.Errorf("workspaces.%s.path is required", alias)
+		}
+		if err := validateRuntimeName(wsCfg.Runtime, true); err != nil {
+			return fmt.Errorf("workspaces.%s: %w", alias, err)
+		}
+	}
 	return nil
+}
+
+// ResolveHostAlias resolves a configured host alias to its SSH target, ForwardAgent, and default runtime.
+func (c *Config) ResolveHostAlias(host string) (sshTarget string, forwardAgent bool, defaultRuntime string) {
+	trimmed := strings.TrimSpace(host)
+	if c == nil || trimmed == "" {
+		return trimmed, false, ""
+	}
+	if hc, ok := c.Hosts[trimmed]; ok {
+		target := strings.TrimSpace(hc.SSH)
+		if target == "" {
+			target = trimmed
+		}
+		return target, hc.ForwardAgent, strings.TrimSpace(hc.Runtime)
+	}
+	return trimmed, false, ""
+}
+
+// ResolveWorkspaceAlias looks up a named workspace alias in config.toml.
+func (c *Config) ResolveWorkspaceAlias(alias string) (WorkspaceAliasConfig, bool) {
+	if c == nil || len(c.Workspaces) == 0 {
+		return WorkspaceAliasConfig{}, false
+	}
+	ws, ok := c.Workspaces[strings.TrimSpace(alias)]
+	return ws, ok
+}
+
+// CacheRootPath returns the expanded optional cache root path, or "" if unset.
+func (c *Config) CacheRootPath() (string, error) {
+	if strings.TrimSpace(c.State.CacheRoot) == "" {
+		return "", nil
+	}
+	return expandPath(strings.TrimSpace(c.State.CacheRoot))
+}
+
+// MiseConfigPath returns the expanded optional Mise config path, or "" if unset.
+func (c *Config) MiseConfigPath() (string, error) {
+	if strings.TrimSpace(c.Container.MiseConfig) == "" {
+		return "", nil
+	}
+	return expandPath(strings.TrimSpace(c.Container.MiseConfig))
 }
 
 func validateRuntimeName(name string, allowEmpty bool) error {

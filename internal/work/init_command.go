@@ -13,7 +13,7 @@ import (
 
 const (
 	initRuntime       = runtimeAuto
-	initBaseImage     = "debian:13-slim"
+	initBaseImage     = defaultBuiltImage
 	initShell         = "/bin/bash"
 	initCanonicalRoot = defaultCanonicalRoot
 	initHome          = defaultContainerHome
@@ -26,14 +26,17 @@ func (a *App) newInitCommand() *cobra.Command {
 	shell := initShell
 	canonicalRoot := initCanonicalRoot
 	containerHome := initHome
+	miseConfig := ""
+	var miseExclude []string
+	cacheRoot := ""
 	force := false
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize global work configuration",
-		Long:  "Initialize ~/.config/work/config.toml with user-editable defaults for the container runtime, base image, shell, canonical mount root, container home, and state root.",
+		Long:  "Initialize ~/.config/work/config.toml with user-editable defaults for the container runtime, base image, shell, canonical mount root, container home, baked Mise config, and state root.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return a.runInit(runtimeName, baseImage, shell, canonicalRoot, containerHome, force)
+			return a.runInit(runtimeName, baseImage, shell, canonicalRoot, containerHome, miseConfig, miseExclude, cacheRoot, force)
 		},
 	}
 	cmd.Flags().StringVar(&runtimeName, "runtime", initRuntime, "container runtime to write into config.toml (auto, docker, or apple)")
@@ -41,11 +44,24 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().StringVar(&shell, "shell", initShell, "container shell to write into config.toml")
 	cmd.Flags().StringVar(&canonicalRoot, "canonical-root", initCanonicalRoot, "canonical container root directory for mounted workspaces")
 	cmd.Flags().StringVar(&containerHome, "home", initHome, "container $HOME mount path")
+	cmd.Flags().StringVar(&miseConfig, "mise-config", "", "host mise config.toml path to bake into work-base images")
+	cmd.Flags().StringSliceVar(&miseExclude, "mise-exclude", nil, "comma-separated mise tool names to exclude from baked images")
+	cmd.Flags().StringVar(&cacheRoot, "cache-root", "", "shared host cache root for package caches (e.g. /srv/user/cache)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing config.toml")
 	return cmd
 }
 
-func (a *App) runInit(runtimeName string, baseImage string, shell string, canonicalRoot string, containerHome string, force bool) error {
+func (a *App) runInit(
+	runtimeName string,
+	baseImage string,
+	shell string,
+	canonicalRoot string,
+	containerHome string,
+	miseConfig string,
+	miseExclude []string,
+	cacheRoot string,
+	force bool,
+) error {
 	if err := validateRuntimeName(runtimeName, false); err != nil {
 		return err
 	}
@@ -82,8 +98,13 @@ func (a *App) runInit(runtimeName string, baseImage string, shell string, canoni
 			Home:          filepath.Clean(strings.TrimSpace(containerHome)),
 			SSH:           true,
 			ReadOnlyRoot:  true,
+			MiseConfig:    strings.TrimSpace(miseConfig),
+			MiseExclude:   parseRepoList(miseExclude),
 		},
-		State: StateConfig{Root: initStateRoot},
+		State: StateConfig{
+			Root:      initStateRoot,
+			CacheRoot: strings.TrimSpace(cacheRoot),
+		},
 	}
 	data, err := renderInitialConfig(cfg)
 	if err != nil {
@@ -118,7 +139,7 @@ func (a *App) runInit(runtimeName string, baseImage string, shell string, canoni
 func renderInitialConfig(cfg configFile) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString("# work global configuration\n")
-	buf.WriteString("# Edit this file to change the default runtime, base image, shell, or container paths.\n\n")
+	buf.WriteString("# Edit this file to change the default runtime, base image, shell, baked mise tooling, or workspace/host aliases.\n\n")
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return nil, fmt.Errorf("render config: %w", err)
 	}

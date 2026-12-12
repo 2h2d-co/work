@@ -5,10 +5,11 @@
 ### Added
 
 - Support both Docker (`docker`) and Apple `container` (`apple`) runtimes with `auto` selection across macOS and Linux (`arm64` and `amd64`).
-- Support lazy linked Git worktrees for both single-repository sessions and whole-workspace sessions at canonical container paths (default `/dev/<name>` and `/home/work`), with native in-container Git access via host `.git` bind mounts.
-- Add `work attach`, `work exec`, `work image build`, and full container lifecycle implementations for `work on`, `work resume`, and `work rm` (including `--detach` and `--json` output).
-- Add remote `--host <ssh-host>` SSH dispatch across session, image, and diagnostic commands.
-- Add host cache sharing (`mise`, `pnpm`, `uv`, `npm` under `/cache`), scoped Pi agent state copying, read-only host Git config mounting, `.env` / `work.toml` project config support, and SQLite v1-to-v2 state schema migration.
+- Support lazy linked Git worktrees for both single-repository sessions and whole-workspace sessions at canonical container paths (default `/dev/<name>` and `/home/work`), with pre-mounted child `.git` directories on Docker for zero-restart `work attach`.
+- Add `work attach`, `work exec`, `work stop`, `work prune`, `work image build`, `work rm --delete-branch`, duplicate session-name guards, and full container lifecycle implementations for `work on`, `work resume`, and `work rm` (including `--detach` and `--json` output).
+- Add configured `[hosts.<alias>]` and `[workspaces.<alias>]` aliases (including `work on <workspace>/<name>` shorthand) and remote `--host <ssh-host|alias>` SSH dispatch across session, image, and diagnostic commands.
+- Default `work init` to `work-base:debian13-mise` with SHA-256-verified pinned `mise` (`2026.12.1`) and optional host `mise.toml` + `mise.lock` toolchain baking (`--mise-config`, `--mise-exclude`, BuildKit `github_token` secret support, and image-ID-keyed Docker `/mise` named volumes).
+- Add Linux `--user <uid>:<gid>` alignment, sanitized container Git config & SSH public-key/signing setup, guaranteed Pi project session persistence, configurable `[tools]` mounts (`pi`, `agy`, `gh`, `azure`, `cloudflare`), `env_passthrough`, configurable `state.cache_root` for OS-safe package caches (`mise`, `pnpm`, `uv`, `npm`, `go`), `.env` / `work.toml` project config support, and SQLite v1-to-v2 state schema migration.
 
 ## [0.0.3] - 2026-12-10
 

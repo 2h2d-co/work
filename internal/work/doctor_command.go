@@ -46,9 +46,14 @@ func (a *App) newDoctorCommand() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
 				remoteArgs := []string{"doctor"}
-				if runtimeFlag != "" {
-					remoteArgs = append(remoteArgs, "--runtime", runtimeFlag)
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
 				}
 				if jsonOutput {
 					remoteArgs = append(remoteArgs, "--json")
@@ -56,7 +61,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 				if strict {
 					remoteArgs = append(remoteArgs, "--strict")
 				}
-				return a.dispatchRemote(cmd.Context(), host, false, remoteArgs)
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 			if runtimeFlag != "" {
 				if err := validateRuntimeName(runtimeFlag, false); err != nil {

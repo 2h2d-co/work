@@ -26,22 +26,22 @@
 - `--config PATH` is supported for testing/development.
 - Runtime commands must not invent a base image if config is missing; tell the user to run `work init`.
 - `work init` writes user-editable defaults, including `container.runtime`, `container.base_image`, `container.shell`, `container.canonical_root`, and `container.home`.
-- Default generated runtime is `auto`, base image is `debian:13-slim`, shell is `/bin/bash`, canonical root is `/dev`, and container home is `/home/work`.
-- Local state root defaults to `~/.local/state/work`; SQLite state (schema v2) lives at `~/.local/state/work/work.db`.
+- Default generated runtime is `auto`, base image is `work-base:debian13-mise`, shell is `/bin/bash`, canonical root is `/dev`, and container home is `/home/work`.
+- Local state root defaults to `~/.local/state/work`; SQLite state (schema v2) lives at `~/.local/state/work/work.db`; optional `state.cache_root` configures a dedicated shared package cache root.
 
 ## Isolation and Workspace Rules
 
 - Use lazy linked Git worktrees (`git worktree add`) for both single-repository sessions and whole-workspace sessions.
 - Whole-workspace sessions copy non-repo root control files (skipping child Git repos and heavy directories) and lazily attach child repos via `--repos` (auto-attaching when a workspace has at most 4 child repos) or `work attach`.
-- Mount session workspaces at canonical container paths (`<canonical_root>/<name>`, default `/dev/<name>`) and bind-mount each attached repo's host `.git` common directory at its exact host path so Git works natively inside containers.
+- Mount session workspaces at canonical container paths (`<canonical_root>/<name>`, default `/dev/<name>`). On Docker, pre-mount discovered child repos' `.git` common dirs at their host paths so `work attach` avoids restarting running containers.
+- On Linux Docker, run containers as the host user's `uid:gid` (`--user <uid>:<gid>`) so bind-mounted files keep host ownership.
 - Use a synthetic per-session home mounted at `container.home` (default `/home/work`).
-- Do not writable-mount host `~/.pi/agent`.
-- Copy host `~/.pi/agent` into the session home, excluding `sessions/` and `notes-telemetry/`.
-- Bind-mount only the current project's Pi `sessions/<project-key>` and `notes-telemetry/<project-key>` directories writable when present.
-- Mount host global Git config (`~/.gitconfig`, `~/.config/git`) read-only when present.
-- Share existing host package/tool caches (`mise`, `pnpm`, `uv`, `npm`) under `/cache` with `XDG_CACHE_HOME=/cache` and `MISE_TRUSTED_CONFIG_PATHS`.
+- Do not writable-mount host `~/.pi/agent`. Copy host `~/.pi/agent` excluding `sessions/` and `notes-telemetry/`, and create & bind-mount only the current canonical project's `sessions/<project-key>` (and `notes-telemetry/<project-key>` when present) writable.
+- Support configurable `[tools]` mounts for `pi`, `agy` (`~/.gemini/antigravity-cli`), `gh` (`~/.config/gh` read-only), opt-in `azure` (`~/.azure`), and opt-in `cloudflare` (`~/.config/.wrangler`, `~/.wrangler`).
+- Copy only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys), and copy a sanitized host Git config into the session home rewriting host-home paths to `container.home` and overriding macOS-only SSH signing programs with `ssh-keygen`.
+- Share only OS-safe host package caches (`MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, `GOMODCACHE`) under `/cache`. Never mount host `~/.local/share/mise` (`MISE_DATA_DIR`) into Linux containers; on Docker back `/mise` with an image-ID-keyed named volume so baked Mise tools and lazy per-project installs stay Linux-native and writable under `--read-only`.
 - Forward SSH agent via `--ssh` on Apple `container` and via host SSH agent socket forwarding on Docker rather than mounting private SSH keys.
-- Support remote `--host <ssh-host>` dispatch over SSH for session and diagnostic commands.
+- Support configured `[hosts.<alias>]` and `[workspaces.<alias>]` aliases and remote `--host <ssh-host|alias>` dispatch over SSH for session, image, and diagnostic commands.
 
 ## Linting/security expectations
 

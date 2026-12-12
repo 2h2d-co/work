@@ -27,13 +27,20 @@ func validateRemoteHost(host string) (string, error) {
 }
 
 func buildSSHCommandArgs(host string, allocateTTY bool, remoteWorkArgs []string) ([]string, error) {
+	return buildSSHCommandArgsWithOptions(host, allocateTTY, false, remoteWorkArgs)
+}
+
+func buildSSHCommandArgsWithOptions(host string, allocateTTY bool, forwardAgent bool, remoteWorkArgs []string) ([]string, error) {
 	cleanHost, err := validateRemoteHost(host)
 	if err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 5)
+	args := make([]string, 0, 6)
 	if allocateTTY {
 		args = append(args, "-t")
+	}
+	if forwardAgent {
+		args = append(args, "-A")
 	}
 	args = append(args, "--", cleanHost, formatRemoteWorkCommand(remoteWorkArgs))
 	return args, nil
@@ -55,7 +62,7 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
-func (a *App) dispatchRemote(ctx context.Context, host string, interactive bool, remoteWorkArgs []string) error {
+func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string) error {
 	cleanHost, err := validateRemoteHost(host)
 	if err != nil {
 		return err
@@ -67,7 +74,7 @@ func (a *App) dispatchRemote(ctx context.Context, host string, interactive bool,
 		return a.remoteRunner(ctx, cleanHost, allocateTTY, remoteWorkArgs, a.stdin, a.out, a.errOut)
 	}
 
-	sshArgs, err := buildSSHCommandArgs(cleanHost, allocateTTY, remoteWorkArgs)
+	sshArgs, err := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, remoteWorkArgs)
 	if err != nil {
 		return err
 	}

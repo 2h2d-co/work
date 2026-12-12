@@ -1,0 +1,179 @@
+package work
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	ghMiseShimPattern = regexp.MustCompile(`(?i)[^\s"'!]*mise/shims/gh\b`)
+	localBinMisePat   = regexp.MustCompile(`~/\.local/bin/mise\b`)
+)
+
+type gitConfigOverride struct {
+	Key   string
+	Value string
+}
+
+// sanitizeGitConfig rewrites host-specific home paths and macOS-only helpers so
+// a host git config works natively inside a Linux container at containerHome.
+func sanitizeGitConfig(raw string, hostHome string, containerHome string) (string, bool) {
+	needsSSHProgramOverride := false
+	lines := strings.Split(raw, "\n")
+	cleanHostHome := strings.TrimRight(filepath.Clean(hostHome), "/")
+	cleanContainerHome := strings.TrimRight(path.Clean(containerHome), "/")
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+
+		// Detect macOS-only SSH signing helper (e.g. 1Password op-ssh-sign inside /Applications/*.app).
+		if strings.HasPrefix(lower, "program") && (strings.Contains(line, "/Applications/") || strings.Contains(lower, "op-ssh-sign")) {
+			needsSSHProgramOverride = true
+			lines[i] = "# stripped host-only gpg.ssh.program for container"
+			continue
+		}
+
+		updated := line
+		// Rewrite mise-shimmed gh credential helper before generic home replacement.
+		if strings.Contains(lower, "gh auth git-credential") {
+			updated = ghMiseShimPattern.ReplaceAllString(updated, "gh")
+		}
+		if cleanHostHome != "" && cleanHostHome != "/" {
+			updated = strings.ReplaceAll(updated, cleanHostHome+"/", cleanContainerHome+"/")
+		}
+		// Point host ~/.local/bin/mise hook invocations at /usr/local/bin/mise inside the container.
+		updated = localBinMisePat.ReplaceAllString(updated, "/usr/local/bin/mise")
+		lines[i] = updated
+	}
+	return strings.Join(lines, "\n"), needsSSHProgramOverride
+}
+
+// prepareGitAndSSHConfig copies SSH public keys + known_hosts (never private keys)
+// and sanitized host git configuration into the session home directory.
+func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome string) ([]gitConfigOverride, error) {
+	overrides := []gitConfigOverride{
+		{Key: "safe.directory", Value: "*"},
+	}
+	if strings.TrimSpace(hostHome) == "" {
+		return overrides, nil
+	}
+
+	// Copy only SSH public keys (*.pub) and known_hosts; never private keys or host SSH config.
+	hostSSHDir := filepath.Join(hostHome, ".ssh")
+	if info, err := os.Stat(hostSSHDir); err == nil && info.IsDir() {
+		entries, readErr := os.ReadDir(hostSSHDir)
+		if readErr != nil {
+			return nil, fmt.Errorf("read host .ssh directory: %w", readErr)
+		}
+		destSSHDir := filepath.Join(sessionHome, ".ssh")
+		createdDir := false
+		for _, entry := range entries {
+			name := entry.Name()
+			isPub := strings.HasSuffix(name, ".pub")
+			isKnownHosts := name == "known_hosts"
+			if !isPub && !isKnownHosts {
+				continue
+			}
+			srcPath := filepath.Join(hostSSHDir, name)
+			linfo, lerr := os.Lstat(srcPath)
+			if lerr != nil || !linfo.Mode().IsRegular() {
+				continue
+			}
+			if !createdDir {
+				if err := os.MkdirAll(destSSHDir, 0o700); err != nil {
+					return nil, fmt.Errorf("create session .ssh directory: %w", err)
+				}
+				createdDir = true
+			}
+			mode := os.FileMode(0o600)
+			if isPub {
+				mode = 0o644
+			}
+			if err := copyFile(srcPath, filepath.Join(destSSHDir, name), mode); err != nil {
+				return nil, fmt.Errorf("copy ssh file %s: %w", name, err)
+			}
+		}
+	}
+
+	needsSSHOverride := false
+
+	// Copy and sanitize ~/.gitconfig when present.
+	hostGitConfig := filepath.Join(hostHome, ".gitconfig")
+	if info, err := os.Stat(hostGitConfig); err == nil && info.Mode().IsRegular() {
+		data, readErr := os.ReadFile(filepath.Clean(hostGitConfig))
+		if readErr != nil {
+			return nil, fmt.Errorf("read host .gitconfig: %w", readErr)
+		}
+		sanitized, sshOverride := sanitizeGitConfig(string(data), hostHome, containerHome)
+		if sshOverride {
+			needsSSHOverride = true
+		}
+		if err := atomicWriteFileMode(filepath.Join(sessionHome, ".gitconfig"), []byte(sanitized), 0o600); err != nil {
+			return nil, fmt.Errorf("write session .gitconfig: %w", err)
+		}
+	}
+
+	// Copy and sanitize ~/.config/git/* when present.
+	hostGitConfigDir := filepath.Join(hostHome, ".config", "git")
+	if info, err := os.Stat(hostGitConfigDir); err == nil && info.IsDir() {
+		destGitDir := filepath.Join(sessionHome, ".config", "git")
+		if err := os.MkdirAll(destGitDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create session .config/git: %w", err)
+		}
+		entries, readErr := os.ReadDir(hostGitConfigDir)
+		if readErr != nil {
+			return nil, fmt.Errorf("read host .config/git: %w", readErr)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			srcPath := filepath.Join(hostGitConfigDir, name)
+			linfo, lerr := os.Lstat(srcPath)
+			if lerr != nil || !linfo.Mode().IsRegular() {
+				continue
+			}
+			dstPath := filepath.Join(destGitDir, name)
+			if name == "config" {
+				data, rErr := os.ReadFile(filepath.Clean(srcPath))
+				if rErr != nil {
+					return nil, fmt.Errorf("read host git config: %w", rErr)
+				}
+				sanitized, sshOverride := sanitizeGitConfig(string(data), hostHome, containerHome)
+				if sshOverride {
+					needsSSHOverride = true
+				}
+				if err := atomicWriteFileMode(dstPath, []byte(sanitized), 0o600); err != nil {
+					return nil, fmt.Errorf("write session git config: %w", err)
+				}
+				continue
+			}
+			if err := copyFile(srcPath, dstPath, 0o600); err != nil {
+				return nil, fmt.Errorf("copy git config file %s: %w", name, err)
+			}
+		}
+	}
+
+	if needsSSHOverride {
+		overrides = append(overrides, gitConfigOverride{Key: "gpg.ssh.program", Value: "ssh-keygen"})
+	}
+	return overrides, nil
+}
+
+func formatGitConfigEnv(overrides []gitConfigOverride) []string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	env := make([]string, 0, 1+len(overrides)*2)
+	env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(overrides)))
+	for i, ov := range overrides {
+		env = append(env,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, ov.Key),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, ov.Value),
+		)
+	}
+	return env
+}

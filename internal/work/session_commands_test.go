@@ -17,8 +17,11 @@ import (
 type fakeRuntime struct {
 	name            string
 	availableErr    error
+	imageID         string
 	states          map[string]containerState
+	mounts          map[string][]mountSpec
 	startedSpecs    []containerStartSpec
+	stopped         []string
 	execSpecs       []containerExecSpec
 	removed         []string
 	ensureStartedOf []string
@@ -27,8 +30,10 @@ type fakeRuntime struct {
 
 func newFakeRuntime(name string) *fakeRuntime {
 	return &fakeRuntime{
-		name:   name,
-		states: make(map[string]containerState),
+		name:    name,
+		imageID: "sha256:abcdef0123456789deadbeef",
+		states:  make(map[string]containerState),
+		mounts:  make(map[string][]mountSpec),
 	}
 }
 
@@ -40,6 +45,9 @@ func (f *fakeRuntime) Available(_ context.Context) error {
 func (f *fakeRuntime) ImageExists(_ context.Context, _ string) (bool, error) {
 	return true, nil
 }
+func (f *fakeRuntime) ImageID(_ context.Context, _ string) (string, error) {
+	return f.imageID, nil
+}
 func (f *fakeRuntime) BuildImage(_ context.Context, tag, _, _ string, _, _ io.Writer) error {
 	f.builtTags = append(f.builtTags, tag)
 	return nil
@@ -47,6 +55,14 @@ func (f *fakeRuntime) BuildImage(_ context.Context, tag, _, _ string, _, _ io.Wr
 func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec) error {
 	f.startedSpecs = append(f.startedSpecs, spec)
 	f.states[spec.Name] = containerStateRunning
+	f.mounts[spec.Name] = slices.Clone(spec.Mounts)
+	return nil
+}
+func (f *fakeRuntime) StopContainer(_ context.Context, name string) error {
+	f.stopped = append(f.stopped, name)
+	if _, ok := f.states[name]; ok {
+		f.states[name] = containerStateStopped
+	}
 	return nil
 }
 func (f *fakeRuntime) EnsureStarted(_ context.Context, name string) error {
@@ -61,6 +77,14 @@ func (f *fakeRuntime) InspectState(_ context.Context, name string) (containerSta
 	}
 	return state, nil
 }
+func (f *fakeRuntime) HasMount(_ context.Context, name string, targetPath string) (bool, error) {
+	for _, m := range f.mounts[name] {
+		if m.Target == targetPath {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, _ io.Reader, stdout, _ io.Writer) error {
 	f.execSpecs = append(f.execSpecs, spec)
 	if stdout != nil {
@@ -71,6 +95,7 @@ func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, _ io.Reade
 func (f *fakeRuntime) Remove(_ context.Context, name string) error {
 	f.removed = append(f.removed, name)
 	delete(f.states, name)
+	delete(f.mounts, name)
 	return nil
 }
 
@@ -117,7 +142,7 @@ func TestListAndPathCommandsReadState(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(1_800_000_000, 0)
-	project := projectRecord{Key: "project-key", SourcePath: "/Users/kaan/dev/example", CreatedAt: now, UpdatedAt: now}
+	project := projectRecord{Key: "project-key", SourcePath: "/home/dev/example", CreatedAt: now, UpdatedAt: now}
 	session := sessionRecord{
 		ID:                   "session-1",
 		ProjectKey:           project.Key,
@@ -131,7 +156,7 @@ func TestListAndPathCommandsReadState(t *testing.T) {
 		ContainerName:        "work-session-1",
 		Runtime:              runtimeDocker,
 		WorkspaceMode:        workspaceModeWorktree,
-		Image:                "debian:13-slim",
+		Image:                defaultBuiltImage,
 		Shell:                "/bin/bash",
 		Branch:               "work/feature-session-",
 		Status:               sessionStatusRunning,
@@ -211,7 +236,7 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 	t.Setenv("HOME", home)
 	configPath := filepath.Join(home, "config", "work", "config.toml")
 
-	// Create a 5-repo workspace so lazy mode starts with 0 repos attached.
+	// Create a 5-repo workspace so lazy mode starts with 0 repos attached by default.
 	wsRoot := filepath.Join(t.TempDir(), "2h2d-test")
 	if err := os.MkdirAll(wsRoot, 0o750); err != nil {
 		t.Fatal(err)
@@ -261,7 +286,12 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("expected 1 container start, got %d", len(fakeDocker.startedSpecs))
 	}
 
-	// 2. work attach repo2 (restarts running container with both .git mounts!)
+	// Duplicate session name is rejected cleanly.
+	if _, dupErr := runCLI("on", "sprint-1", "--workspace", wsRoot, "--detach"); dupErr == nil || !strings.Contains(dupErr.Error(), "already exists") {
+		t.Fatalf("expected duplicate session error, got %v", dupErr)
+	}
+
+	// 2. work attach repo2 succeeds with ZERO container restart because all child .git dirs were pre-mounted!
 	attachOut, err := runCLI("attach", created.ID, "repo2", "--json")
 	if err != nil {
 		t.Fatal(err)
@@ -273,12 +303,28 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 	if !slices.Equal(attached.AttachedRepos, []string{"repo1", "repo2"}) {
 		t.Fatalf("attached repos after attach = %v", attached.AttachedRepos)
 	}
-	if len(fakeDocker.startedSpecs) != 2 {
-		t.Fatalf("expected container recreation after attach, got %d starts", len(fakeDocker.startedSpecs))
+	if len(fakeDocker.startedSpecs) != 1 {
+		t.Fatalf("expected zero-restart attach (1 container start), got %d starts", len(fakeDocker.startedSpecs))
 	}
 
-	// 3. work exec on stopped container ensures it starts first.
-	fakeDocker.states[created.ContainerName] = containerStateStopped
+	// 2b. Adding a brand-new repo cloned AFTER container start triggers mount refresh cleanly.
+	initTestGitRepoAt(t, filepath.Join(wsRoot, "repo6"))
+	if _, err := runCLI("attach", created.ID, "repo6", "--json"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fakeDocker.startedSpecs) != 2 {
+		t.Fatalf("expected container recreate for newly-cloned repo6, got %d starts", len(fakeDocker.startedSpecs))
+	}
+
+	// 3. work stop transitions session to stopped without removing workspace.
+	if _, err := runCLI("stop", created.Name); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fakeDocker.stopped, []string{created.ContainerName}) {
+		t.Fatalf("stopped = %v, want [%s]", fakeDocker.stopped, created.ContainerName)
+	}
+
+	// 4. work exec on stopped container ensures it starts first.
 	execOut, err := runCLI("exec", created.Name, "--", "git", "status")
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +336,7 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("expected EnsureStarted to be called once, got %v", fakeDocker.ensureStartedOf)
 	}
 
-	// 4. work resume on missing container recreates it.
+	// 5. work resume on missing container recreates it.
 	delete(fakeDocker.states, created.ContainerName)
 	resumeOut, err := runCLI("resume", created.ID[:8], "--", "echo", "back")
 	if err != nil {
@@ -303,7 +349,7 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("expected recreate on resume, got %d starts", len(fakeDocker.startedSpecs))
 	}
 
-	// 5. work doctor --json succeeds with fake healthy docker.
+	// 6. work doctor --json succeeds with fake healthy docker.
 	docOut, err := runCLI("doctor", "--json")
 	if err != nil {
 		t.Fatalf("doctor failed: %v\n%s", err, docOut)
@@ -316,12 +362,15 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("doctor report = %+v", docReport)
 	}
 
-	// 6. work rm cleans up container, worktrees, directory, and DB row.
-	if _, err := runCLI("rm", created.ID); err != nil {
+	// 7. work rm --delete-branch cleans up container, worktrees, branches, directory, and DB row.
+	if _, err := runCLI("rm", created.ID, "--delete-branch"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(created.WorkspacePath); !os.IsNotExist(err) {
 		t.Fatalf("workspace directory still exists after rm: %v", err)
+	}
+	if gitBranchExists(context.Background(), filepath.Join(wsRoot, "repo1"), created.Branch) {
+		t.Fatalf("expected branch %s to be deleted in repo1", created.Branch)
 	}
 	listOut, err := runCLI("list", "--json")
 	if err != nil {
@@ -357,18 +406,24 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if err := runRemote("exec", "sess-1", "--host", "eminent-cattle", "--", "git", "status", "-s"); err != nil {
 		t.Fatal(err)
 	}
+	if err := runRemote("stop", "sess-1", "--host", "eminent-cattle"); err != nil {
+		t.Fatal(err)
+	}
 	if err := runRemote("list", "--host", "eminent-cattle", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("rm", "sess-1", "--host", "eminent-cattle", "--force"); err != nil {
+	if err := runRemote("rm", "sess-1", "--host", "eminent-cattle", "--force", "--delete-branch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRemote("prune", "--host", "eminent-cattle", "--dry-run", "--json"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runRemote("doctor", "--host", "eminent-cattle", "--runtime", "docker"); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(calls) != 5 {
-		t.Fatalf("expected 5 remote calls, got %d", len(calls))
+	if len(calls) != 7 {
+		t.Fatalf("expected 7 remote calls, got %d", len(calls))
 	}
 	if calls[0].host != "eminent-cattle" || calls[0].allocateTTY {
 		t.Fatalf("call[0] = %+v", calls[0])
@@ -379,13 +434,19 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if !slices.Equal(calls[1].args, []string{"exec", "sess-1", "--", "git", "status", "-s"}) {
 		t.Fatalf("call[1].args = %#v", calls[1].args)
 	}
-	if !slices.Equal(calls[2].args, []string{"list", "--json"}) {
+	if !slices.Equal(calls[2].args, []string{"stop", "sess-1"}) {
 		t.Fatalf("call[2].args = %#v", calls[2].args)
 	}
-	if !slices.Equal(calls[3].args, []string{"rm", "sess-1", "--force"}) {
+	if !slices.Equal(calls[3].args, []string{"list", "--json"}) {
 		t.Fatalf("call[3].args = %#v", calls[3].args)
 	}
-	if !slices.Equal(calls[4].args, []string{"doctor", "--runtime", "docker"}) {
+	if !slices.Equal(calls[4].args, []string{"rm", "sess-1", "--force", "--delete-branch"}) {
 		t.Fatalf("call[4].args = %#v", calls[4].args)
+	}
+	if !slices.Equal(calls[5].args, []string{"prune", "--dry-run", "--json"}) {
+		t.Fatalf("call[5].args = %#v", calls[5].args)
+	}
+	if !slices.Equal(calls[6].args, []string{"doctor", "--runtime", "docker"}) {
+		t.Fatalf("call[6].args = %#v", calls[6].args)
 	}
 }

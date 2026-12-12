@@ -17,6 +17,7 @@ const (
 	lazyAutoAttachRepoLimit  = 4
 	maxControlFileSizeBytes  = 16 * 1024 * 1024
 	containerCacheMountPoint = "/cache"
+	containerMiseDataDir     = "/mise"
 )
 
 type workspaceTarget struct {
@@ -421,7 +422,6 @@ func copyWorkspaceDirSkippingRepos(srcDir string, dstDir string) error {
 	if err != nil {
 		return err
 	}
-	// Check if this directory ONLY contains child git repos; if it contains non-repo files/dirs, create it.
 	hasCopyableContent := false
 	for _, entry := range entries {
 		name := entry.Name()
@@ -515,68 +515,171 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 	return nil
 }
 
-func prepareSessionHomeAndMounts(sessionHome string, containerHome string, containerProjectPath string, hostHome string) ([]mountSpec, error) {
+func prepareSessionHomeAndMounts(
+	tools ToolsConfig,
+	sessionHome string,
+	containerHome string,
+	containerProjectPath string,
+	hostHome string,
+) ([]mountSpec, []gitConfigOverride, error) {
 	var mounts []mountSpec
+
+	gitOverrides, err := prepareGitAndSSHConfig(sessionHome, containerHome, hostHome)
+	if err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(hostHome) == "" {
-		return mounts, nil
+		return mounts, gitOverrides, nil
 	}
 
-	// Read-only host global Git config.
-	hostGitConfig := filepath.Join(hostHome, ".gitconfig")
-	if info, err := os.Stat(hostGitConfig); err == nil && info.Mode().IsRegular() {
-		mounts = append(mounts, mountSpec{
-			Source:   hostGitConfig,
-			Target:   path.Join(containerHome, ".gitconfig"),
-			ReadOnly: true,
-		})
-	}
-	hostGitConfigDir := filepath.Join(hostHome, ".config", "git")
-	if info, err := os.Stat(hostGitConfigDir); err == nil && info.IsDir() {
-		if err := os.MkdirAll(filepath.Join(sessionHome, ".config", "git"), 0o700); err != nil {
-			return nil, err
-		}
-		mounts = append(mounts, mountSpec{
-			Source:   hostGitConfigDir,
-			Target:   path.Join(containerHome, ".config", "git"),
-			ReadOnly: true,
-		})
-	}
+	// Pi agent: copy host ~/.pi/agent excluding sessions/ and notes-telemetry/,
+	// and persist the current canonical project's session dir writable on the host.
+	if tools.PiEnabled() {
+		hostPiAgent := filepath.Join(hostHome, ".pi", "agent")
+		if info, err := os.Stat(hostPiAgent); err == nil && info.IsDir() {
+			destPiAgent := filepath.Join(sessionHome, ".pi", "agent")
+			if err := copyDirExcluding(hostPiAgent, destPiAgent, map[string]struct{}{
+				"sessions":        {},
+				"notes-telemetry": {},
+			}); err != nil {
+				return nil, nil, fmt.Errorf("copy Pi agent config: %w", err)
+			}
+			piKey := projectKeyForPath(containerProjectPath)
+			hostSessionsDir := filepath.Join(hostPiAgent, "sessions", piKey)
+			if err := os.MkdirAll(hostSessionsDir, 0o700); err != nil {
+				return nil, nil, fmt.Errorf("create host Pi sessions dir: %w", err)
+			}
+			destSessionsDir := filepath.Join(destPiAgent, "sessions", piKey)
+			if err := os.MkdirAll(destSessionsDir, 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostSessionsDir,
+				Target: path.Join(containerHome, ".pi", "agent", "sessions", piKey),
+			})
 
-	// Copy host ~/.pi/agent excluding sessions/ and notes-telemetry/,
-	// and bind-mount only the project-scoped directories writable.
-	hostPiAgent := filepath.Join(hostHome, ".pi", "agent")
-	if info, err := os.Stat(hostPiAgent); err == nil && info.IsDir() {
-		destPiAgent := filepath.Join(sessionHome, ".pi", "agent")
-		if err := copyDirExcluding(hostPiAgent, destPiAgent, map[string]struct{}{
-			"sessions":        {},
-			"notes-telemetry": {},
-		}); err != nil {
-			return nil, fmt.Errorf("copy Pi agent config: %w", err)
-		}
-		piKey := projectKeyForPath(containerProjectPath)
-		for _, sub := range []string{"sessions", "notes-telemetry"} {
-			hostScoped := filepath.Join(hostPiAgent, sub, piKey)
-			if scopedInfo, err := os.Stat(hostScoped); err == nil && scopedInfo.IsDir() {
-				destScoped := filepath.Join(destPiAgent, sub, piKey)
-				if err := os.MkdirAll(destScoped, 0o700); err != nil {
-					return nil, err
+			hostNotesRoot := filepath.Join(hostPiAgent, "notes-telemetry")
+			if notesInfo, err := os.Stat(hostNotesRoot); err == nil && notesInfo.IsDir() {
+				hostNotesDir := filepath.Join(hostNotesRoot, piKey)
+				if err := os.MkdirAll(hostNotesDir, 0o700); err != nil {
+					return nil, nil, fmt.Errorf("create host Pi notes-telemetry dir: %w", err)
+				}
+				destNotesDir := filepath.Join(destPiAgent, "notes-telemetry", piKey)
+				if err := os.MkdirAll(destNotesDir, 0o700); err != nil {
+					return nil, nil, err
 				}
 				mounts = append(mounts, mountSpec{
-					Source: hostScoped,
-					Target: path.Join(containerHome, ".pi", "agent", sub, piKey),
+					Source: hostNotesDir,
+					Target: path.Join(containerHome, ".pi", "agent", "notes-telemetry", piKey),
 				})
 			}
 		}
 	}
 
-	return mounts, nil
+	// Antigravity CLI (agy): bind-mount ~/.gemini/antigravity-cli when present so auth and
+	// canonical-path conversations persist across container sessions on the same host.
+	if tools.AgyEnabled() {
+		hostAgyDir := filepath.Join(hostHome, ".gemini", "antigravity-cli")
+		if info, err := os.Stat(hostAgyDir); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostAgyDir,
+				Target: path.Join(containerHome, ".gemini", "antigravity-cli"),
+			})
+		}
+	}
+
+	// GitHub CLI (gh): mount ~/.config/gh read-only when present.
+	if tools.GHEnabled() {
+		hostGHDir := filepath.Join(hostHome, ".config", "gh")
+		if info, err := os.Stat(hostGHDir); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".config", "gh"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source:   hostGHDir,
+				Target:   path.Join(containerHome, ".config", "gh"),
+				ReadOnly: true,
+			})
+		}
+	}
+
+	// Azure CLI (opt-in): mount ~/.azure when present.
+	if tools.AzureEnabled() {
+		hostAzureDir := filepath.Join(hostHome, ".azure")
+		if info, err := os.Stat(hostAzureDir); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".azure"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostAzureDir,
+				Target: path.Join(containerHome, ".azure"),
+			})
+		}
+	}
+
+	// Cloudflare Wrangler (opt-in): mount ~/.config/.wrangler and/or ~/.wrangler when present.
+	if tools.CloudflareEnabled() {
+		hostWranglerConfig := filepath.Join(hostHome, ".config", ".wrangler")
+		if info, err := os.Stat(hostWranglerConfig); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".config", ".wrangler"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostWranglerConfig,
+				Target: path.Join(containerHome, ".config", ".wrangler"),
+			})
+		}
+		hostWranglerHome := filepath.Join(hostHome, ".wrangler")
+		if info, err := os.Stat(hostWranglerHome); err == nil && info.IsDir() {
+			if err := os.MkdirAll(filepath.Join(sessionHome, ".wrangler"), 0o700); err != nil {
+				return nil, nil, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source: hostWranglerHome,
+				Target: path.Join(containerHome, ".wrangler"),
+			})
+		}
+	}
+
+	return mounts, gitOverrides, nil
 }
 
-func discoverHostCacheMounts(hostHome string, goos string) ([]mountSpec, []string) {
+// discoverHostCacheMounts returns OS-safe package/download cache bind mounts.
+// It deliberately never mounts host MISE_DATA_DIR (~/.local/share/mise) because
+// installed tool binaries are OS/architecture-specific (e.g. macOS Mach-O vs Linux ELF).
+func discoverHostCacheMounts(hostHome string, cacheRootOverride string, goos string) ([]mountSpec, []string) {
 	var mounts []mountSpec
 	env := []string{
 		"XDG_CACHE_HOME=" + containerCacheMountPoint,
 	}
+
+	if strings.TrimSpace(cacheRootOverride) != "" {
+		root := filepath.Clean(strings.TrimSpace(cacheRootOverride))
+		entries := []struct {
+			sub    string
+			target string
+			envKey string
+		}{
+			{sub: "mise", target: path.Join(containerCacheMountPoint, "mise"), envKey: "MISE_CACHE_DIR"},
+			{sub: filepath.Join("pnpm", "store"), target: path.Join(containerCacheMountPoint, "pnpm", "store"), envKey: "PNPM_STORE_DIR"},
+			{sub: "uv", target: path.Join(containerCacheMountPoint, "uv"), envKey: "UV_CACHE_DIR"},
+			{sub: "npm", target: path.Join(containerCacheMountPoint, "npm"), envKey: "NPM_CONFIG_CACHE"},
+			{sub: filepath.Join("go", "pkg", "mod"), target: path.Join(containerCacheMountPoint, "go", "pkg", "mod"), envKey: "GOMODCACHE"},
+		}
+		for _, e := range entries {
+			src := filepath.Join(root, e.sub)
+			if err := os.MkdirAll(src, 0o750); err != nil {
+				continue
+			}
+			mounts = append(mounts, mountSpec{Source: src, Target: e.target})
+			env = append(env, e.envKey+"="+e.target)
+		}
+		return mounts, env
+	}
+
 	if strings.TrimSpace(hostHome) == "" {
 		return mounts, env
 	}
@@ -610,8 +713,6 @@ func discoverHostCacheMounts(hostHome string, goos string) ([]mountSpec, []strin
 	}
 	miseCacheCandidates = append(miseCacheCandidates, filepath.Join(hostHome, ".cache", "mise"))
 
-	miseDataCandidates := []string{filepath.Join(hostHome, ".local", "share", "mise")}
-
 	var pnpmCandidates []string
 	if goos == "darwin" {
 		pnpmCandidates = append(pnpmCandidates, filepath.Join(hostHome, "Library", "pnpm", "store"))
@@ -625,18 +726,78 @@ func discoverHostCacheMounts(hostHome string, goos string) ([]mountSpec, []strin
 	uvCandidates = append(uvCandidates, filepath.Join(hostHome, ".cache", "uv"))
 
 	npmCandidates := []string{filepath.Join(hostHome, ".npm")}
+	goModCandidates := []string{filepath.Join(hostHome, "go", "pkg", "mod")}
 
-	addDirMount(miseDataCandidates, path.Join(containerCacheMountPoint, "mise", "data"), "MISE_DATA_DIR")
-	addDirMount(miseCacheCandidates, path.Join(containerCacheMountPoint, "mise", "cache"), "MISE_CACHE_DIR")
+	addDirMount(miseCacheCandidates, path.Join(containerCacheMountPoint, "mise"), "MISE_CACHE_DIR")
 	addDirMount(pnpmCandidates, path.Join(containerCacheMountPoint, "pnpm", "store"), "PNPM_STORE_DIR")
 	addDirMount(uvCandidates, path.Join(containerCacheMountPoint, "uv"), "UV_CACHE_DIR")
 	addDirMount(npmCandidates, path.Join(containerCacheMountPoint, "npm"), "NPM_CONFIG_CACHE")
+	addDirMount(goModCandidates, path.Join(containerCacheMountPoint, "go", "pkg", "mod"), "GOMODCACHE")
 
 	return mounts, env
 }
 
-func buildContainerStartSpec(cfg *Config, projectCfg ProjectConfig, session sessionRecord, hostHome string) (containerStartSpec, error) {
-	_, _, _, sshEnabled, readOnlyRoot, cpus, memory := resolveEffectiveContainerSettings(cfg, projectCfg, session.Runtime)
+func miseVolumeNameForImage(imageID string) string {
+	trimmed := strings.TrimSpace(imageID)
+	trimmed = strings.TrimPrefix(trimmed, "sha256:")
+	var hex strings.Builder
+	for _, r := range strings.ToLower(trimmed) {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+			hex.WriteRune(r)
+			if hex.Len() == 12 {
+				break
+			}
+		}
+	}
+	if hex.Len() == 0 {
+		return ""
+	}
+	return "work-mise-" + hex.String()
+}
+
+func collectWorkspaceGitDirs(ctx context.Context, session sessionRecord, rtName string) []string {
+	seen := make(map[string]struct{}, len(session.AttachedRepos))
+	var dirs []string
+	add := func(gitDir string) {
+		trimmed := strings.TrimSpace(gitDir)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		dirs = append(dirs, trimmed)
+	}
+
+	for _, repo := range session.AttachedRepos {
+		add(repo.GitDir)
+	}
+
+	// On Docker, pre-mount every discovered child repo's .git common dir (never working trees)
+	// so `work attach` materializes new worktrees with zero container restart.
+	if rtName == runtimeDocker && session.WorkspaceMode == workspaceModeWorkspace && strings.TrimSpace(session.SourcePath) != "" {
+		if discovered, err := discoverChildGitRepos(session.SourcePath); err == nil {
+			for _, relRepo := range discovered {
+				repoPath := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
+				if commonDir, err := gitCommonDir(ctx, repoPath); err == nil {
+					add(commonDir)
+				}
+			}
+		}
+	}
+	return dirs
+}
+
+func buildContainerStartSpec(
+	ctx context.Context,
+	cfg *Config,
+	projectCfg ProjectConfig,
+	session sessionRecord,
+	hostHome string,
+	imageID string,
+) (containerStartSpec, error) {
+	rtName, _, _, sshEnabled, readOnlyRoot, cpus, memory := resolveEffectiveContainerSettings(cfg, projectCfg, session.Runtime)
 
 	containerHome := session.ContainerHome
 	if containerHome == "" {
@@ -652,42 +813,61 @@ func buildContainerStartSpec(cfg *Config, projectCfg ProjectConfig, session sess
 		{Source: session.HomePath, Target: containerHome},
 	}
 
-	// Bind-mount each attached repo's .git directory at its exact host path
-	// so linked git worktrees resolve natively inside the container.
-	seenGitDirs := make(map[string]struct{}, len(session.AttachedRepos))
-	for _, repo := range session.AttachedRepos {
-		if strings.TrimSpace(repo.GitDir) == "" {
-			continue
-		}
-		if _, dup := seenGitDirs[repo.GitDir]; dup {
-			continue
-		}
-		seenGitDirs[repo.GitDir] = struct{}{}
+	for _, gitDir := range collectWorkspaceGitDirs(ctx, session, rtName) {
 		mounts = append(mounts, mountSpec{
-			Source: repo.GitDir,
-			Target: repo.GitDir,
+			Source: gitDir,
+			Target: gitDir,
 		})
 	}
 
-	homeMounts, err := prepareSessionHomeAndMounts(session.HomePath, containerHome, session.ContainerProjectPath, hostHome)
+	homeMounts, gitOverrides, err := prepareSessionHomeAndMounts(
+		cfg.Tools,
+		session.HomePath,
+		containerHome,
+		session.ContainerProjectPath,
+		hostHome,
+	)
 	if err != nil {
 		return containerStartSpec{}, err
 	}
 	mounts = append(mounts, homeMounts...)
 
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, runtime.GOOS)
+	// On Docker, mount an image-ID-keyed named volume at /mise so Docker auto-populates
+	// baked Mise tools on first mount, keeps /mise writable under --read-only, shares
+	// lazily-installed project tools across sessions, and rotates cleanly on image rebuild.
+	if rtName == runtimeDocker {
+		if volName := miseVolumeNameForImage(imageID); volName != "" {
+			mounts = append(mounts, mountSpec{
+				Source:   volName,
+				Target:   containerMiseDataDir,
+				IsVolume: true,
+			})
+		}
+	}
+
+	cacheRoot, err := cfg.CacheRootPath()
+	if err != nil {
+		return containerStartSpec{}, err
+	}
+	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, runtime.GOOS)
 	mounts = append(mounts, cacheMounts...)
 
 	env := []string{
 		"HOME=" + containerHome,
-		"MISE_TRUSTED_CONFIG_PATHS=" + canonicalRoot + ":" + containerHome,
-		"GIT_CONFIG_COUNT=1",
-		"GIT_CONFIG_KEY_0=safe.directory",
-		"GIT_CONFIG_VALUE_0=*",
+		"MISE_DATA_DIR=" + containerMiseDataDir,
+		"MISE_STATE_DIR=" + path.Join(containerHome, ".local", "state", "mise"),
+		"MISE_TRUSTED_CONFIG_PATHS=" + canonicalRoot + ":" + containerHome + ":" + containerMiseDataDir,
 		"WORK_SESSION_ID=" + session.ID,
 		"WORK_SESSION_NAME=" + session.Name,
 	}
+	env = append(env, formatGitConfigEnv(gitOverrides)...)
 	env = append(env, cacheEnv...)
+
+	for _, key := range projectCfg.effectiveEnvPassthrough(cfg.Container.EnvPassthrough) {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+		}
+	}
 
 	var tmpfs []string
 	if readOnlyRoot {
@@ -697,6 +877,7 @@ func buildContainerStartSpec(cfg *Config, projectCfg ProjectConfig, session sess
 	return containerStartSpec{
 		Name:         session.ContainerName,
 		Image:        session.Image,
+		User:         containerUserForOS(rtName, runtime.GOOS, os.Getuid(), os.Getgid()),
 		Workdir:      session.ContainerProjectPath,
 		Home:         containerHome,
 		ReadOnlyRoot: readOnlyRoot,

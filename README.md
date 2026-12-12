@@ -2,21 +2,23 @@
 
 `work` runs coding-agent development sessions inside isolated containers on macOS and Linux using either **Docker** or **Apple `container`**.
 
-It creates fast, lazy linked Git worktrees for both single repositories and multi-repository workspaces, mounts them at canonical container paths (default `/dev/<name>`), shares host package caches, isolates Pi agent state, and dispatches commands transparently to remote hosts over SSH (`--host`).
+It creates fast, lazy linked Git worktrees for both single repositories and multi-repository workspaces, mounts them at canonical container paths (default `/dev/<name>`), bakes your Mise tooling into ready-to-go base images, shares OS-safe host package caches, isolates Pi/Antigravity/`gh`/cloud-CLI state, sanitizes Git & SSH commit signing inside containers, and dispatches commands transparently to remote hosts over SSH (`--host`).
 
 ## Command surface
 
 ```sh
-work init [--runtime auto|docker|apple] [--base-image IMAGE] [--shell SHELL] [--canonical-root PATH] [--home PATH] [--force]
-work on <name> [--workspace PATH] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST] [--copy-env] [--detach] [--json] [-- cmd...]
-work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-restart] [--host SSH_HOST] [--json]
-work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST] [-- cmd...]
-work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--host SSH_HOST] [--tty] -- <cmd...>
-work list [--host SSH_HOST] [--json]
-work path <session> [--host SSH_HOST]
-work rm <session> [--runtime auto|docker|apple] [--host SSH_HOST] [--force]
-work image build [--tag IMAGE] [--file PATH] [--runtime auto|docker|apple] [--host SSH_HOST]
-work doctor [--runtime auto|docker|apple] [--host SSH_HOST] [--json] [--strict]
+work init [--runtime auto|docker|apple] [--base-image IMAGE] [--shell SHELL] [--canonical-root PATH] [--home PATH] [--mise-config PATH] [--mise-exclude t1,t2] [--cache-root PATH] [--force]
+work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--copy-env] [--detach] [--json] [-- cmd...]
+work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
+work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [-- cmd...]
+work stop <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
+work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--host SSH_HOST|ALIAS] [--tty] -- <cmd...>
+work list [--host SSH_HOST|ALIAS] [--json]
+work path <session> [--host SSH_HOST|ALIAS]
+work rm <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--delete-branch] [--force]
+work prune [--dry-run] [--host SSH_HOST|ALIAS] [--json]
+work image build [--tag IMAGE] [--file PATH] [--mise-config PATH] [--mise-exclude t1,t2] [--no-mise-bake] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
+work doctor [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--json] [--strict]
 ```
 
 ## Configuration
@@ -26,15 +28,37 @@ work doctor [--runtime auto|docker|apple] [--host SSH_HOST] [--json] [--strict]
 ```toml
 [container]
 runtime = "auto"
-base_image = "debian:13-slim"
+base_image = "work-base:debian13-mise"
 shell = "/bin/bash"
 canonical_root = "/dev"
 home = "/home/work"
 ssh = true
 read_only_root = true
+mise_config = "~/.config/mise/config.toml"
+mise_exclude = []
+env_passthrough = []
 
 [state]
 root = "~/.local/state/work"
+# cache_root = "/srv/user/cache"
+
+[tools]
+pi = true
+agy = true
+gh = true
+azure = false
+cloudflare = false
+
+# Optional host and workspace aliases:
+# [hosts.devbox]
+# ssh = "devbox"
+# forward_agent = false
+# runtime = "docker"
+#
+# [workspaces.myorg]
+# path = "~/dev/myorg"
+# host = "devbox"
+# repos = ["api"]
 ```
 
 Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v2) at `~/.local/state/work/work.db`.
@@ -48,36 +72,50 @@ shell = "/bin/bash"
 cpus = 4
 memory = "8G"
 copy_ignored = [".env", ".env.local"]
+env_passthrough = ["CLOUDFLARE_API_TOKEN"]
 init = ["mise trust"]
 ```
 
-## Workspaces, lazy worktrees, and canonical paths
+## Workspaces, lazy worktrees, and zero-restart attach
 
 `work on <name>` supports two modes automatically:
 
 - **Single Git repository:** creates a linked worktree on `work/<slug>-<shortid>` (or `--branch`) and mounts it at `/dev/<repo-name>`.
-- **Whole workspace root:** copies non-repo root control files (`AGENTS.md`, `.pi/`, `mise.toml`, `knowledge-base/`, etc.) while skipping child Git repos and heavy directories, mounts the workspace at `/dev/<workspace-name>`, and lazily attaches child repos via `--repos` (auto-attaching when a workspace has 4 or fewer child repos, or 0 up front for larger workspaces). Use `work attach <session> <repo>...` to materialize additional child repos into an existing session at any time.
+- **Whole workspace root:** copies non-repo root control files (`AGENTS.md`, `.pi/`, `mise.toml`, `knowledge-base/`, etc.) while skipping child Git repos and heavy directories, mounts the workspace at `/dev/<workspace-name>`, and lazily attaches child repos via `--repos` (auto-attaching when a workspace has 4 or fewer child repos, or 0 up front for larger workspaces).
 
-Each attached repository's host `.git` common directory is bind-mounted at its exact host path inside the container so `git status`, `git diff`, `git commit`, and `git push` work natively inside both Docker and Apple `container`.
+On Docker, `work` pre-mounts each discovered child repository's `.git` common directory (never its working tree) at its host path, so running `work attach <session> <repo>...` materializes additional child repos inside `/dev/<workspace>` with **zero container restart** — running shells, agents, and dev servers stay alive.
 
-## Base image
+## Base image & baked Mise tooling
 
-Build the bundled Debian 13 + `mise` image with:
+Build the bundled Debian 13 + pinned `mise` image (with optional baked host Mise tooling) using:
 
 ```sh
-work image build
+work image build --mise-config ~/.config/mise/config.toml
 ```
 
-See [docs/images/debian13-mise.Containerfile](docs/images/debian13-mise.Containerfile). When `base_image` is set to `work-base:debian13-mise` (or `work.toml` specifies `container.containerfile`), `work on` builds the image lazily if it is not present locally.
+See [docs/images/debian13-mise.Containerfile](docs/images/debian13-mise.Containerfile). When `base_image` is `work-base:debian13-mise` (the default) or `work.toml` specifies `container.containerfile`, `work on` builds the image lazily if it is not present locally.
+
+When baking from a host `mise.toml`, `work` automatically filters macOS-only tools, drops platform-incompatible `http:` tools for the container architecture, strips host-only `postinstall` hooks, stages any sibling `mise.lock`, and passes `GITHUB_TOKEN`/`GH_TOKEN` via BuildKit secrets (never persisted in image layers). At runtime on Docker, `/mise` is backed by an image-ID-keyed named volume (`work-mise-<id>`) so baked tools are immediately ready, additional project tools can install lazily even with `--read-only`, and host macOS binaries are never mixed with Linux containers.
+
+## Isolation, Git signing, and agent/CLI state
+
+- **Linux UID/GID alignment:** Docker containers on Linux run with `--user <uid>:<gid>` so worktree edits, `.git` objects, and caches keep host ownership.
+- **Git & SSH commit signing:** `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) into the session home, sanitizes host Git config paths from host `$HOME` to container `$HOME`, strips macOS-only signing helpers (overriding `gpg.ssh.program=ssh-keygen`), and forwards the SSH agent socket.
+- **Agent & CLI integration (`[tools]`):**
+  - `pi` (default `true`): copies host `~/.pi/agent` excluding `sessions/` and `notes-telemetry/`, and creates & bind-mounts the canonical project's `sessions/<key>` directory writable so transcripts persist across `work rm`.
+  - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` when present.
+  - `gh` (default `true`): bind-mounts host `~/.config/gh` read-only when present.
+  - `azure` / `cloudflare` (opt-in `false`): bind-mounts `~/.azure` and `~/.config/.wrangler` / `~/.wrangler` when enabled and present.
 
 ## Remote execution
 
-Pass `--host <ssh-host>` to forward any session or diagnostic command to a remote machine running `work`:
+Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over SSH:
 
 ```sh
-work on fix-auth --host eminent-cattle --workspace ~/dev/2h2d-co --repos work --detach --json
+work on 2h2d-co/fix-auth --host eminent-cattle --detach --json
 work exec fix-auth --host eminent-cattle -- git -C work status
-work rm fix-auth --host eminent-cattle
+work stop fix-auth --host eminent-cattle
+work rm fix-auth --host eminent-cattle --delete-branch
 ```
 
 ## Development

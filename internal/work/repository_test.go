@@ -237,11 +237,20 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, err := prepareSessionHomeAndMounts(sessionHome, "/home/work", "/dev/my-org", hostHome)
+	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// settings.json copied, other project's sessions NOT copied!
+	if len(overrides) == 0 {
+		t.Fatal("expected git config overrides")
+	}
+	// settings.json and sanitized .gitconfig copied, other project's sessions NOT copied!
+	if _, err := os.Stat(filepath.Join(sessionHome, ".gitconfig")); err != nil {
+		t.Fatalf(".gitconfig was not copied into session home: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".config", "git")); err != nil {
+		t.Fatalf(".config/git was not created in session home: %v", err)
+	}
 	if _, err := os.Stat(filepath.Join(sessionHome, ".pi", "agent", "settings.json")); err != nil {
 		t.Fatalf("settings.json was not copied: %v", err)
 	}
@@ -257,12 +266,6 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		}
 		return false
 	}
-	if !hasMount("/home/work/.gitconfig", true) {
-		t.Fatalf("missing read-only .gitconfig mount: %+v", mounts)
-	}
-	if !hasMount("/home/work/.config/git", true) {
-		t.Fatalf("missing read-only .config/git mount: %+v", mounts)
-	}
 	if !hasMount("/home/work/.pi/agent/sessions/"+piKey, false) {
 		t.Fatalf("missing scoped Pi sessions mount: %+v", mounts)
 	}
@@ -270,7 +273,7 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatalf("missing scoped Pi notes-telemetry mount: %+v", mounts)
 	}
 
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "linux")
+	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "", "linux")
 	if len(cacheMounts) < 2 {
 		t.Fatalf("expected npm and uv cache mounts, got %+v", cacheMounts)
 	}

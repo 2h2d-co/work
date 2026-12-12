@@ -346,6 +346,23 @@ WHERE s.id = ?`, id)
 	return session, err
 }
 
+func (s *stateStore) findSessionByName(ctx context.Context, name string) (sessionRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+`
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.name = ?
+ORDER BY s.updated_at_unix DESC
+LIMIT 1`, name)
+	session, err := scanSession(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sessionRecord{}, false, nil
+	}
+	if err != nil {
+		return sessionRecord{}, false, err
+	}
+	return session, true, nil
+}
+
 func (s *stateStore) resolveSession(ctx context.Context, ref string) (sessionRecord, error) {
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" {
