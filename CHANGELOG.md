@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-12
+
 ### Added
 
 - Replace single-target `[seed]` dependency seeding with multi-target copy-on-write dependency caching (`[deps]` in `config.toml` and `work.toml`, `--no-deps`, and host-level TTL pruning via `deps.prune_after` / `work prune --deps-older-than` / `--all-deps`), supporting polyglot root lockfiles (`pnpm-lock.yaml`, `package-lock.json`, `uv.lock`), subproject `[deps.targets.<name>]` auto-detection, scoped monorepo `node_modules` discovery, container-path/image/toolchain cache keying, `npm ci` near-hit skipping, and mtime touch on exact hits (while retaining `container.auto_seed` as a deprecated fallback).
