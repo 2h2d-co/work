@@ -66,6 +66,8 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root.AddCommand(a.newStopCommand())
 	root.AddCommand(a.newExecCommand())
 	root.AddCommand(a.newListCommand())
+	root.AddCommand(a.newStatusCommand())
+	root.AddCommand(a.newDiffCommand())
 	root.AddCommand(a.newPathCommand())
 	root.AddCommand(a.newRemoveCommand())
 	root.AddCommand(a.newPruneCommand())

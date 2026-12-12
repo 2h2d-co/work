@@ -61,13 +61,20 @@ type containerExecSpec struct {
 	TTY           bool
 }
 
+type buildImageOptions struct {
+	Tag               string
+	Containerfile     string
+	ContextDir        string
+	AllowGitHubSecret bool
+}
+
 type containerRuntime interface {
 	Name() string
 	Binary() string
 	Available(ctx context.Context) error
 	ImageExists(ctx context.Context, image string) (bool, error)
 	ImageID(ctx context.Context, image string) (string, error)
-	BuildImage(ctx context.Context, tag string, containerfile string, contextDir string, out io.Writer, errOut io.Writer) error
+	BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error
 	StartContainer(ctx context.Context, spec containerStartSpec) error
 	StopContainer(ctx context.Context, name string) error
 	EnsureStarted(ctx context.Context, name string) error
@@ -216,13 +223,18 @@ func (d *dockerRuntime) ImageID(ctx context.Context, image string) (string, erro
 	return strings.TrimSpace(stdout), nil
 }
 
-func (d *dockerRuntime) BuildImage(ctx context.Context, tag string, containerfile string, contextDir string, out io.Writer, errOut io.Writer) error {
-	args := []string{"build"}
-	if envVar := detectGitHubTokenEnvVar(); envVar != "" {
-		args = append(args, "--secret", "id=github_token,env="+envVar)
-	}
-	args = append(args, "-t", tag, "-f", containerfile, contextDir)
+func (d *dockerRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error {
+	args := dockerBuildArgs(opts, detectGitHubTokenEnvVar())
 	return runProcess(ctx, "docker", args, processOptions{Stdout: out, Stderr: errOut})
+}
+
+func dockerBuildArgs(opts buildImageOptions, ghTokenEnvVar string) []string {
+	args := []string{"build"}
+	if opts.AllowGitHubSecret && strings.TrimSpace(ghTokenEnvVar) != "" {
+		args = append(args, "--secret", "id=github_token,env="+strings.TrimSpace(ghTokenEnvVar))
+	}
+	args = append(args, "-t", opts.Tag, "-f", opts.Containerfile, opts.ContextDir)
+	return args
 }
 
 func detectGitHubTokenEnvVar() string {
@@ -445,8 +457,8 @@ func (a *appleRuntime) ImageID(_ context.Context, _ string) (string, error) {
 	return "", nil
 }
 
-func (a *appleRuntime) BuildImage(ctx context.Context, tag string, containerfile string, contextDir string, out io.Writer, errOut io.Writer) error {
-	args := []string{"build", "-t", tag, "-f", containerfile, contextDir}
+func (a *appleRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error {
+	args := []string{"build", "-t", opts.Tag, "-f", opts.Containerfile, opts.ContextDir}
 	return runProcess(ctx, "container", args, processOptions{Stdout: out, Stderr: errOut})
 }
 

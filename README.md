@@ -8,15 +8,17 @@ It creates fast, lazy linked Git worktrees for both single repositories and mult
 
 ```sh
 work init [--runtime auto|docker|apple] [--base-image IMAGE] [--shell SHELL] [--canonical-root PATH] [--home PATH] [--mise-config PATH] [--mise-exclude t1,t2] [--cache-root PATH] [--force]
-work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--copy-env] [--no-seed] [--detach] [--json] [-- cmd...]
-work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-seed] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
+work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--base REF] [--mount-path PATH] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--copy-env] [--no-deps] [--if-exists error|reuse] [--owner OWNER] [--label KEY=VAL] [--detach] [--json] [-- cmd...]
+work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-deps] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
 work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [-- cmd...]
 work stop <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
-work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--host SSH_HOST|ALIAS] [--tty] -- <cmd...>
+work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--env KEY=VAL] [--stdin] [--tty] [--host SSH_HOST|ALIAS] -- <cmd...>
 work list [--host SSH_HOST|ALIAS] [--json]
+work status [session] [--host SSH_HOST|ALIAS] [--json]
+work diff <session> [--repo NAME] [--stat] [--host SSH_HOST|ALIAS] [--json]
 work path <session> [--host SSH_HOST|ALIAS]
 work rm <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--delete-branch] [--force]
-work prune [--dry-run] [--host SSH_HOST|ALIAS] [--json]
+work prune [--dry-run] [--deps-older-than DURATION] [--all-deps] [--host SSH_HOST|ALIAS] [--json]
 work image build [--tag IMAGE] [--file PATH] [--mise-config PATH] [--mise-exclude t1,t2] [--no-mise-bake] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
 work doctor [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--json] [--strict]
 ```
@@ -37,7 +39,10 @@ read_only_root = true
 mise_config = "~/.config/mise/config.toml"
 mise_exclude = []
 env_passthrough = []
-auto_seed = true
+
+[deps]
+auto = true
+prune_after = "14d"
 
 [state]
 root = "~/.local/state/work"
@@ -64,9 +69,9 @@ cloudflare = false
 # repos = ["api"]
 ```
 
-Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v2) at `~/.local/state/work/work.db`.
+Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v3) at `~/.local/state/work/work.db`.
 
-Projects or workspaces may also provide an optional `work.toml`:
+Projects or workspaces may also provide an optional `work.toml` (host-level `container.env_passthrough` acts as the allowlist for forwarded host variables, and `work.toml` cannot weaken global `read_only_root = true` or reference a `containerfile` outside the project root):
 
 ```toml
 [container]
@@ -78,23 +83,25 @@ copy_ignored = [".env", ".env.local"]
 env_passthrough = ["CLOUDFLARE_API_TOKEN"]
 init = ["mise trust"]
 
-# Optional copy-on-write dependency seeding overrides:
-# [seed]
+# Optional copy-on-write dependency caching overrides & subproject targets:
+# [deps]
 # enabled = true
-# lockfile = "pnpm-lock.yaml"
-# command = "pnpm install --frozen-lockfile"
-# paths = ["node_modules"]
-# keep = 2
+#
+# [deps.auto.npm]
+# enabled = true
+#
+# [deps.targets.box]
+# dir = "box"
 ```
 
-## Copy-on-write (CoW) dependency seeding & caches
+## Copy-on-write (CoW) dependency caching & caches
 
-When `state.root` lives on a copy-on-write filesystem (macOS APFS `clonefile` or Linux XFS/Btrfs `FICLONE`), `work on` and `work attach` automatically seed Linux-native dependencies for each newly attached repository (disable globally with `container.auto_seed = false`, per project with `[seed] enabled = false` in `work.toml`, or per invocation with `--no-seed`):
+When `state.root` lives on a copy-on-write filesystem (macOS APFS `clonefile` or Linux XFS/Btrfs `FICLONE`), `work on` and `work attach` automatically cache Linux-native dependencies across multiple targets for each newly attached repository (disable globally with `[deps] auto = false`, per project with `[deps] enabled = false` in `work.toml`, or per invocation with `--no-deps`):
 
-- **Auto-detection:** detects `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`) or `package-lock.json` (`npm ci --ignore-scripts`), or uses explicit `[seed]` overrides in `work.toml`.
-- **Exact hit:** hashes the lockfile and CoW-clones `<state.root>/seeds/<linux-platform>/<repo-key>/<hash>/tree/*` directly into the new worktree on the host filesystem (sub-100ms, zero extra disk blocks, works for monorepo nested `node_modules`).
-- **Near-hit & cold miss:** on a lockfile bump, CoW-clones the newest prior seed before running the container install so only the delta is applied, then snapshots the result atomically and retains the newest `keep` (default `2`) seeds per repository. Stale seeds are also cleaned up by `work prune`.
-- **Caches:** mounts `GOCACHE=/cache/go/build` alongside `MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, and `GOMODCACHE`, and sets `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries. On non-CoW filesystems (e.g. ext4), auto-seeding skips cleanly.
+- **Polyglot & subproject detection:** detects all matching root lockfiles (`pnpm-lock.yaml`, `package-lock.json`, and `uv.lock` -> `.venv`), honors `[deps.auto.<pnpm|npm|uv>]` overrides, and supports named subproject/custom targets via `[deps.targets.<name>]` (auto-detecting lockfiles inside `dir` when `lockfile`/`command` are omitted and excluding subproject `node_modules` from root snapshots).
+- **Exact hit:** hashes lockfile contents, relative target `dir`, canonical container workdir, image ID, install command, and sibling toolchain/manifest files (`mise.toml`, `mise.lock`, `.python-version`, `package.json`, `pyproject.toml`), CoW-clones `<state.root>/deps/<linux-platform>/<repo-key>/<target-id>/<hash>/tree/*` directly into the new worktree on the host filesystem, and touches entry mtime to track last use.
+- **Near-hit, cold miss & TTL pruning:** on a lockfile bump, CoW-clones the newest prior cache before running the container install for incremental installers (`pnpm`, `uv`; skipped for `npm ci`), snapshots atomically under a per-target `.deps.lock`, and prunes expired entries in `work prune` using host-level `deps.prune_after` (default `14d`, overridable via `--deps-older-than` / `--all-deps`, keeping the newest entry per target unless `--all-deps` is passed).
+- **Caches:** mounts `GOCACHE=/cache/go/build` alongside `MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, and `GOMODCACHE`, and sets `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries. On non-CoW filesystems (e.g. ext4), auto-caching skips cleanly.
 
 ## Workspaces, lazy worktrees, and zero-restart attach
 
@@ -115,17 +122,17 @@ work image build --mise-config ~/.config/mise/config.toml
 
 See [docs/images/debian13-mise.Containerfile](docs/images/debian13-mise.Containerfile). When `base_image` is `work-base:debian13-mise` (the default) or `work.toml` specifies `container.containerfile`, `work on` builds the image lazily if it is not present locally.
 
-When baking from a host `mise.toml`, `work` automatically filters macOS-only tools, drops platform-incompatible `http:` tools for the container architecture, strips host-only `postinstall` hooks, stages any sibling `mise.lock`, and passes `GITHUB_TOKEN`/`GH_TOKEN` via BuildKit secrets (never persisted in image layers). At runtime on Docker, `/mise` is backed by an image-ID-keyed named volume (`work-mise-<id>`) so baked tools are immediately ready, additional project tools can install lazily even with `--read-only`, and host macOS binaries are never mixed with Linux containers.
+When baking from a host `mise.toml`, `work` automatically filters macOS-only tools, drops platform-incompatible `http:` tools for the container architecture, strips host-only `postinstall` hooks, stages any sibling `mise.lock`, and passes `GITHUB_TOKEN`/`GH_TOKEN` via BuildKit secrets for the bundled image only (never persisted in image layers and never passed to custom repo Containerfiles). At runtime, baked tools live read-only (`a+rX`) inside `/mise` in the image layer under `--read-only` (no shared writable `/mise` Docker volume), while per-session `MISE_STATE_DIR` and shared `MISE_CACHE_DIR` remain writable.
 
 ## Isolation, Git signing, and agent/CLI state
 
 - **Linux UID/GID alignment:** Docker containers on Linux run with `--user <uid>:<gid>` so worktree edits, `.git` objects, and caches keep host ownership.
-- **Git & SSH commit signing:** `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) into the session home, sanitizes host Git config paths from host `$HOME` to container `$HOME`, strips macOS-only signing helpers (overriding `gpg.ssh.program=ssh-keygen`), and forwards the SSH agent socket.
+- **Git & SSH commit signing:** host-side Git commands run with `-c core.hooksPath=/dev/null`, managed worktrees are created with `--lock`, Docker overlays mounted `.git/hooks` and `.git/config` read-only, container `safe.directory` is scoped to explicit project/repo paths, and `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) with a sanitized host Git config (`gpg.ssh.program=ssh-keygen`) and forwarded SSH agent socket.
 - **Agent & CLI integration (`[tools]`):**
   - `pi` (default `true`): copies host `~/.pi/agent` excluding `sessions/` and `notes-telemetry/`, and creates & bind-mounts the canonical project's `sessions/<key>` directory writable so transcripts persist across `work rm`.
-  - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` plus `~/.gemini/{oauth_creds.json,google_accounts.json,settings.json,skills}` when present.
-  - `codex` (default `true`): bind-mounts host `~/.codex` when present so `auth.json`, sessions, and global state persist across container sessions.
-  - `claude` (default `true`): bind-mounts host `~/.claude` and `~/.claude.json` when present so Linux credentials, settings, and project transcripts persist across container sessions.
+  - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` writable for SQLite WAL/SHM consistency, overlays host-executed config/scripts (`settings.json`, `statusline.sh`, `bin`, `builtin`, `updater`) read-only, copies `~/.gemini/oauth_creds.json` into the session home, and mounts `~/.gemini/{google_accounts.json,settings.json,skills}` read-only when present.
+  - `codex` (default `true`): bind-mounts host `~/.codex` writable for SQLite WAL/SHM consistency while overlaying host-executed entries (`config.toml`, `hooks.json`, `AGENTS.md`, `skills`, `plugins`, `rules`, `automations`) read-only.
+  - `claude` (default `true`): copies host `~/.claude` (excluding sessions, history, and ephemeral state) and `~/.claude.json` into the disposable session home, and bind-mounts only `~/.claude/projects/<encoded-cwd>` writable.
   - `gh` (default `true`): bind-mounts host `~/.config/gh` read-only when present.
   - `azure` / `cloudflare` (opt-in `false`): bind-mounts `~/.azure` and `~/.config/.wrangler` / `~/.wrangler` when enabled and present.
 

@@ -1,0 +1,807 @@
+package work
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+)
+
+type depTargetSpec struct {
+	ID             string
+	Manager        string
+	Dir            string // "." for repo root or slash-separated relative subdir
+	Lockfile       string // slash-separated path relative to Dir
+	Command        string
+	Paths          []string // paths relative to Dir; empty means discoverNodeModulesPaths
+	Explicit       bool
+	ExcludeSubdirs []string // relative subdirs (relative to Dir) excluded from node_modules discovery
+}
+
+type depManifest struct {
+	TargetID  string   `json:"target_id"`
+	Dir       string   `json:"dir"`
+	Lockfile  string   `json:"lockfile"`
+	Command   string   `json:"command"`
+	Hash      string   `json:"hash"`
+	Paths     []string `json:"paths"`
+	CreatedAt string   `json:"created_at"`
+}
+
+type builtinDepManager struct {
+	name     string
+	lockfile string
+	command  string
+	paths    []string
+}
+
+var builtinDepManagers = []builtinDepManager{
+	{
+		name:     "npm",
+		lockfile: "package-lock.json",
+		command:  "npm ci --ignore-scripts",
+	},
+	{
+		name:     "pnpm",
+		lockfile: "pnpm-lock.yaml",
+		command:  "pnpm install --frozen-lockfile",
+	},
+	{
+		name:     "uv",
+		lockfile: "uv.lock",
+		command:  "uv sync --frozen",
+		paths:    []string{".venv"},
+	},
+}
+
+var depHashSiblingFiles = []string{
+	"mise.toml",
+	"mise.lock",
+	".python-version",
+	"package.json",
+	"pyproject.toml",
+}
+
+var depHashRootToolchainFiles = []string{
+	"mise.toml",
+	"mise.lock",
+	".python-version",
+}
+
+func cleanTargetRelDir(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." {
+		return "."
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" || cleaned == "." {
+		return "."
+	}
+	return cleaned
+}
+
+func depTargetRootDir(repoRoot string, relDir string) string {
+	if relDir == "" || relDir == "." {
+		return repoRoot
+	}
+	return filepath.Join(repoRoot, filepath.FromSlash(relDir))
+}
+
+func containerDepTargetWorkdir(session sessionRecord, repo attachedRepo, relDir string) string {
+	base := containerRepoWorkdir(session, repo)
+	if relDir == "" || relDir == "." {
+		return base
+	}
+	return path.Join(base, relDir)
+}
+
+func inferBuiltinByLockfile(lockfile string) (builtinDepManager, bool) {
+	base := path.Base(filepath.ToSlash(strings.TrimSpace(lockfile)))
+	for _, mgr := range builtinDepManagers {
+		if mgr.lockfile == base {
+			return mgr, true
+		}
+	}
+	return builtinDepManager{}, false
+}
+
+// resolveRepoDepTargets resolves all dependency caching targets for an attached
+// repository, supporting polyglot root lockfiles (pnpm, npm, uv) and custom or
+// auto-detected subproject targets from work.toml [deps].
+func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTargetSpec, error) {
+	if projectCfg.Deps.Enabled != nil && !*projectCfg.Deps.Enabled {
+		return nil, nil
+	}
+
+	var specs []depTargetSpec
+
+	// 1. Auto-detected root managers (pnpm, npm, uv), honoring [deps.auto.<mgr>].
+	for _, mgr := range builtinDepManagers {
+		override, hasOverride := projectCfg.Deps.Auto[mgr.name]
+		if hasOverride && override.Enabled != nil && !*override.Enabled {
+			continue
+		}
+
+		lockfile := mgr.lockfile
+		command := mgr.command
+		paths := append([]string(nil), mgr.paths...)
+		explicit := false
+
+		if hasOverride {
+			if strings.TrimSpace(override.Lockfile) != "" {
+				lockfile = filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(override.Lockfile))))
+				explicit = true
+			}
+			if strings.TrimSpace(override.Command) != "" {
+				command = strings.TrimSpace(override.Command)
+				explicit = true
+			}
+			if len(override.Paths) > 0 {
+				paths = append([]string(nil), override.Paths...)
+			}
+		}
+
+		lockPath := filepath.Join(repoRoot, filepath.FromSlash(lockfile))
+		info, err := os.Stat(lockPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		specs = append(specs, depTargetSpec{
+			ID:       "auto-" + mgr.name,
+			Manager:  mgr.name,
+			Dir:      ".",
+			Lockfile: lockfile,
+			Command:  command,
+			Paths:    paths,
+			Explicit: explicit,
+		})
+	}
+
+	// 2. Named targets from [deps.targets.<name>].
+	targetNames := make([]string, 0, len(projectCfg.Deps.Targets))
+	for name := range projectCfg.Deps.Targets {
+		targetNames = append(targetNames, name)
+	}
+	sort.Strings(targetNames)
+
+	for _, name := range targetNames {
+		tcfg := projectCfg.Deps.Targets[name]
+		if tcfg.Enabled != nil && !*tcfg.Enabled {
+			continue
+		}
+		relDir := cleanTargetRelDir(tcfg.Dir)
+		if relDir != "." {
+			if _, err := validatePathInsideRoot(repoRoot, relDir, "deps.targets."+name+".dir"); err != nil {
+				return nil, err
+			}
+		}
+		targetRoot := depTargetRootDir(repoRoot, relDir)
+		dirInfo, err := os.Stat(targetRoot)
+		if err != nil || !dirInfo.IsDir() {
+			continue
+		}
+
+		lockfile := strings.TrimSpace(tcfg.Lockfile)
+		command := strings.TrimSpace(tcfg.Command)
+
+		if lockfile == "" && command == "" {
+			// Auto-detect all matching lockfiles inside the subproject directory.
+			var detected []depTargetSpec
+			for _, mgr := range builtinDepManagers {
+				lockPath := filepath.Join(targetRoot, mgr.lockfile)
+				if info, sErr := os.Stat(lockPath); sErr == nil && info.Mode().IsRegular() {
+					paths := append([]string(nil), mgr.paths...)
+					if len(tcfg.Paths) > 0 {
+						paths = append([]string(nil), tcfg.Paths...)
+					}
+					detected = append(detected, depTargetSpec{
+						ID:       "target-" + name,
+						Manager:  mgr.name,
+						Dir:      relDir,
+						Lockfile: mgr.lockfile,
+						Command:  mgr.command,
+						Paths:    paths,
+						Explicit: true,
+					})
+				}
+			}
+			if len(detected) > 1 {
+				for i := range detected {
+					detected[i].ID = "target-" + name + "-" + detected[i].Manager
+				}
+			}
+			specs = append(specs, detected...)
+			continue
+		}
+
+		if lockfile != "" && command == "" {
+			mgr, known := inferBuiltinByLockfile(lockfile)
+			if !known {
+				continue
+			}
+			command = mgr.command
+			if len(tcfg.Paths) == 0 && len(mgr.paths) > 0 {
+				tcfg.Paths = append([]string(nil), mgr.paths...)
+			}
+		}
+		if lockfile == "" || command == "" {
+			continue
+		}
+		cleanLock := filepath.ToSlash(filepath.Clean(filepath.FromSlash(lockfile)))
+		lockPath := filepath.Join(targetRoot, filepath.FromSlash(cleanLock))
+		if info, sErr := os.Stat(lockPath); sErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		mgrName := "custom"
+		if inferred, ok := inferBuiltinByLockfile(cleanLock); ok {
+			mgrName = inferred.name
+		}
+		specs = append(specs, depTargetSpec{
+			ID:       "target-" + name,
+			Manager:  mgrName,
+			Dir:      relDir,
+			Lockfile: cleanLock,
+			Command:  command,
+			Paths:    append([]string(nil), tcfg.Paths...),
+			Explicit: true,
+		})
+	}
+
+	// Compute ExcludeSubdirs so parent targets (especially root pnpm/npm) do not
+	// capture node_modules inside subdirectories owned by separate configured targets.
+	allTargetDirs := make(map[string]struct{}, len(specs))
+	for _, s := range specs {
+		if s.Dir != "." {
+			allTargetDirs[s.Dir] = struct{}{}
+		}
+	}
+	for i := range specs {
+		var excludes []string
+		parentDir := specs[i].Dir
+		for sub := range allTargetDirs {
+			if sub == parentDir {
+				continue
+			}
+			if parentDir == "." {
+				excludes = append(excludes, sub)
+				continue
+			}
+			prefix := parentDir + "/"
+			if strings.HasPrefix(sub, prefix) {
+				excludes = append(excludes, strings.TrimPrefix(sub, prefix))
+			}
+		}
+		sort.Strings(excludes)
+		specs[i].ExcludeSubdirs = excludes
+	}
+
+	// Deterministic execution order: root (".") targets first, then subdirs,
+	// sorted alphabetically by target ID.
+	sort.Slice(specs, func(i, j int) bool {
+		iRoot := specs[i].Dir == "."
+		jRoot := specs[j].Dir == "."
+		if iRoot != jRoot {
+			return iRoot
+		}
+		if specs[i].ID != specs[j].ID {
+			return specs[i].ID < specs[j].ID
+		}
+		return specs[i].Dir < specs[j].Dir
+	})
+	return specs, nil
+}
+
+func isNpmCleanInstallCommand(command string) bool {
+	fields := strings.Fields(strings.TrimSpace(command))
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "npm" && fields[i+1] == "ci" {
+			return true
+		}
+	}
+	return false
+}
+
+// computeDepCacheHash hashes every input that affects installed dependency
+// artifacts: lockfile contents, relative target dir, canonical container
+// workdir (important for Python .venv shebangs/.pth), image ID or image name,
+// install command, and sibling toolchain/manifest files when present.
+func computeDepCacheHash(repoRoot string, spec depTargetSpec, containerWorkdir string, imageKey string) (string, error) {
+	targetRoot := depTargetRootDir(repoRoot, spec.Dir)
+	lockPath := filepath.Join(targetRoot, filepath.FromSlash(spec.Lockfile))
+	lockData, err := os.ReadFile(filepath.Clean(lockPath))
+	if err != nil {
+		return "", err
+	}
+
+	h := sha256.New()
+	writeKV := func(k string, v []byte) {
+		_, _ = fmt.Fprintf(h, "%s:%d:", k, len(v))
+		_, _ = h.Write(v)
+		_, _ = h.Write([]byte{'\n'})
+	}
+
+	writeKV("version", []byte("deps-v1"))
+	writeKV("dir", []byte(spec.Dir))
+	writeKV("workdir", []byte(containerWorkdir))
+	writeKV("image", []byte(strings.TrimSpace(imageKey)))
+	writeKV("command", []byte(strings.TrimSpace(spec.Command)))
+	writeKV("lockfile_path", []byte(spec.Lockfile))
+	writeKV("lockfile", lockData)
+
+	for _, name := range depHashSiblingFiles {
+		p := filepath.Join(targetRoot, name)
+		if info, sErr := os.Stat(p); sErr == nil && info.Mode().IsRegular() {
+			data, rErr := os.ReadFile(filepath.Clean(p))
+			if rErr != nil {
+				return "", fmt.Errorf("read sibling file %s: %w", p, rErr)
+			}
+			writeKV("sibling:"+name, data)
+		}
+	}
+
+	if spec.Dir != "." {
+		for _, name := range depHashRootToolchainFiles {
+			p := filepath.Join(repoRoot, name)
+			if info, sErr := os.Stat(p); sErr == nil && info.Mode().IsRegular() {
+				data, rErr := os.ReadFile(filepath.Clean(p))
+				if rErr != nil {
+					return "", fmt.Errorf("read root toolchain file %s: %w", p, rErr)
+				}
+				writeKV("root:"+name, data)
+			}
+		}
+	}
+
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8]), nil
+}
+
+func depsTargetCacheDir(stateRoot string, linuxPlatform string, sourceRepoPath string, targetID string) string {
+	return filepath.Join(stateRoot, "deps", linuxPlatform, projectKeyForPath(sourceRepoPath), targetID)
+}
+
+func readDepManifest(entryDir string) (depManifest, error) {
+	data, err := os.ReadFile(filepath.Clean(filepath.Join(entryDir, "manifest.json")))
+	if err != nil {
+		return depManifest{}, err
+	}
+	var m depManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return depManifest{}, err
+	}
+	return m, nil
+}
+
+func findLatestDepDir(targetCacheDir string, excludeHash string) (string, depManifest, bool) {
+	entries, err := os.ReadDir(targetCacheDir)
+	if err != nil {
+		return "", depManifest{}, false
+	}
+	type candidate struct {
+		dir     string
+		modTime time.Time
+		m       depManifest
+	}
+	var found []candidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") || strings.Contains(name, ".tmp-") || name == excludeHash {
+			continue
+		}
+		dir := filepath.Join(targetCacheDir, name)
+		m, mErr := readDepManifest(dir)
+		if mErr != nil || len(m.Paths) == 0 {
+			continue
+		}
+		info, iErr := entry.Info()
+		if iErr != nil {
+			continue
+		}
+		found = append(found, candidate{dir: dir, modTime: info.ModTime(), m: m})
+	}
+	if len(found) == 0 {
+		return "", depManifest{}, false
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].modTime.After(found[j].modTime)
+	})
+	return found[0].dir, found[0].m, true
+}
+
+// discoverNodeModulesPaths finds all relative node_modules directories inside
+// rootDir (supporting pnpm/npm monorepos without recursing inside any
+// node_modules directory or inside subdirectories owned by separate targets).
+func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string, error) {
+	excluded := make(map[string]struct{}, len(excludeSubdirs))
+	for _, raw := range excludeSubdirs {
+		cleaned := cleanTargetRelDir(raw)
+		if cleaned != "." {
+			excluded[cleaned] = struct{}{}
+		}
+	}
+
+	var paths []string
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		abs := rootDir
+		if rel != "" {
+			abs = filepath.Join(rootDir, filepath.FromSlash(rel))
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == ".git" || name == ".venv" || name == "target" || name == "dist" || name == "build" {
+				continue
+			}
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				continue
+			}
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			if _, skip := excluded[childRel]; skip {
+				continue
+			}
+			if name == "node_modules" {
+				paths = append(paths, childRel)
+				continue
+			}
+			if err := walk(childRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(""); err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func applyDepCacheToWorktree(entryDir string, manifest depManifest, targetRoot string) error {
+	treeRoot := filepath.Join(entryDir, "tree")
+	for _, rel := range manifest.Paths {
+		cleaned := filepath.Clean(filepath.FromSlash(rel))
+		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			continue
+		}
+		src := filepath.Join(treeRoot, cleaned)
+		if info, err := os.Stat(src); err != nil || !info.IsDir() {
+			continue
+		}
+		dst := filepath.Join(targetRoot, cleaned)
+		if err := os.RemoveAll(dst); err != nil {
+			return fmt.Errorf("clear existing %s: %w", dst, err)
+		}
+		if err := cloneTreeCoW(src, dst); err != nil {
+			return fmt.Errorf("clone cached dep path %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+func captureDepCacheFromWorktree(targetCacheDir string, spec depTargetSpec, cacheHash string, targetRoot string) error {
+	relPaths := spec.Paths
+	if len(relPaths) == 0 {
+		discovered, err := discoverNodeModulesPaths(targetRoot, spec.ExcludeSubdirs)
+		if err != nil {
+			return fmt.Errorf("discover node_modules in %s: %w", targetRoot, err)
+		}
+		relPaths = discovered
+	}
+	if len(relPaths) == 0 {
+		return nil
+	}
+
+	if err := os.MkdirAll(targetCacheDir, 0o700); err != nil {
+		return fmt.Errorf("create dep cache directory %s: %w", targetCacheDir, err)
+	}
+	tmpDir, err := os.MkdirTemp(targetCacheDir, cacheHash+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp dep cache dir: %w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	treeRoot := filepath.Join(tmpDir, "tree")
+	var captured []string
+	for _, rel := range relPaths {
+		cleaned := filepath.Clean(filepath.FromSlash(rel))
+		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			continue
+		}
+		src := filepath.Join(targetRoot, cleaned)
+		info, statErr := os.Stat(src)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		dst := filepath.Join(treeRoot, cleaned)
+		if err := cloneTreeCoW(src, dst); err != nil {
+			return fmt.Errorf("snapshot dep path %s: %w", rel, err)
+		}
+		captured = append(captured, filepath.ToSlash(cleaned))
+	}
+	if len(captured) == 0 {
+		return nil
+	}
+
+	manifest := depManifest{
+		TargetID:  spec.ID,
+		Dir:       spec.Dir,
+		Lockfile:  spec.Lockfile,
+		Command:   spec.Command,
+		Hash:      cacheHash,
+		Paths:     captured,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	manifestData, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicWritePrivateFile(filepath.Join(tmpDir, "manifest.json"), manifestData); err != nil {
+		return err
+	}
+
+	finalDir := filepath.Join(targetCacheDir, cacheHash)
+	if _, err := os.Stat(finalDir); err == nil {
+		// Another process already promoted this exact hash while we built; discard temp copy.
+		return nil
+	}
+	if err := os.Rename(tmpDir, finalDir); err != nil {
+		return fmt.Errorf("promote dep cache %s: %w", finalDir, err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+// pruneTargetDepCache removes abandoned temp dirs (>10m old) and cached entries
+// older than olderThan while preserving the most recently used entry per target
+// unless allDeps is true.
+func pruneTargetDepCache(targetCacheDir string, olderThan time.Duration, allDeps bool, dryRun bool) []string {
+	entries, err := os.ReadDir(targetCacheDir)
+	if err != nil {
+		return nil
+	}
+	type depEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var valid []depEntry
+	var pruned []string
+	for _, entry := range entries {
+		name := entry.Name()
+		full := filepath.Join(targetCacheDir, name)
+		if strings.Contains(name, ".tmp-") {
+			if info, infoErr := entry.Info(); infoErr == nil && time.Since(info.ModTime()) > 10*time.Minute {
+				if dryRun || os.RemoveAll(full) == nil {
+					pruned = append(pruned, full)
+				}
+			}
+			continue
+		}
+		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		valid = append(valid, depEntry{path: full, modTime: info.ModTime()})
+	}
+	if len(valid) == 0 {
+		return pruned
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		return valid[i].modTime.After(valid[j].modTime)
+	})
+
+	startIdx := 1
+	if allDeps {
+		startIdx = 0
+	}
+	for _, candidate := range valid[startIdx:] {
+		if allDeps || time.Since(candidate.modTime) > olderThan {
+			if dryRun || os.RemoveAll(candidate.path) == nil {
+				pruned = append(pruned, candidate.path)
+			}
+		}
+	}
+	return pruned
+}
+
+// pruneAllDeps walks <stateRoot>/deps/<platform>/<repo-key>/<target-id>/ and
+// prunes expired entries and abandoned temp directories.
+func pruneAllDeps(stateRoot string, olderThan time.Duration, allDeps bool, dryRun bool) []string {
+	depsRoot := filepath.Join(stateRoot, "deps")
+	arches, err := os.ReadDir(depsRoot)
+	if err != nil {
+		return nil
+	}
+	var pruned []string
+	for _, archEntry := range arches {
+		if !archEntry.IsDir() {
+			continue
+		}
+		archDir := filepath.Join(depsRoot, archEntry.Name())
+		repos, rErr := os.ReadDir(archDir)
+		if rErr != nil {
+			continue
+		}
+		for _, repoEntry := range repos {
+			if !repoEntry.IsDir() {
+				continue
+			}
+			repoDir := filepath.Join(archDir, repoEntry.Name())
+			targets, tErr := os.ReadDir(repoDir)
+			if tErr != nil {
+				continue
+			}
+			for _, targetEntry := range targets {
+				if !targetEntry.IsDir() {
+					continue
+				}
+				targetDir := filepath.Join(repoDir, targetEntry.Name())
+				unlock, lockErr := acquireFileLock(filepath.Join(targetDir, ".deps.lock"))
+				if lockErr == nil {
+					pruned = append(pruned, pruneTargetDepCache(targetDir, olderThan, allDeps, dryRun)...)
+					unlock()
+				}
+			}
+		}
+	}
+	sort.Strings(pruned)
+	return pruned
+}
+
+func containerRepoWorkdir(session sessionRecord, repo attachedRepo) string {
+	if session.WorkspaceMode == workspaceModeWorktree {
+		return session.ContainerProjectPath
+	}
+	return path.Join(session.ContainerProjectPath, repo.Name)
+}
+
+// cacheDepsForAttachedRepos applies CoW-backed Linux dependency caches (or
+// builds and captures them lazily inside the running container on a cold miss)
+// for each target in each newly attached repository when state.root supports CoW.
+func (a *App) cacheDepsForAttachedRepos(
+	ctx context.Context,
+	cfg *Config,
+	rt containerRuntime,
+	session sessionRecord,
+	repos []attachedRepo,
+	noDeps bool,
+) error {
+	if noDeps || !cfg.DepsAutoEnabled() || len(repos) == 0 {
+		return nil
+	}
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return err
+	}
+	if !supportsCoW(stateRoot) {
+		a.verbosef("state root %s does not support copy-on-write; skipping CoW dependency caching", stateRoot)
+		return nil
+	}
+
+	imageKey := session.Image
+	if rt != nil {
+		if id, idErr := rt.ImageID(ctx, session.Image); idErr == nil && strings.TrimSpace(id) != "" {
+			imageKey = strings.TrimSpace(id)
+		}
+	}
+
+	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
+	for _, repo := range repos {
+		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
+		if err != nil {
+			return err
+		}
+		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
+		if err != nil {
+			return fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err)
+		}
+		for _, spec := range specs {
+			if err := a.cacheSingleDepTarget(ctx, stateRoot, linuxPlatform, imageKey, rt, session, repo, spec); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) cacheSingleDepTarget(
+	ctx context.Context,
+	stateRoot string,
+	linuxPlatform string,
+	imageKey string,
+	rt containerRuntime,
+	session sessionRecord,
+	repo attachedRepo,
+	spec depTargetSpec,
+) error {
+	targetRoot := depTargetRootDir(repo.WorktreePath, spec.Dir)
+	containerWorkdir := containerDepTargetWorkdir(session, repo, spec.Dir)
+	cacheHash, err := computeDepCacheHash(repo.WorktreePath, spec, containerWorkdir, imageKey)
+	if err != nil {
+		return fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, err)
+	}
+
+	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
+	unlock, err := acquireFileLock(filepath.Join(targetCacheDir, ".deps.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	exactDir := filepath.Join(targetCacheDir, cacheHash)
+	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", repo.Name, spec.ID, cacheHash)
+		if applyErr := applyDepCacheToWorktree(exactDir, manifest, targetRoot); applyErr != nil {
+			return fmt.Errorf("apply cached deps %s for %s: %w", spec.ID, repo.Name, applyErr)
+		}
+		// Touch cached entry mtime so host-level TTL reflects last-used time.
+		now := time.Now()
+		_ = os.Chtimes(exactDir, now, now)
+		return nil
+	}
+
+	// Cold miss / near-hit requires a running container to build Linux dependencies.
+	if rt == nil {
+		return nil
+	}
+	if state, stateErr := rt.InspectState(ctx, session.ContainerName); stateErr != nil || state != containerStateRunning {
+		a.verbosef("container %s is not running; deferring cold dep build for %s/%s", session.ContainerName, repo.Name, spec.ID)
+		return nil
+	}
+
+	// Near-hit: CoW-clone latest existing cache first so incremental installers
+	// (pnpm, uv) only apply the delta. Skip for `npm ci`, which wipes node_modules first.
+	if !isNpmCleanInstallCommand(spec.Command) {
+		if prevDir, prevManifest, hasPrev := findLatestDepDir(targetCacheDir, cacheHash); hasPrev {
+			a.verbosef("deps near-hit for %s/%s (%s -> %s); CoW-cloning base before delta install", repo.Name, spec.ID, prevManifest.Hash, cacheHash)
+			if err := applyDepCacheToWorktree(prevDir, prevManifest, targetRoot); err != nil {
+				a.verbosef("near-hit clone warning for %s/%s: %v", repo.Name, spec.ID, err)
+			}
+		} else {
+			a.verbosef("deps cold miss for %s/%s (%s); running %q in container", repo.Name, spec.ID, cacheHash, spec.Command)
+		}
+	} else {
+		a.verbosef("deps miss for %s/%s (%s); running %q in container", repo.Name, spec.ID, cacheHash, spec.Command)
+	}
+
+	execErr := rt.Exec(ctx, containerExecSpec{
+		ContainerName: session.ContainerName,
+		Workdir:       containerWorkdir,
+		Command:       []string{session.Shell, "-lc", spec.Command},
+	}, nil, a.errOut, a.errOut)
+	if execErr != nil {
+		if spec.Explicit {
+			return fmt.Errorf("dependency install for %s/%s (%q) failed: %w", repo.Name, spec.ID, spec.Command, execErr)
+		}
+		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", repo.Name, spec.ID, spec.Command, execErr)
+		return nil
+	}
+
+	if capErr := captureDepCacheFromWorktree(targetCacheDir, spec, cacheHash, targetRoot); capErr != nil {
+		return fmt.Errorf("capture dep cache %s for %s: %w", spec.ID, repo.Name, capErr)
+	}
+	return nil
+}

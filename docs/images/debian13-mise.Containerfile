@@ -101,8 +101,8 @@ RUN --mount=type=secret,id=github_token \
   && if [ -f /mise/config.toml ]; then chmod 0644 /mise/config.toml; fi \
   && if [ -f /mise/mise.lock ]; then chmod 0644 /mise/mise.lock; fi \
   && if [ -d /mise/locks ]; then chmod -R a+rX /mise/locks; fi \
-  && chmod -R a+rwX /mise/installs /mise/shims /mise/downloads /mise/state /cache /home/work \
-  && chmod a+rwX /mise
+  && chmod -R a+rX /mise \
+  && chmod -R a+rwX /cache /home/work
 
 WORKDIR /home/work
 

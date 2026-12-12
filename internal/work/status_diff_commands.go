@@ -1,0 +1,331 @@
+package work
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+type sessionStatusOutput struct {
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Runtime       string            `json:"runtime"`
+	Host          string            `json:"host"`
+	WorkspaceMode string            `json:"workspace_mode"`
+	ContainerName string            `json:"container_name"`
+	ContainerPath string            `json:"container_path"`
+	ContainerHome string            `json:"container_home"`
+	WorkspacePath string            `json:"workspace_path"`
+	Branch        string            `json:"branch"`
+	BaseCommit    string            `json:"base_commit,omitempty"`
+	Owner         string            `json:"owner,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Image         string            `json:"image"`
+	Status        string            `json:"status"`
+	Repos         []repoGitStatus   `json:"repos"`
+}
+
+func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sessions []sessionRecord) []sessionRecord {
+	if len(sessions) == 0 {
+		return sessions
+	}
+	type rtEntry struct {
+		rt    containerRuntime
+		avail bool
+	}
+	cache := make(map[string]rtEntry)
+	lookupRT := func(session sessionRecord) (containerRuntime, bool) {
+		key := strings.TrimSpace(session.Runtime)
+		if key == "" {
+			key = cfg.Container.EffectiveRuntime()
+		}
+		if entry, ok := cache[key]; ok {
+			return entry.rt, entry.avail
+		}
+		rt, err := a.resolveSessionRuntime(ctx, cfg, session, "")
+		if err != nil {
+			cache[key] = rtEntry{}
+			return nil, false
+		}
+		avail := rt.Available(ctx) == nil
+		cache[key] = rtEntry{rt: rt, avail: avail}
+		return rt, avail
+	}
+
+	reconciled := make([]sessionRecord, len(sessions))
+	copy(reconciled, sessions)
+	for i := range reconciled {
+		if strings.TrimSpace(reconciled[i].ContainerName) == "" {
+			continue
+		}
+		rt, ok := lookupRT(reconciled[i])
+		if !ok {
+			continue
+		}
+		state, err := rt.InspectState(ctx, reconciled[i].ContainerName)
+		if err != nil {
+			continue
+		}
+		reconciled[i].Status = string(state)
+	}
+	return reconciled
+}
+
+func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host string) sessionStatusOutput {
+	if host == "" {
+		host = "local"
+	}
+	repos := make([]repoGitStatus, 0, len(session.AttachedRepos))
+	for _, repo := range session.AttachedRepos {
+		st, err := inspectRepoGitStatus(ctx, repo, session.BaseCommit)
+		if err != nil {
+			// Preserve repo metadata even if the worktree directory is missing.
+			st = repoGitStatus{
+				Name:         repo.Name,
+				Branch:       repo.Branch,
+				BaseCommit:   repo.BaseCommit,
+				ChangedFiles: []string{},
+			}
+		}
+		repos = append(repos, st)
+	}
+	return sessionStatusOutput{
+		ID:            session.ID,
+		Name:          session.Name,
+		Runtime:       session.Runtime,
+		Host:          host,
+		WorkspaceMode: session.WorkspaceMode,
+		ContainerName: session.ContainerName,
+		ContainerPath: session.ContainerProjectPath,
+		ContainerHome: session.ContainerHome,
+		WorkspacePath: session.RepoPath,
+		Branch:        session.Branch,
+		BaseCommit:    session.BaseCommit,
+		Owner:         session.Owner,
+		Labels:        maps.Clone(session.Labels),
+		Image:         session.Image,
+		Status:        session.Status,
+		Repos:         repos,
+	}
+}
+
+func (a *App) newStatusCommand() *cobra.Command {
+	var host string
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "status [SESSION]",
+		Short: "Show live container and Git status for one or all work sessions",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
+				remoteArgs := []string{"status"}
+				if len(args) == 1 {
+					remoteArgs = append(remoteArgs, args[0])
+				}
+				if jsonOutput {
+					remoteArgs = append(remoteArgs, "--json")
+					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+			}
+
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			store, err := a.openConfiguredStateStore(cfg)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.close() }()
+
+			if len(args) == 1 {
+				session, err := store.resolveSession(cmd.Context(), args[0])
+				if err != nil {
+					return formatSessionLookupError(args[0], err)
+				}
+				reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, []sessionRecord{session})
+				out := buildSessionStatusOutput(cmd.Context(), reconciled[0], "local")
+				if jsonOutput {
+					return json.NewEncoder(a.out).Encode(out)
+				}
+				a.printSessionStatus(out)
+				return nil
+			}
+
+			sessions, err := store.listSessions(cmd.Context())
+			if err != nil {
+				return err
+			}
+			reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, sessions)
+			results := make([]sessionStatusOutput, 0, len(reconciled))
+			for _, session := range reconciled {
+				results = append(results, buildSessionStatusOutput(cmd.Context(), session, "local"))
+			}
+			if jsonOutput {
+				return json.NewEncoder(a.out).Encode(results)
+			}
+			if len(results) == 0 {
+				return nil
+			}
+			for i, item := range results {
+				if i > 0 {
+					_, _ = fmt.Fprintln(a.out)
+				}
+				a.printSessionStatus(item)
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
+	return cmd
+}
+
+func (a *App) printSessionStatus(s sessionStatusOutput) {
+	_, _ = fmt.Fprintf(a.out, "Session: %s (%s) [%s]\n", s.Name, s.ID, s.Status)
+	_, _ = fmt.Fprintf(a.out, "Runtime: %s  Branch: %s  Path: %s\n", s.Runtime, s.Branch, s.ContainerPath)
+	if s.Owner != "" {
+		_, _ = fmt.Fprintf(a.out, "Owner:   %s\n", s.Owner)
+	}
+	if len(s.Labels) > 0 {
+		keys := make([]string, 0, len(s.Labels))
+		for k := range s.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+s.Labels[k])
+		}
+		_, _ = fmt.Fprintf(a.out, "Labels:  %s\n", strings.Join(parts, ", "))
+	}
+	for _, r := range s.Repos {
+		state := "clean"
+		if r.Dirty {
+			state = fmt.Sprintf("dirty (staged:%d unstaged:%d untracked:%d)", r.Staged, r.Unstaged, r.Untracked)
+		}
+		_, _ = fmt.Fprintf(a.out, "  repo %-20s branch=%-24s ahead=%d behind=%d %s\n", r.Name, r.Branch, r.Ahead, r.Behind, state)
+	}
+}
+
+func (a *App) newDiffCommand() *cobra.Command {
+	var repoFilter []string
+	var statOnly bool
+	var host string
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "diff SESSION",
+		Short: "Show multi-repo Git diff across attached worktrees in a session",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sessionRef := args[0]
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
+				remoteArgs := []string{"diff", sessionRef}
+				for _, r := range parseRepoList(repoFilter) {
+					remoteArgs = append(remoteArgs, "--repo", r)
+				}
+				if statOnly {
+					remoteArgs = append(remoteArgs, "--stat")
+				}
+				if jsonOutput {
+					remoteArgs = append(remoteArgs, "--json")
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+			}
+
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			store, err := a.openConfiguredStateStore(cfg)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.close() }()
+
+			session, err := store.resolveSession(cmd.Context(), sessionRef)
+			if err != nil {
+				return formatSessionLookupError(sessionRef, err)
+			}
+
+			selected, err := selectReposForDiff(session.AttachedRepos, repoFilter)
+			if err != nil {
+				return err
+			}
+
+			result := make(map[string]repoDiffOutput, len(selected))
+			names := make([]string, 0, len(selected))
+			for _, repo := range selected {
+				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), repo, session.BaseCommit, statOnly)
+				if diffErr != nil {
+					return diffErr
+				}
+				result[repo.Name] = diffOut
+				names = append(names, repo.Name)
+			}
+			sort.Strings(names)
+
+			if jsonOutput {
+				return json.NewEncoder(a.out).Encode(result)
+			}
+
+			for i, name := range names {
+				entry := result[name]
+				if len(names) > 1 {
+					if i > 0 {
+						_, _ = fmt.Fprintln(a.out)
+					}
+					_, _ = fmt.Fprintf(a.out, "=== %s (%s) ===\n", name, entry.Branch)
+				}
+				if statOnly {
+					_, _ = fmt.Fprint(a.out, entry.Stat)
+				} else {
+					_, _ = fmt.Fprint(a.out, entry.Diff)
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringSliceVar(&repoFilter, "repo", nil, "limit diff to specific attached repository name(s)")
+	cmd.Flags().BoolVar(&statOnly, "stat", false, "show diffstat summary only")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output keyed by repository name")
+	return cmd
+}
+
+func selectReposForDiff(attached []attachedRepo, filter []string) ([]attachedRepo, error) {
+	wanted := parseRepoList(filter)
+	if len(wanted) == 0 {
+		return attached, nil
+	}
+	byName := make(map[string]attachedRepo, len(attached))
+	for _, repo := range attached {
+		byName[repo.Name] = repo
+	}
+	seen := make(map[string]struct{}, len(wanted))
+	selected := make([]attachedRepo, 0, len(wanted))
+	for _, name := range wanted {
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		repo, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("repository %q is not attached to this session", name)
+		}
+		seen[name] = struct{}{}
+		selected = append(selected, repo)
+	}
+	return selected, nil
+}

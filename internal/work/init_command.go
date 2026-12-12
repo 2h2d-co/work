@@ -89,6 +89,7 @@ func (a *App) runInit(
 		return fmt.Errorf("config already exists at %s; use --force to overwrite", path)
 	}
 
+	autoDeps := true
 	cfg := configFile{
 		Container: ContainerConfig{
 			Runtime:       strings.TrimSpace(runtimeName),
@@ -100,6 +101,10 @@ func (a *App) runInit(
 			ReadOnlyRoot:  true,
 			MiseConfig:    strings.TrimSpace(miseConfig),
 			MiseExclude:   parseRepoList(miseExclude),
+		},
+		Deps: DepsConfig{
+			Auto:       &autoDeps,
+			PruneAfter: defaultDepsPruneAfter,
 		},
 		State: StateConfig{
 			Root:      initStateRoot,

@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
 const (
-	configEnv            = "WORK_CONFIG"
-	defaultCanonicalRoot = "/dev"
-	defaultContainerHome = "/home/work"
-	defaultBuiltImage    = "work-base:debian13-mise"
+	configEnv             = "WORK_CONFIG"
+	defaultCanonicalRoot  = "/dev"
+	defaultContainerHome  = "/home/work"
+	defaultBuiltImage     = "work-base:debian13-mise"
+	defaultDepsPruneAfter = "14d"
 )
 
 // Config is the global work configuration loaded from config.toml.
@@ -24,10 +27,45 @@ type Config struct {
 	Dir        string
 	Exists     bool
 	Container  ContainerConfig
+	Deps       DepsConfig
 	State      StateConfig
 	Tools      ToolsConfig
 	Hosts      map[string]HostConfig
 	Workspaces map[string]WorkspaceAliasConfig
+}
+
+// DepsConfig controls host-side copy-on-write dependency caching and retention.
+type DepsConfig struct {
+	Auto       *bool  `toml:"auto,omitempty"`
+	PruneAfter string `toml:"prune_after,omitempty"`
+}
+
+// AutoEnabled reports whether copy-on-write dependency caching is enabled.
+func (d DepsConfig) AutoEnabled(legacyContainerAutoSeed *bool) bool {
+	if d.Auto != nil {
+		return *d.Auto
+	}
+	if legacyContainerAutoSeed != nil {
+		return *legacyContainerAutoSeed
+	}
+	return true
+}
+
+// EffectivePruneAfter returns the parsed dependency cache TTL duration (default 14d).
+func (d DepsConfig) EffectivePruneAfter() (time.Duration, error) {
+	raw := strings.TrimSpace(d.PruneAfter)
+	if raw == "" {
+		raw = defaultDepsPruneAfter
+	}
+	return parseHumanDuration(raw)
+}
+
+// DepsAutoEnabled reports whether copy-on-write dependency caching is enabled globally.
+func (c *Config) DepsAutoEnabled() bool {
+	if c == nil {
+		return true
+	}
+	return c.Deps.AutoEnabled(c.Container.AutoSeed)
 }
 
 // ContainerConfig contains defaults used when a project does not override them.
@@ -139,6 +177,7 @@ type WorkspaceAliasConfig struct {
 
 type configFile struct {
 	Container  ContainerConfig                 `toml:"container"`
+	Deps       DepsConfig                      `toml:"deps,omitempty"`
 	State      StateConfig                     `toml:"state"`
 	Tools      ToolsConfig                     `toml:"tools,omitempty"`
 	Hosts      map[string]HostConfig           `toml:"hosts,omitempty"`
@@ -148,10 +187,34 @@ type configFile struct {
 // ProjectConfig holds optional per-project or per-workspace settings from work.toml.
 type ProjectConfig struct {
 	Container      ProjectContainerConfig `toml:"container"`
-	Seed           SeedConfig             `toml:"seed,omitempty"`
+	Deps           ProjectDepsConfig      `toml:"deps,omitempty"`
 	CopyIgnored    []string               `toml:"copy_ignored"`
 	Init           []string               `toml:"init"`
 	EnvPassthrough []string               `toml:"env_passthrough"`
+}
+
+// ProjectDepsConfig defines optional per-repository dependency caching settings in work.toml.
+type ProjectDepsConfig struct {
+	Enabled *bool                       `toml:"enabled,omitempty"`
+	Auto    map[string]DepManagerConfig `toml:"auto,omitempty"`
+	Targets map[string]DepTargetConfig  `toml:"targets,omitempty"`
+}
+
+// DepManagerConfig overrides an auto-detected root dependency manager (pnpm, npm, or uv).
+type DepManagerConfig struct {
+	Enabled  *bool    `toml:"enabled,omitempty"`
+	Lockfile string   `toml:"lockfile,omitempty"`
+	Command  string   `toml:"command,omitempty"`
+	Paths    []string `toml:"paths,omitempty"`
+}
+
+// DepTargetConfig defines a named subproject or custom dependency caching target.
+type DepTargetConfig struct {
+	Dir      string   `toml:"dir,omitempty"`
+	Enabled  *bool    `toml:"enabled,omitempty"`
+	Lockfile string   `toml:"lockfile,omitempty"`
+	Command  string   `toml:"command,omitempty"`
+	Paths    []string `toml:"paths,omitempty"`
 }
 
 // ProjectContainerConfig holds optional container overrides in work.toml.
@@ -185,23 +248,42 @@ func (p ProjectConfig) effectiveInit() []string {
 	return result
 }
 
-func (p ProjectConfig) effectiveEnvPassthrough(global []string) []string {
-	seen := make(map[string]struct{}, len(global)+len(p.EnvPassthrough)+len(p.Container.EnvPassthrough))
-	result := make([]string, 0, len(global)+len(p.EnvPassthrough)+len(p.Container.EnvPassthrough))
-	for _, list := range [][]string{global, p.EnvPassthrough, p.Container.EnvPassthrough} {
+// effectiveEnvPassthrough returns host env variable names allowed to enter the
+// container, plus any variable names requested by work.toml that were blocked
+// because they are not allowlisted in global config.toml container.env_passthrough.
+func (p ProjectConfig) effectiveEnvPassthrough(global []string) (allowed []string, blocked []string) {
+	allowedSet := make(map[string]struct{}, len(global))
+	allowed = make([]string, 0, len(global))
+	for _, raw := range global {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := allowedSet[name]; dup {
+			continue
+		}
+		allowedSet[name] = struct{}{}
+		allowed = append(allowed, name)
+	}
+
+	blockedSeen := make(map[string]struct{})
+	for _, list := range [][]string{p.EnvPassthrough, p.Container.EnvPassthrough} {
 		for _, raw := range list {
 			name := strings.TrimSpace(raw)
 			if name == "" {
 				continue
 			}
-			if _, dup := seen[name]; dup {
+			if _, ok := allowedSet[name]; ok {
 				continue
 			}
-			seen[name] = struct{}{}
-			result = append(result, name)
+			if _, dup := blockedSeen[name]; dup {
+				continue
+			}
+			blockedSeen[name] = struct{}{}
+			blocked = append(blocked, name)
 		}
 	}
-	return result
+	return allowed, blocked
 }
 
 // DefaultConfigDir returns the global work config directory.
@@ -288,6 +370,14 @@ func loadProjectConfig(root string) (ProjectConfig, bool, error) {
 	if cfg.Container.CPUs < 0 {
 		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: container.cpus must be >= 0", path)
 	}
+	if strings.TrimSpace(cfg.Container.Containerfile) != "" {
+		if _, err := validatePathInsideRoot(root, cfg.Container.Containerfile, "container.containerfile"); err != nil {
+			return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+		}
+	}
+	if err := validateProjectDepsConfig(root, cfg.Deps); err != nil {
+		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
 	return cfg, true, nil
 }
 
@@ -315,6 +405,7 @@ func (c *Config) load(data []byte) error {
 		return err
 	}
 	c.Container = file.Container
+	c.Deps = file.Deps
 	c.State = file.State
 	c.Tools = file.Tools
 	c.Hosts = file.Hosts
@@ -340,6 +431,11 @@ func (c *Config) validate() error {
 	}
 	if c.Container.CPUs < 0 {
 		return errors.New("container.cpus must be >= 0")
+	}
+	if strings.TrimSpace(c.Deps.PruneAfter) != "" {
+		if _, err := parseHumanDuration(c.Deps.PruneAfter); err != nil {
+			return fmt.Errorf("deps.prune_after: %w", err)
+		}
 	}
 	if strings.TrimSpace(c.Container.MiseConfig) != "" {
 		if _, err := expandPath(c.Container.MiseConfig); err != nil {
@@ -477,4 +573,183 @@ func expandPath(path string) (string, error) {
 		return filepath.Join(home, path[2:]), nil
 	}
 	return path, nil
+}
+
+// parseHumanDuration parses Go durations plus day ("d") and week ("w") units
+// such as "14d", "72h", "30m", or "1d12h".
+func parseHumanDuration(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("duration must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "+") {
+		return 0, fmt.Errorf("duration %q must be positive", raw)
+	}
+
+	var total time.Duration
+	s := trimmed
+	for len(s) > 0 {
+		i := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == 0 || i == len(s) {
+			return 0, fmt.Errorf("invalid duration %q (expected e.g. 14d, 72h, 30m)", raw)
+		}
+		val, err := strconv.ParseInt(s[:i], 10, 64)
+		if err != nil || val < 0 {
+			return 0, fmt.Errorf("invalid duration %q", raw)
+		}
+		j := i
+		for j < len(s) && (s[j] < '0' || s[j] > '9') {
+			j++
+		}
+		unit := s[i:j]
+		var mult time.Duration
+		switch unit {
+		case "w":
+			mult = 7 * 24 * time.Hour
+		case "d":
+			mult = 24 * time.Hour
+		case "h":
+			mult = time.Hour
+		case "m":
+			mult = time.Minute
+		case "s":
+			mult = time.Second
+		case "ms":
+			mult = time.Millisecond
+		default:
+			return 0, fmt.Errorf("unsupported duration unit %q in %q (supported: w, d, h, m, s, ms)", unit, raw)
+		}
+		total += time.Duration(val) * mult
+		s = s[j:]
+	}
+	if total <= 0 {
+		return 0, fmt.Errorf("duration %q must be greater than zero", raw)
+	}
+	return total, nil
+}
+
+func validateProjectDepsConfig(root string, deps ProjectDepsConfig) error {
+	for mgr, cfg := range deps.Auto {
+		switch mgr {
+		case "pnpm", "npm", "uv":
+		default:
+			return fmt.Errorf("deps.auto.%s is not supported; allowed keys are pnpm, npm, uv", mgr)
+		}
+		if strings.TrimSpace(cfg.Lockfile) != "" {
+			if err := validateRelativePathField("deps.auto."+mgr+".lockfile", cfg.Lockfile); err != nil {
+				return err
+			}
+		}
+		for _, p := range cfg.Paths {
+			if err := validateRelativePathField("deps.auto."+mgr+".paths", p); err != nil {
+				return err
+			}
+		}
+	}
+
+	for name, target := range deps.Targets {
+		if err := validateDepTargetName(name); err != nil {
+			return fmt.Errorf("deps.targets.%s: %w", name, err)
+		}
+		if strings.TrimSpace(target.Dir) != "" {
+			if _, err := validatePathInsideRoot(root, target.Dir, "deps.targets."+name+".dir"); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(target.Lockfile) != "" {
+			if err := validateRelativePathField("deps.targets."+name+".lockfile", target.Lockfile); err != nil {
+				return err
+			}
+		}
+		for _, p := range target.Paths {
+			if err := validateRelativePathField("deps.targets."+name+".paths", p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateDepTargetName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed != name || trimmed == "." || trimmed == ".." {
+		return fmt.Errorf("invalid target name %q", name)
+	}
+	for _, r := range trimmed {
+		valid := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
+		if !valid {
+			return fmt.Errorf("invalid character %q in target name %q", r, name)
+		}
+	}
+	return nil
+}
+
+func validateRelativePathField(field string, value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%s must not contain NUL", field)
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return fmt.Errorf("%s %q must be a relative path", field, value)
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s %q must stay within the target directory", field, value)
+	}
+	return nil
+}
+
+// validatePathInsideRoot verifies that relPath is a relative path that resolves
+// strictly inside root (rejecting absolute paths, `..` traversal, and symlink
+// escapes outside root).
+func validatePathInsideRoot(root string, relPath string, field string) (string, error) {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s must not be empty", field)
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("%s must not contain NUL", field)
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", fmt.Errorf("%s %q must be relative to the project root", field, relPath)
+	}
+	cleanedRel := filepath.Clean(filepath.FromSlash(trimmed))
+	if cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s %q must not escape the project root", field, relPath)
+	}
+
+	realRoot, err := evalSymlinksOrAbs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root %s: %w", root, err)
+	}
+	joined := filepath.Join(realRoot, cleanedRel)
+
+	// Walk up to the nearest existing ancestor to catch symlink escapes even if
+	// the final leaf does not exist yet.
+	probe := joined
+	for {
+		if _, statErr := os.Lstat(probe); statErr == nil {
+			realProbe, evalErr := filepath.EvalSymlinks(probe)
+			if evalErr != nil {
+				return "", fmt.Errorf("resolve %s %q: %w", field, relPath, evalErr)
+			}
+			rel, relErr := filepath.Rel(realRoot, realProbe)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("%s %q resolves outside the project root", field, relPath)
+			}
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break
+		}
+		probe = parent
+	}
+	return joined, nil
 }

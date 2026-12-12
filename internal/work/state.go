@@ -15,7 +15,7 @@ import (
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
 )
 
-const stateDBVersion = 2
+const stateDBVersion = 3
 
 const (
 	workspaceModeWorktree  = "worktree"
@@ -44,6 +44,7 @@ type attachedRepo struct {
 	SourcePath   string `json:"source_path"`
 	WorktreePath string `json:"worktree_path"`
 	Branch       string `json:"branch"`
+	BaseCommit   string `json:"base_commit,omitempty"`
 	GitDir       string `json:"git_dir"`
 }
 
@@ -64,6 +65,9 @@ type sessionRecord struct {
 	Image                string
 	Shell                string
 	Branch               string
+	BaseCommit           string
+	Owner                string
+	Labels               map[string]string
 	Status               string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
@@ -210,6 +214,9 @@ func migrateStateDB(db *sql.DB) error {
 	image TEXT NOT NULL,
 	shell TEXT NOT NULL,
 	branch TEXT NOT NULL,
+	base_commit TEXT NOT NULL DEFAULT '',
+	owner TEXT NOT NULL DEFAULT '',
+	labels_json TEXT NOT NULL DEFAULT '{}',
 	status TEXT NOT NULL,
 	created_at_unix INTEGER NOT NULL,
 	updated_at_unix INTEGER NOT NULL,
@@ -227,9 +234,9 @@ func migrateStateDB(db *sql.DB) error {
 	CHECK (updated_at_unix >= created_at_unix)
 )`,
 			`CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_key, updated_at_unix DESC)`,
-			`CREATE INDEX IF NOT EXISTS sessions_name_idx ON sessions(name)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS sessions_name_unique_idx ON sessions(name)`,
 			`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
-			`PRAGMA user_version = 2`,
+			`PRAGMA user_version = 3`,
 		}
 		for _, statement := range statements {
 			if _, err := tx.Exec(statement); err != nil {
@@ -254,9 +261,87 @@ func migrateStateDB(db *sql.DB) error {
 				return err
 			}
 		}
+		version = 2
+	}
+
+	if version == 2 {
+		v2ToV3Prefix := []string{
+			`ALTER TABLE sessions ADD COLUMN base_commit TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sessions ADD COLUMN owner TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sessions ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'`,
+		}
+		for _, statement := range v2ToV3Prefix {
+			if _, err := tx.Exec(statement); err != nil {
+				return err
+			}
+		}
+		if err := deduplicateSessionNamesInTx(tx); err != nil {
+			return err
+		}
+		v2ToV3Suffix := []string{
+			`DROP INDEX IF EXISTS sessions_name_idx`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS sessions_name_unique_idx ON sessions(name)`,
+			`PRAGMA user_version = 3`,
+		}
+		for _, statement := range v2ToV3Suffix {
+			if _, err := tx.Exec(statement); err != nil {
+				return err
+			}
+		}
 	}
 
 	return tx.Commit()
+}
+
+type duplicateSessionRow struct {
+	id   string
+	name string
+}
+
+func queryDuplicateSessionNamesInTx(tx *sql.Tx) ([]duplicateSessionRow, error) {
+	rows, err := tx.Query(`SELECT id, name FROM sessions
+WHERE name IN (SELECT name FROM sessions GROUP BY name HAVING COUNT(*) > 1)
+ORDER BY name, updated_at_unix DESC, created_at_unix DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var dups []duplicateSessionRow
+	for rows.Next() {
+		var r duplicateSessionRow
+		if scanErr := rows.Scan(&r.id, &r.name); scanErr != nil {
+			return nil, scanErr
+		}
+		dups = append(dups, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return dups, nil
+}
+
+func deduplicateSessionNamesInTx(tx *sql.Tx) error {
+	dups, err := queryDuplicateSessionNamesInTx(tx)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(dups))
+	for _, r := range dups {
+		if _, ok := seen[r.name]; !ok {
+			seen[r.name] = struct{}{}
+			continue
+		}
+		suffix := r.id
+		if len(suffix) > 8 {
+			suffix = suffix[:8]
+		}
+		newName := r.name + "-" + suffix
+		if _, err := tx.Exec(`UPDATE sessions SET name = ? WHERE id = ?`, newName, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *stateStore) close() error {
@@ -280,6 +365,10 @@ func (s *stateStore) createSession(ctx context.Context, project projectRecord, s
 	if err != nil {
 		return err
 	}
+	labelsJSON, err := marshalLabels(session.Labels)
+	if err != nil {
+		return err
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -296,19 +385,19 @@ ON CONFLICT(project_key) DO UPDATE SET
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(
 	id, project_key, source_path, name, repo_path, home_path, logs_path,
 	container_project_path, container_home, container_name, runtime,
-	workspace_mode, attached_repos_json, image, shell, branch, status,
-	created_at_unix, updated_at_unix
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	workspace_mode, attached_repos_json, image, shell, branch, base_commit,
+	owner, labels_json, status, created_at_unix, updated_at_unix
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, project.Key, session.SourcePath, session.Name, session.RepoPath, session.HomePath, session.LogsPath,
 		session.ContainerProjectPath, session.ContainerHome, session.ContainerName, session.Runtime,
-		session.WorkspaceMode, attachedJSON, session.Image, session.Shell, session.Branch, session.Status,
-		session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
+		session.WorkspaceMode, attachedJSON, session.Image, session.Shell, session.Branch, session.BaseCommit,
+		session.Owner, labelsJSON, session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, s.attached_repos_json, s.image, s.shell, s.branch, s.status, s.created_at_unix, s.updated_at_unix`
+const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.status, s.created_at_unix, s.updated_at_unix`
 
 func (s *stateStore) listSessions(ctx context.Context) ([]sessionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionSelectColumns+`
@@ -466,6 +555,7 @@ type sessionScanner interface {
 func scanSession(scanner sessionScanner) (sessionRecord, error) {
 	var session sessionRecord
 	var attachedJSON string
+	var labelsJSON string
 	var createdAtUnix int64
 	var updatedAtUnix int64
 	if err := scanner.Scan(
@@ -485,6 +575,9 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 		&session.Image,
 		&session.Shell,
 		&session.Branch,
+		&session.BaseCommit,
+		&session.Owner,
+		&labelsJSON,
 		&session.Status,
 		&createdAtUnix,
 		&updatedAtUnix,
@@ -495,10 +588,41 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 	if err != nil {
 		return sessionRecord{}, fmt.Errorf("decode attached_repos_json for session %s: %w", session.ID, err)
 	}
+	labels, err := unmarshalLabels(labelsJSON)
+	if err != nil {
+		return sessionRecord{}, fmt.Errorf("decode labels_json for session %s: %w", session.ID, err)
+	}
 	session.AttachedRepos = repos
+	session.Labels = labels
 	session.CreatedAt = time.Unix(createdAtUnix, 0)
 	session.UpdatedAt = time.Unix(updatedAtUnix, 0)
 	return session, nil
+}
+
+func marshalLabels(labels map[string]string) (string, error) {
+	if len(labels) == 0 {
+		return "{}", nil
+	}
+	data, err := json.Marshal(labels)
+	if err != nil {
+		return "", fmt.Errorf("encode labels_json: %w", err)
+	}
+	return string(data), nil
+}
+
+func unmarshalLabels(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return map[string]string{}, nil
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &labels); err != nil {
+		return nil, err
+	}
+	if len(labels) == 0 {
+		return map[string]string{}, nil
+	}
+	return labels, nil
 }
 
 func marshalAttachedRepos(repos []attachedRepo) (string, error) {

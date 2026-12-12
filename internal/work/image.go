@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +82,7 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 			if err := rt.Available(cmd.Context()); err != nil {
 				return err
 			}
-			if err := a.buildContainerImage(cmd.Context(), rt, tag, file, effectiveMiseConfig, effectiveMiseExclude); err != nil {
+			if err := a.buildContainerImage(cmd.Context(), rt, tag, file, effectiveMiseConfig, effectiveMiseExclude, a.out); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(a.out, "Built image %s with %s\n", tag, rt.Name())
@@ -121,14 +122,14 @@ func buildImageBuildRemoteArgs(tag, file, runtimeFlag, miseConfig string, miseEx
 	return args
 }
 
-func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, cfg *Config, image string, sourceRoot string, projectCfg ProjectConfig) error {
+func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, cfg *Config, image string, sourceRoot string, projectCfg ProjectConfig, buildOut io.Writer) error {
 	containerfile := ""
 	if strings.TrimSpace(projectCfg.Container.Containerfile) != "" {
-		candidate := strings.TrimSpace(projectCfg.Container.Containerfile)
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(sourceRoot, candidate)
+		resolved, err := validatePathInsideRoot(sourceRoot, projectCfg.Container.Containerfile, "container.containerfile")
+		if err != nil {
+			return err
 		}
-		containerfile = filepath.Clean(candidate)
+		containerfile = resolved
 	}
 	if containerfile == "" && image != defaultBuiltImage {
 		return nil
@@ -149,7 +150,7 @@ func (a *App) ensureImageReady(ctx context.Context, rt containerRuntime, cfg *Co
 		miseConfig = cfg.Container.MiseConfig
 		miseExclude = cfg.Container.MiseExclude
 	}
-	return a.buildContainerImage(ctx, rt, image, containerfile, miseConfig, miseExclude)
+	return a.buildContainerImage(ctx, rt, image, containerfile, miseConfig, miseExclude, buildOut)
 }
 
 func (a *App) buildContainerImage(
@@ -159,14 +160,24 @@ func (a *App) buildContainerImage(
 	customFile string,
 	miseConfigPath string,
 	miseExclude []string,
+	buildOut io.Writer,
 ) error {
 	if strings.TrimSpace(tag) == "" {
 		return fmt.Errorf("image tag is required")
 	}
+	if buildOut == nil {
+		buildOut = a.out
+	}
 	if strings.TrimSpace(customFile) != "" {
 		cleaned := filepath.Clean(customFile)
 		contextDir := filepath.Dir(cleaned)
-		return rt.BuildImage(ctx, tag, cleaned, contextDir, a.out, a.errOut)
+		// Never forward host GITHUB_TOKEN BuildKit secrets to untrusted custom Containerfiles.
+		return rt.BuildImage(ctx, buildImageOptions{
+			Tag:               tag,
+			Containerfile:     cleaned,
+			ContextDir:        contextDir,
+			AllowGitHubSecret: false,
+		}, buildOut, a.errOut)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "work-image-build-*")
@@ -182,5 +193,10 @@ func (a *App) buildContainerImage(
 	if err := stageMiseBuildContext(tmpDir, miseConfigPath, miseExclude); err != nil {
 		return err
 	}
-	return rt.BuildImage(ctx, tag, containerfilePath, tmpDir, a.out, a.errOut)
+	return rt.BuildImage(ctx, buildImageOptions{
+		Tag:               tag,
+		Containerfile:     containerfilePath,
+		ContextDir:        tmpDir,
+		AllowGitHubSecret: true,
+	}, buildOut, a.errOut)
 }

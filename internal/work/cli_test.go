@@ -9,7 +9,7 @@ import (
 
 func TestRootCommandSurface(t *testing.T) {
 	cmd := newRootCommand("test", &bytes.Buffer{}, &bytes.Buffer{})
-	for _, name := range []string{"init", "on", "attach", "resume", "stop", "exec", "list", "path", "rm", "prune", "image", "doctor", "completion", "man"} {
+	for _, name := range []string{"init", "on", "attach", "resume", "stop", "exec", "list", "status", "diff", "path", "rm", "prune", "image", "doctor", "completion", "man"} {
 		if _, _, err := cmd.Find([]string{name}); err != nil {
 			t.Fatalf("command %q not found: %v", name, err)
 		}

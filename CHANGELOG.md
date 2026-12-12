@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- Replace single-target `[seed]` dependency seeding with multi-target copy-on-write dependency caching (`[deps]` in `config.toml` and `work.toml`, `--no-deps`, and host-level TTL pruning via `deps.prune_after` / `work prune --deps-older-than` / `--all-deps`), supporting polyglot root lockfiles (`pnpm-lock.yaml`, `package-lock.json`, `uv.lock`), subproject `[deps.targets.<name>]` auto-detection, scoped monorepo `node_modules` discovery, container-path/image/toolchain cache keying, `npm ci` near-hit skipping, and mtime touch on exact hits (while retaining `container.auto_seed` as a deprecated fallback).
+- Add `work status [SESSION] [--host] [--json]` (reconciling live container state and per-repo Git status) and `work diff SESSION [--repo] [--stat] [--host] [--json]` (multi-repo Git diff/diffstat output).
+- Add `work on` flags `--if-exists reuse`, `--base <ref>`, `--owner <string>`, and repeatable `--label k=v`, SQLite schema v3 migration (`base_commit`, `owner`, `labels_json`, and unique session names), and `flock`-based session creation and per-session mutation serialization.
+- Add repeatable `--env KEY=VAL` and decoupled `-i`/`--stdin` flags to `work exec` (forwarded over `--host`) for headless stdio workflows without PTY allocation.
+
+### Fixed
+
+- Stamp the resolved remote host instead of `"local"` in `--json` output returned via `--host`.
+- Execute trailing commands passed to `work on NAME --json -- COMMAND` (routing command output to stderr and failing cleanly on non-zero exit) before printing session JSON.
+- Route lazy image build progress to stderr when `work on --json` triggers a build so stdout stays valid JSON.
+- Reconcile live container state via `InspectState` in `work list` and `work list --json`.
+- Prevent `work prune` from deleting sessions solely because their container is missing (`work resume` recreates containers safely), and refuse `work rm` on dirty or unpushed attached worktrees unless `--force` is passed.
+
+### Security
+
+- Disable host-side Git hooks (`-c core.hooksPath=/dev/null`), lock managed linked worktrees (`--lock`) so in-container `git worktree prune` cannot remove sibling sessions, overlay mounted `.git/hooks` and `.git/config` read-only on Docker, and narrow container `safe.directory` to explicit project and repository paths.
+- Enforce `work.toml` trust boundaries: treat global `container.env_passthrough` as the host env allowlist, prevent `work.toml` from weakening global `read_only_root = true`, confine `container.containerfile` strictly inside the project root, never pass `GITHUB_TOKEN` BuildKit secrets to custom Containerfiles, and exclude `.env` / `.env.*` from workspace control-file copies unless explicitly requested.
+- Eliminate the shared writable `/mise` Docker named volume and tighten `/mise` permissions to `a+rX` in `debian13-mise.Containerfile` so baked Mise shims stay read-only across sessions under `--read-only`.
+- Scope host agent mounts while preserving SQLite WAL/SHM integrity: copy `~/.claude` (excluding ephemeral/session state) and `~/.claude.json` while bind-mounting only `~/.claude/projects/<encoded-cwd>` writable; overlay host-executed config/hooks/scripts read-only inside writable `~/.codex` and `~/.gemini/antigravity-cli`; and copy `~/.gemini/oauth_creds.json` into the disposable session home instead of single-file bind-mounting.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

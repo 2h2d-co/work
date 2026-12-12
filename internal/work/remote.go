@@ -1,9 +1,12 @@
 package work
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -63,6 +66,10 @@ func shellQuote(value string) string {
 }
 
 func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string) error {
+	return a.dispatchRemoteWithOptionsTo(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.out)
+}
+
+func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdout io.Writer) error {
 	cleanHost, err := validateRemoteHost(host)
 	if err != nil {
 		return err
@@ -71,7 +78,7 @@ func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, intera
 	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(remoteWorkArgs))
 
 	if a.remoteRunner != nil {
-		return a.remoteRunner(ctx, cleanHost, allocateTTY, remoteWorkArgs, a.stdin, a.out, a.errOut)
+		return a.remoteRunner(ctx, cleanHost, allocateTTY, remoteWorkArgs, a.stdin, stdout, a.errOut)
 	}
 
 	sshArgs, err := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, remoteWorkArgs)
@@ -80,7 +87,67 @@ func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, intera
 	}
 	return runProcess(ctx, "ssh", sshArgs, processOptions{
 		Stdin:  a.stdin,
-		Stdout: a.out,
+		Stdout: stdout,
 		Stderr: a.errOut,
 	})
+}
+
+// dispatchRemoteJSONWithOptions dispatches a --json command over SSH and rewrites
+// any top-level "host": "local" fields in the returned JSON object or array to
+// hostLabel so callers see the resolved remote host instead of "local".
+func (a *App) dispatchRemoteJSONWithOptions(ctx context.Context, sshTarget string, hostLabel string, forwardAgent bool, remoteWorkArgs []string) error {
+	var buf bytes.Buffer
+	if err := a.dispatchRemoteWithOptionsTo(ctx, sshTarget, false, forwardAgent, remoteWorkArgs, &buf); err != nil {
+		return err
+	}
+	if buf.Len() == 0 {
+		return nil
+	}
+	label := strings.TrimSpace(hostLabel)
+	if label == "" {
+		label = strings.TrimSpace(sshTarget)
+	}
+	rewritten := rewriteRemoteJSONHost(buf.Bytes(), label)
+	_, err := a.out.Write(rewritten)
+	return err
+}
+
+func rewriteRemoteJSONHost(raw []byte, hostLabel string) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || hostLabel == "" {
+		return raw
+	}
+	switch trimmed[0] {
+	case '{':
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return raw
+		}
+		if cur, ok := obj["host"].(string); ok && (cur == "" || cur == "local") {
+			obj["host"] = hostLabel
+			var out bytes.Buffer
+			if err := json.NewEncoder(&out).Encode(obj); err == nil {
+				return out.Bytes()
+			}
+		}
+	case '[':
+		var list []map[string]any
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return raw
+		}
+		changed := false
+		for i := range list {
+			if cur, ok := list[i]["host"].(string); ok && (cur == "" || cur == "local") {
+				list[i]["host"] = hostLabel
+				changed = true
+			}
+		}
+		if changed {
+			var out bytes.Buffer
+			if err := json.NewEncoder(&out).Encode(list); err == nil {
+				return out.Bytes()
+			}
+		}
+	}
+	return raw
 }

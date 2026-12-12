@@ -18,19 +18,22 @@ type fakeRuntime struct {
 	name            string
 	availableErr    error
 	imageID         string
+	imageMissing    bool
 	states          map[string]containerState
 	mounts          map[string][]mountSpec
 	startedSpecs    []containerStartSpec
 	stopped         []string
 	execSpecs       []containerExecSpec
+	execHandler     func(spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error
 	removed         []string
 	ensureStartedOf []string
 	builtTags       []string
+	builtOpts       []buildImageOptions
 }
 
-func newFakeRuntime(name string) *fakeRuntime {
+func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
-		name:    name,
+		name:    runtimeDocker,
 		imageID: "sha256:abcdef0123456789deadbeef",
 		states:  make(map[string]containerState),
 		mounts:  make(map[string][]mountSpec),
@@ -43,13 +46,18 @@ func (f *fakeRuntime) Available(_ context.Context) error {
 	return f.availableErr
 }
 func (f *fakeRuntime) ImageExists(_ context.Context, _ string) (bool, error) {
-	return true, nil
+	return !f.imageMissing, nil
 }
 func (f *fakeRuntime) ImageID(_ context.Context, _ string) (string, error) {
 	return f.imageID, nil
 }
-func (f *fakeRuntime) BuildImage(_ context.Context, tag, _, _ string, _, _ io.Writer) error {
-	f.builtTags = append(f.builtTags, tag)
+func (f *fakeRuntime) BuildImage(_ context.Context, opts buildImageOptions, out, _ io.Writer) error {
+	f.builtTags = append(f.builtTags, opts.Tag)
+	f.builtOpts = append(f.builtOpts, opts)
+	f.imageMissing = false
+	if out != nil {
+		_, _ = fmt.Fprintf(out, "Step 1/1 : FROM debian:13-slim\n")
+	}
 	return nil
 }
 func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec) error {
@@ -85,8 +93,11 @@ func (f *fakeRuntime) HasMount(_ context.Context, name string, targetPath string
 	}
 	return false, nil
 }
-func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, _ io.Reader, stdout, _ io.Writer) error {
+func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error {
 	f.execSpecs = append(f.execSpecs, spec)
+	if f.execHandler != nil {
+		return f.execHandler(spec, stdin, stdout, stderr)
+	}
 	if stdout != nil {
 		_, _ = fmt.Fprintf(stdout, "exec:%s:%s\n", spec.Workdir, strings.Join(spec.Command, " "))
 	}
@@ -248,7 +259,7 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		initTestGitRepoAt(t, filepath.Join(wsRoot, name))
 	}
 
-	fakeDocker := newFakeRuntime(runtimeDocker)
+	fakeDocker := newFakeRuntime()
 	runtimes := map[string]containerRuntime{runtimeDocker: fakeDocker}
 
 	runCLI := func(args ...string) (string, error) {

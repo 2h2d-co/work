@@ -237,7 +237,7 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome)
+	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"})
 	if err != nil {
 		t.Fatal(err)
 	}

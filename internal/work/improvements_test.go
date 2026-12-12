@@ -62,7 +62,7 @@ func TestDiscoverHostCacheMountsUsesExplicitCacheRoot(t *testing.T) {
 	}
 }
 
-func TestContainerUserForOSAndMiseVolumeNaming(t *testing.T) {
+func TestContainerUserForOS(t *testing.T) {
 	if got := containerUserForOS(runtimeDocker, "linux", 1000, 1000); got != "1000:1000" {
 		t.Fatalf("linux docker user = %q, want 1000:1000", got)
 	}
@@ -71,9 +71,6 @@ func TestContainerUserForOSAndMiseVolumeNaming(t *testing.T) {
 	}
 	if got := containerUserForOS(runtimeApple, "darwin", 501, 20); got != "" {
 		t.Fatalf("apple user = %q, want empty", got)
-	}
-	if got := miseVolumeNameForImage("sha256:0123456789abcdef9999"); got != "work-mise-0123456789ab" {
-		t.Fatalf("miseVolumeNameForImage = %q", got)
 	}
 }
 
@@ -121,7 +118,7 @@ func TestSanitizeGitConfigAndSSHPublicKeysOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	overrides, err := prepareGitAndSSHConfig(sessionHome, "/home/work", hostHome)
+	overrides, err := prepareGitAndSSHConfig(sessionHome, "/home/work", hostHome, []string{"/dev/repo"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,9 +167,10 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 
 	for _, dir := range []string{
 		filepath.Join(hostHome, ".pi", "agent"),
-		filepath.Join(hostHome, ".gemini", "antigravity-cli"),
-		filepath.Join(hostHome, ".codex"),
-		filepath.Join(hostHome, ".claude"),
+		filepath.Join(hostHome, ".gemini", "antigravity-cli", "bin"),
+		filepath.Join(hostHome, ".codex", "skills"),
+		filepath.Join(hostHome, ".claude", "projects", "-other-project"),
+		filepath.Join(hostHome, ".claude", "sessions"),
 		filepath.Join(hostHome, ".config", "gh"),
 		filepath.Join(hostHome, ".azure"),
 		filepath.Join(hostHome, ".config", ".wrangler"),
@@ -181,19 +179,28 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(hostHome, ".gemini", "oauth_creds.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hostHome, ".claude.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hostHome, ".pi", "agent", "settings.json"), []byte(`{"ok":true}`), 0o600); err != nil {
-		t.Fatal(err)
+	for _, f := range []struct {
+		path string
+		body string
+	}{
+		{filepath.Join(hostHome, ".gemini", "oauth_creds.json"), `{"token":"ok"}`},
+		{filepath.Join(hostHome, ".gemini", "antigravity-cli", "settings.json"), `{}`},
+		{filepath.Join(hostHome, ".gemini", "antigravity-cli", "statusline.sh"), "#!/bin/sh\n"},
+		{filepath.Join(hostHome, ".codex", "config.toml"), "model = \"x\"\n"},
+		{filepath.Join(hostHome, ".codex", "hooks.json"), `{}`},
+		{filepath.Join(hostHome, ".claude", "settings.json"), `{"theme":"dark"}`},
+		{filepath.Join(hostHome, ".claude", "history.jsonl"), "secret\n"},
+		{filepath.Join(hostHome, ".claude.json"), `{"ok":true}`},
+		{filepath.Join(hostHome, ".pi", "agent", "settings.json"), `{"ok":true}`},
+	} {
+		if err := os.WriteFile(f.path, []byte(f.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	enable := true
 	tools := ToolsConfig{Azure: &enable, Cloudflare: &enable}
-	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome)
+	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +210,31 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	if _, err := os.Stat(wantHostPiSessions); err != nil {
 		t.Fatalf("expected brand-new host Pi sessions dir to be created: %v", err)
 	}
+	claudeKey := claudeProjectKeyForPath("/dev/brand-new-ws")
+	if claudeKey != "-dev-brand-new-ws" {
+		t.Fatalf("claudeKey = %q, want -dev-brand-new-ws", claudeKey)
+	}
+	wantHostClaudeProj := filepath.Join(hostHome, ".claude", "projects", claudeKey)
+	if _, err := os.Stat(wantHostClaudeProj); err != nil {
+		t.Fatalf("expected host Claude project dir to be created: %v", err)
+	}
+
+	// Verify copied files (NOT single-file bind-mounted) and excluded Claude ephemeral state.
+	if _, err := os.Stat(filepath.Join(sessionHome, ".gemini", "oauth_creds.json")); err != nil {
+		t.Fatalf("expected copied oauth_creds.json in session home: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".claude.json")); err != nil {
+		t.Fatalf("expected copied .claude.json in session home: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".claude", "settings.json")); err != nil {
+		t.Fatalf("expected copied ~/.claude/settings.json in session home: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".claude", "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("Claude history.jsonl must not be copied into session home")
+	}
+	if _, err := os.Stat(filepath.Join(sessionHome, ".claude", "projects", "-other-project")); !os.IsNotExist(err) {
+		t.Fatalf("other Claude project sessions must not be copied into session home")
+	}
 
 	targets := make(map[string]mountSpec, len(mounts))
 	for _, m := range mounts {
@@ -211,20 +243,41 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	if _, ok := targets["/home/work/.pi/agent/sessions/"+piKey]; !ok {
 		t.Fatalf("missing Pi sessions mount: %+v", mounts)
 	}
-	if _, ok := targets["/home/work/.gemini/antigravity-cli"]; !ok {
-		t.Fatalf("missing agy mount: %+v", mounts)
+	if agyMount, ok := targets["/home/work/.gemini/antigravity-cli"]; !ok || agyMount.ReadOnly {
+		t.Fatalf("expected writable agy mount for SQLite WAL, got %+v", mounts)
 	}
-	if _, ok := targets["/home/work/.gemini/oauth_creds.json"]; !ok {
-		t.Fatalf("missing agy oauth_creds mount: %+v", mounts)
+	for _, roTarget := range []string{
+		"/home/work/.gemini/antigravity-cli/settings.json",
+		"/home/work/.gemini/antigravity-cli/statusline.sh",
+		"/home/work/.gemini/antigravity-cli/bin",
+	} {
+		if m, ok := targets[roTarget]; !ok || !m.ReadOnly {
+			t.Fatalf("expected read-only agy overlay %s, got %+v", roTarget, mounts)
+		}
 	}
-	if _, ok := targets["/home/work/.codex"]; !ok {
-		t.Fatalf("missing codex mount: %+v", mounts)
+	if _, ok := targets["/home/work/.gemini/oauth_creds.json"]; ok {
+		t.Fatalf("oauth_creds.json must be copied, not single-file bind-mounted: %+v", mounts)
 	}
-	if _, ok := targets["/home/work/.claude"]; !ok {
-		t.Fatalf("missing claude mount: %+v", mounts)
+	if codexMount, ok := targets["/home/work/.codex"]; !ok || codexMount.ReadOnly {
+		t.Fatalf("expected writable codex mount for SQLite WAL, got %+v", mounts)
 	}
-	if _, ok := targets["/home/work/.claude.json"]; !ok {
-		t.Fatalf("missing claude.json mount: %+v", mounts)
+	for _, roTarget := range []string{
+		"/home/work/.codex/config.toml",
+		"/home/work/.codex/hooks.json",
+		"/home/work/.codex/skills",
+	} {
+		if m, ok := targets[roTarget]; !ok || !m.ReadOnly {
+			t.Fatalf("expected read-only codex overlay %s, got %+v", roTarget, mounts)
+		}
+	}
+	if _, ok := targets["/home/work/.claude"]; ok {
+		t.Fatalf("host ~/.claude must not be bind-mounted wholesale: %+v", mounts)
+	}
+	if _, ok := targets["/home/work/.claude.json"]; ok {
+		t.Fatalf("~/.claude.json must be copied, not single-file bind-mounted: %+v", mounts)
+	}
+	if claudeProj, ok := targets["/home/work/.claude/projects/"+claudeKey]; !ok || claudeProj.ReadOnly {
+		t.Fatalf("expected writable scoped Claude project mount, got %+v", mounts)
 	}
 	if ghMount, ok := targets["/home/work/.config/gh"]; !ok || !ghMount.ReadOnly {
 		t.Fatalf("expected read-only gh mount, got %+v", mounts)
@@ -371,7 +424,7 @@ repos = ["work"]
 		t.Fatal(err)
 	}
 
-	fakeDocker := newFakeRuntime(runtimeDocker)
+	fakeDocker := newFakeRuntime()
 	var remoteHost string
 	var remoteArgs []string
 	runCLI := func(args ...string) (string, error) {
@@ -412,8 +465,24 @@ repos = ["work"]
 		t.Fatalf("created from alias = %+v", created)
 	}
 
-	// Simulate missing container and verify `work prune --dry-run` + `work prune`.
+	// Missing container alone MUST NOT be pruned (work resume recreates it safely).
 	delete(fakeDocker.states, created.ContainerName)
+	missingContainerOut, err := runCLI("prune", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missingContainerReport pruneJSONOutput
+	if err := json.Unmarshal([]byte(missingContainerOut), &missingContainerReport); err != nil {
+		t.Fatal(err)
+	}
+	if len(missingContainerReport.Items) != 0 {
+		t.Fatalf("missing container must NOT be pruned, got %+v", missingContainerReport)
+	}
+
+	// Simulate missing workspace directory and verify `work prune --dry-run` + `work prune`.
+	if err := os.RemoveAll(created.WorkspacePath); err != nil {
+		t.Fatal(err)
+	}
 	dryOut, err := runCLI("prune", "--dry-run", "--json")
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +491,7 @@ repos = ["work"]
 	if err := json.Unmarshal([]byte(dryOut), &dryReport); err != nil {
 		t.Fatal(err)
 	}
-	if !dryReport.DryRun || len(dryReport.Items) != 1 || dryReport.Items[0].Pruned {
+	if !dryReport.DryRun || len(dryReport.Items) != 1 || dryReport.Items[0].Pruned || dryReport.Items[0].Reason != "workspace directory missing" {
 		t.Fatalf("dry prune report = %+v", dryReport)
 	}
 
