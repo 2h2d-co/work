@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- Add copy-on-write session workspace snapshots (`work snapshot save|restore|list|rm` with `--host` and `--json`) capturing Git `HEAD`, index state, and CoW-cloned workspace trees and restoring them in-place without recreating running containers or changing the bind-mounted workspace root inode (across both `worktree` and `private` isolation modes).
+- Add read-only in-container session manifest `/run/work/session.json` (schema v1 with `attached_repos`, `available_repos`, `isolation_mode`, `profile`, and `offline`, updated atomically on `work attach` and `work resume`) and per-repo `[hooks]` (`on_create`, `on_attach`, `on_start`) in `work.toml`.
+- Add loopback-only container port publishing (`-p`/`--port [NAME:]PORT`, `work.toml` `ports`/`container.ports`, and `pitchfork.toml` `[daemons.<name>]` auto-discovery), surface live published host ports in `work on` and `work status --json`, and add optional Pitchfork `2.37+` reverse-proxy integration (`--pitchfork` / `[ports] pitchfork = true`).
+- Add `isolation = "private"` mode (`--isolation private`, `container.isolation = "private"`, or `[profiles.<name>] isolation = "private"`) using CoW-cloned `.git` directories with zero host `.git` mounts and zero-restart `work attach`, plus `work fetch SESSION [--repo] [--branch] [--host] [--json]` with `fetch.fsckObjects=true` and host hooks disabled.
+- Add repository configuration trust enforcement (`work trust [PATH]`, `work trust --list`, `work untrust [PATH]`, and global `[trust] paths`) backed by SQLite SHA-256 verification before running `work.toml` `[hooks]`, `init`, custom `[deps]` commands, or custom `container.containerfile` builds.
+- Add built-in permission profiles (`trusted`, `restricted`, `review`), user-configurable `[profiles.<name>]` with `extends` inheritance and cycle detection, `work on --profile` and `--offline` (`--network none`), and idempotent SQLite schema v4 migration (`isolation_mode`, `profile`, `offline`, `trusted_configs`).
+- Organize `work --help` into four discoverable command groups (`Session Lifecycle`, `Workspace & Git`, `Security & Trust`, `Setup & Diagnostics`) with usage examples across commands.
+
+### Changed
+
+- Parallelize Linux `FICLONE` copy-on-write tree walks across a bounded worker pool and split dependency hydration into host-first exact-hit cloning before container startup or mount refresh followed by post-start cold-miss/near-hit builds inside the container.
+
+### Security
+
+- Harden Docker containers with `--security-opt no-new-privileges`, `--cap-drop=ALL`, and configurable `--pids-limit` (default `4096`).
+- Mount generated read-only `/etc/passwd` and `/etc/group` entries on Linux Docker when host UID or GID differs from `1000`, and forward SSH signing via a per-session Unix socket relay (`/run/work-ssh/agent.sock`) active only during container `exec` calls instead of bind-mounting the raw host `SSH_AUTH_SOCK`.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

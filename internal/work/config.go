@@ -28,8 +28,11 @@ type Config struct {
 	Exists     bool
 	Container  ContainerConfig
 	Deps       DepsConfig
+	Ports      PortsConfig
 	State      StateConfig
 	Tools      ToolsConfig
+	Trust      TrustConfig
+	Profiles   map[string]ProfileConfig
 	Hosts      map[string]HostConfig
 	Workspaces map[string]WorkspaceAliasConfig
 }
@@ -38,6 +41,26 @@ type Config struct {
 type DepsConfig struct {
 	Auto       *bool  `toml:"auto,omitempty"`
 	PruneAfter string `toml:"prune_after,omitempty"`
+}
+
+// PortsConfig controls container port publishing and optional Pitchfork proxy integration.
+type PortsConfig struct {
+	PitchforkProxy *bool  `toml:"pitchfork_proxy,omitempty"`
+	PitchforkTLD   string `toml:"pitchfork_tld,omitempty"`
+}
+
+// PitchforkProxyEnabled reports whether Pitchfork reverse-proxy registration is enabled (default false).
+func (p PortsConfig) PitchforkProxyEnabled() bool {
+	return boolOrDefault(p.PitchforkProxy, false)
+}
+
+// EffectivePitchforkTLD returns the configured Pitchfork proxy TLD or "localhost".
+func (p PortsConfig) EffectivePitchforkTLD() string {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(p.PitchforkTLD, "."))
+	if trimmed == "" {
+		return defaultPitchforkTLD
+	}
+	return trimmed
 }
 
 // AutoEnabled reports whether copy-on-write dependency caching is enabled.
@@ -71,6 +94,7 @@ func (c *Config) DepsAutoEnabled() bool {
 // ContainerConfig contains defaults used when a project does not override them.
 type ContainerConfig struct {
 	Runtime        string   `toml:"runtime,omitempty"`
+	Isolation      string   `toml:"isolation,omitempty"`
 	BaseImage      string   `toml:"base_image"`
 	Shell          string   `toml:"shell"`
 	CanonicalRoot  string   `toml:"canonical_root,omitempty"`
@@ -79,6 +103,7 @@ type ContainerConfig struct {
 	ReadOnlyRoot   bool     `toml:"read_only_root"`
 	CPUs           int      `toml:"cpus,omitempty"`
 	Memory         string   `toml:"memory,omitempty"`
+	PidsLimit      int      `toml:"pids_limit,omitempty"`
 	MiseConfig     string   `toml:"mise_config,omitempty"`
 	MiseExclude    []string `toml:"mise_exclude,omitempty"`
 	EnvPassthrough []string `toml:"env_passthrough,omitempty"`
@@ -96,6 +121,14 @@ func (c ContainerConfig) EffectiveRuntime() string {
 		return runtimeAuto
 	}
 	return strings.TrimSpace(c.Runtime)
+}
+
+// EffectiveIsolation returns the configured Git isolation mode or "worktree".
+func (c ContainerConfig) EffectiveIsolation() string {
+	if strings.TrimSpace(c.Isolation) == "" {
+		return isolationWorktree
+	}
+	return strings.TrimSpace(c.Isolation)
 }
 
 // EffectiveCanonicalRoot returns the configured canonical container mount root or "/dev".
@@ -178,8 +211,11 @@ type WorkspaceAliasConfig struct {
 type configFile struct {
 	Container  ContainerConfig                 `toml:"container"`
 	Deps       DepsConfig                      `toml:"deps,omitempty"`
+	Ports      PortsConfig                     `toml:"ports,omitempty"`
 	State      StateConfig                     `toml:"state"`
 	Tools      ToolsConfig                     `toml:"tools,omitempty"`
+	Trust      TrustConfig                     `toml:"trust,omitempty"`
+	Profiles   map[string]ProfileConfig        `toml:"profiles,omitempty"`
 	Hosts      map[string]HostConfig           `toml:"hosts,omitempty"`
 	Workspaces map[string]WorkspaceAliasConfig `toml:"workspaces,omitempty"`
 }
@@ -188,9 +224,18 @@ type configFile struct {
 type ProjectConfig struct {
 	Container      ProjectContainerConfig `toml:"container"`
 	Deps           ProjectDepsConfig      `toml:"deps,omitempty"`
+	Hooks          ProjectHooksConfig     `toml:"hooks,omitempty"`
+	Ports          []any                  `toml:"ports,omitempty"`
 	CopyIgnored    []string               `toml:"copy_ignored"`
 	Init           []string               `toml:"init"`
 	EnvPassthrough []string               `toml:"env_passthrough"`
+}
+
+// ProjectHooksConfig defines lifecycle shell hooks executed inside the session container.
+type ProjectHooksConfig struct {
+	OnCreate []string `toml:"on_create,omitempty"`
+	OnAttach []string `toml:"on_attach,omitempty"`
+	OnStart  []string `toml:"on_start,omitempty"`
 }
 
 // ProjectDepsConfig defines optional per-repository dependency caching settings in work.toml.
@@ -220,6 +265,7 @@ type DepTargetConfig struct {
 // ProjectContainerConfig holds optional container overrides in work.toml.
 type ProjectContainerConfig struct {
 	Runtime        string   `toml:"runtime"`
+	Isolation      string   `toml:"isolation"`
 	Image          string   `toml:"image"`
 	Containerfile  string   `toml:"containerfile"`
 	Shell          string   `toml:"shell"`
@@ -229,9 +275,22 @@ type ProjectContainerConfig struct {
 	ReadOnlyRoot   *bool    `toml:"read_only_root"`
 	CPUs           int      `toml:"cpus"`
 	Memory         string   `toml:"memory"`
+	Ports          []any    `toml:"ports,omitempty"`
 	CopyIgnored    []string `toml:"copy_ignored"`
 	Init           []string `toml:"init"`
 	EnvPassthrough []string `toml:"env_passthrough"`
+}
+
+func (p ProjectConfig) effectivePorts() ([]portSpec, error) {
+	top, err := parseConfigPortSpecs("ports", p.Ports)
+	if err != nil {
+		return nil, err
+	}
+	nested, err := parseConfigPortSpecs("container.ports", p.Container.Ports)
+	if err != nil {
+		return nil, err
+	}
+	return mergePortSpecs(top, nested), nil
 }
 
 func (p ProjectConfig) effectiveCopyIgnored() []string {
@@ -346,39 +405,50 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 func loadProjectConfig(root string) (ProjectConfig, bool, error) {
+	cfg, _, found, err := loadProjectConfigWithRaw(root)
+	return cfg, found, err
+}
+
+func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) {
 	path := filepath.Clean(filepath.Join(root, "work.toml"))
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, false, nil
+		return ProjectConfig{}, nil, false, nil
 	}
 	if err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("read project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", path, err)
 	}
 	var cfg ProjectConfig
 	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("parse project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("parse project config %s: %w", path, err)
 	}
 	if err := validateRuntimeName(cfg.Container.Runtime, true); err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
+	if err := validateIsolationMode("container.isolation", cfg.Container.Isolation, true); err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
 	}
 	if err := validateContainerAbsPath("container.canonical_root", cfg.Container.CanonicalRoot); err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
 	}
 	if err := validateContainerAbsPath("container.home", cfg.Container.Home); err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
 	}
 	if cfg.Container.CPUs < 0 {
-		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: container.cpus must be >= 0", path)
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: container.cpus must be >= 0", path)
 	}
 	if strings.TrimSpace(cfg.Container.Containerfile) != "" {
 		if _, err := validatePathInsideRoot(root, cfg.Container.Containerfile, "container.containerfile"); err != nil {
-			return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+			return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
 		}
 	}
 	if err := validateProjectDepsConfig(root, cfg.Deps); err != nil {
-		return ProjectConfig{}, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
 	}
-	return cfg, true, nil
+	if _, err := cfg.effectivePorts(); err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+	}
+	return cfg, data, true, nil
 }
 
 func resolveConfigPath(path string) (string, error) {
@@ -406,8 +476,11 @@ func (c *Config) load(data []byte) error {
 	}
 	c.Container = file.Container
 	c.Deps = file.Deps
+	c.Ports = file.Ports
 	c.State = file.State
 	c.Tools = file.Tools
+	c.Trust = file.Trust
+	c.Profiles = file.Profiles
 	c.Hosts = file.Hosts
 	c.Workspaces = file.Workspaces
 	return nil
@@ -415,6 +488,9 @@ func (c *Config) load(data []byte) error {
 
 func (c *Config) validate() error {
 	if err := validateRuntimeName(c.Container.Runtime, true); err != nil {
+		return err
+	}
+	if err := validateIsolationMode("container.isolation", c.Container.Isolation, true); err != nil {
 		return err
 	}
 	if strings.TrimSpace(c.Container.BaseImage) == "" {
@@ -431,6 +507,9 @@ func (c *Config) validate() error {
 	}
 	if c.Container.CPUs < 0 {
 		return errors.New("container.cpus must be >= 0")
+	}
+	if c.Container.PidsLimit < 0 {
+		return errors.New("container.pids_limit must be >= 0")
 	}
 	if strings.TrimSpace(c.Deps.PruneAfter) != "" {
 		if _, err := parseHumanDuration(c.Deps.PruneAfter); err != nil {
@@ -478,6 +557,17 @@ func (c *Config) validate() error {
 		if err := validateRuntimeName(wsCfg.Runtime, true); err != nil {
 			return fmt.Errorf("workspaces.%s: %w", alias, err)
 		}
+	}
+	for _, rawPath := range c.Trust.Paths {
+		if strings.TrimSpace(rawPath) == "" {
+			continue
+		}
+		if _, err := expandPath(strings.TrimSpace(rawPath)); err != nil {
+			return fmt.Errorf("trust.paths: %w", err)
+		}
+	}
+	if err := validateProfiles(c.Profiles); err != nil {
+		return err
 	}
 	return nil
 }

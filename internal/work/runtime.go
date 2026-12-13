@@ -19,6 +19,7 @@ const (
 	runtimeApple  = "apple"
 
 	dockerHostSSHAuthSock = "/run/host-services/ssh-auth.sock"
+	defaultPidsLimit      = 4096
 )
 
 type containerState string
@@ -44,9 +45,13 @@ type containerStartSpec struct {
 	Home         string
 	ReadOnlyRoot bool
 	SSH          bool
+	SSHRelayDir  string
+	Network      string
+	PidsLimit    int
 	CPUs         int
 	Memory       string
 	Mounts       []mountSpec
+	Ports        []portSpec
 	Tmpfs        []string
 	Env          []string
 	Command      []string
@@ -79,6 +84,7 @@ type containerRuntime interface {
 	StopContainer(ctx context.Context, name string) error
 	EnsureStarted(ctx context.Context, name string) error
 	InspectState(ctx context.Context, name string) (containerState, error)
+	InspectPorts(ctx context.Context, name string) ([]publishedPort, error)
 	HasMount(ctx context.Context, name string, targetPath string) (bool, error)
 	Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout io.Writer, stderr io.Writer) error
 	Remove(ctx context.Context, name string) error
@@ -300,6 +306,18 @@ func (d *dockerRuntime) InspectState(ctx context.Context, name string) (containe
 	return containerStateStopped, nil
 }
 
+func (d *dockerRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "port", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") || strings.Contains(lower, "is not running") {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("docker port %s failed: %w: %s", name, err, stderr)
+	}
+	return parseDockerPortOutput(stdout), nil
+}
+
 func (d *dockerRuntime) HasMount(ctx context.Context, name string, targetPath string) (bool, error) {
 	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{json .Mounts}}", name)
 	if err != nil {
@@ -352,9 +370,21 @@ func (d *dockerRuntime) Remove(ctx context.Context, name string) error {
 }
 
 func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []string {
-	args := []string{"run", "-d", "--init", "--name", spec.Name}
+	pidsLimit := spec.PidsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = defaultPidsLimit
+	}
+	args := []string{
+		"run", "-d", "--init", "--name", spec.Name,
+		"--security-opt", "no-new-privileges",
+		"--cap-drop=ALL",
+		"--pids-limit", strconv.Itoa(pidsLimit),
+	}
 	if strings.TrimSpace(spec.User) != "" {
 		args = append(args, "--user", strings.TrimSpace(spec.User))
+	}
+	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
+		args = append(args, "--network", netMode)
 	}
 	if spec.ReadOnlyRoot {
 		args = append(args, "--read-only")
@@ -374,6 +404,13 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []s
 	for _, mount := range spec.Mounts {
 		args = append(args, "-v", formatBindMount(mount))
 	}
+	for _, port := range spec.Ports {
+		if validatePortNumber(port.ContainerPort) != nil {
+			continue
+		}
+		// Strictly bind ephemeral host ports on loopback only (never 0.0.0.0).
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", port.ContainerPort))
+	}
 	if spec.SSH {
 		switch goos {
 		case "darwin":
@@ -382,7 +419,12 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []s
 				"-e", "SSH_AUTH_SOCK="+dockerHostSSHAuthSock,
 			)
 		default:
-			if strings.TrimSpace(sshAuthSock) != "" {
+			if strings.TrimSpace(spec.SSHRelayDir) != "" {
+				args = append(args,
+					"-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir,
+					"-e", "SSH_AUTH_SOCK="+containerSSHRelaySock,
+				)
+			} else if strings.TrimSpace(sshAuthSock) != "" {
 				args = append(args,
 					"-v", sshAuthSock+":"+dockerHostSSHAuthSock,
 					"-e", "SSH_AUTH_SOCK="+dockerHostSSHAuthSock,
@@ -463,6 +505,20 @@ func (a *appleRuntime) BuildImage(ctx context.Context, opts buildImageOptions, o
 }
 
 func (a *appleRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
+	if len(spec.Ports) > 0 {
+		resolved := make([]portSpec, len(spec.Ports))
+		copy(resolved, spec.Ports)
+		for i := range resolved {
+			if resolved[i].HostPort == 0 && validatePortNumber(resolved[i].ContainerPort) == nil {
+				hostPort, err := allocateEphemeralLoopbackPort()
+				if err != nil {
+					return fmt.Errorf("container run %s: %w", spec.Name, err)
+				}
+				resolved[i].HostPort = hostPort
+			}
+		}
+		spec.Ports = resolved
+	}
 	args := appleRunArgs(spec)
 	_, stderr, err := runProcessCapture(ctx, "container", "", args...)
 	if err != nil {
@@ -510,6 +566,18 @@ func (a *appleRuntime) InspectState(ctx context.Context, name string) (container
 		return containerStateMissing, fmt.Errorf("container inspect %s failed: %w: %s", name, err, stderr)
 	}
 	return parseAppleInspectState(stdout), nil
+}
+
+func (a *appleRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("container inspect %s failed: %w: %s", name, err, stderr)
+	}
+	return parseAppleInspectPorts(stdout), nil
 }
 
 func (a *appleRuntime) HasMount(_ context.Context, _ string, _ string) (bool, error) {
@@ -571,6 +639,9 @@ func (a *appleRuntime) Remove(ctx context.Context, name string) error {
 
 func appleRunArgs(spec containerStartSpec) []string {
 	args := []string{"run", "-d", "--init", "--name", spec.Name}
+	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
+		args = append(args, "--network", netMode)
+	}
 	if spec.ReadOnlyRoot {
 		args = append(args, "--read-only")
 	}
@@ -594,6 +665,13 @@ func appleRunArgs(spec containerStartSpec) []string {
 			continue
 		}
 		args = append(args, "-v", formatBindMount(mount))
+	}
+	for _, port := range spec.Ports {
+		if validatePortNumber(port.ContainerPort) != nil || validatePortNumber(port.HostPort) != nil {
+			continue
+		}
+		// Strictly bind host ports on loopback only (never 0.0.0.0).
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", port.HostPort, port.ContainerPort))
 	}
 	for _, env := range spec.Env {
 		args = append(args, "-e", env)

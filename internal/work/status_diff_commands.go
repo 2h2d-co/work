@@ -25,8 +25,11 @@ type sessionStatusOutput struct {
 	BaseCommit    string            `json:"base_commit,omitempty"`
 	Owner         string            `json:"owner,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	Profile       string            `json:"profile,omitempty"`
+	Offline       bool              `json:"offline,omitempty"`
 	Image         string            `json:"image"`
 	Status        string            `json:"status"`
+	Ports         []publishedPort   `json:"ports,omitempty"`
 	Repos         []repoGitStatus   `json:"repos"`
 }
 
@@ -76,7 +79,18 @@ func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sess
 	return reconciled
 }
 
-func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host string) sessionStatusOutput {
+func (a *App) inspectPortsForSessionStatus(ctx context.Context, cfg *Config, session sessionRecord) []publishedPort {
+	if session.Status != string(containerStateRunning) || strings.TrimSpace(session.ContainerName) == "" {
+		return nil
+	}
+	rt, err := a.resolveSessionRuntime(ctx, cfg, session, "")
+	if err != nil || rt.Available(ctx) != nil {
+		return nil
+	}
+	return a.inspectSessionPublishedPorts(ctx, cfg, rt, session, false, false)
+}
+
+func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host string, ports []publishedPort) sessionStatusOutput {
 	if host == "" {
 		host = "local"
 	}
@@ -108,8 +122,11 @@ func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host s
 		BaseCommit:    session.BaseCommit,
 		Owner:         session.Owner,
 		Labels:        maps.Clone(session.Labels),
+		Profile:       session.Profile,
+		Offline:       session.Offline,
 		Image:         session.Image,
 		Status:        session.Status,
+		Ports:         ports,
 		Repos:         repos,
 	}
 }
@@ -152,7 +169,8 @@ func (a *App) newStatusCommand() *cobra.Command {
 					return formatSessionLookupError(args[0], err)
 				}
 				reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, []sessionRecord{session})
-				out := buildSessionStatusOutput(cmd.Context(), reconciled[0], "local")
+				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, reconciled[0])
+				out := buildSessionStatusOutput(cmd.Context(), reconciled[0], "local", ports)
 				if jsonOutput {
 					return json.NewEncoder(a.out).Encode(out)
 				}
@@ -167,7 +185,8 @@ func (a *App) newStatusCommand() *cobra.Command {
 			reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, sessions)
 			results := make([]sessionStatusOutput, 0, len(reconciled))
 			for _, session := range reconciled {
-				results = append(results, buildSessionStatusOutput(cmd.Context(), session, "local"))
+				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, session)
+				results = append(results, buildSessionStatusOutput(cmd.Context(), session, "local", ports))
 			}
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(results)
@@ -208,6 +227,7 @@ func (a *App) printSessionStatus(s sessionStatusOutput) {
 		}
 		_, _ = fmt.Fprintf(a.out, "Labels:  %s\n", strings.Join(parts, ", "))
 	}
+	a.printPublishedPorts(s.Ports)
 	for _, r := range s.Repos {
 		state := "clean"
 		if r.Dirty {

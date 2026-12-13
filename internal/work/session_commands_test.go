@@ -21,6 +21,8 @@ type fakeRuntime struct {
 	imageMissing    bool
 	states          map[string]containerState
 	mounts          map[string][]mountSpec
+	ports           map[string][]publishedPort
+	nextHostPort    int
 	startedSpecs    []containerStartSpec
 	stopped         []string
 	execSpecs       []containerExecSpec
@@ -33,10 +35,12 @@ type fakeRuntime struct {
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
-		name:    runtimeDocker,
-		imageID: "sha256:abcdef0123456789deadbeef",
-		states:  make(map[string]containerState),
-		mounts:  make(map[string][]mountSpec),
+		name:         runtimeDocker,
+		imageID:      "sha256:abcdef0123456789deadbeef",
+		states:       make(map[string]containerState),
+		mounts:       make(map[string][]mountSpec),
+		ports:        make(map[string][]publishedPort),
+		nextHostPort: 49152,
 	}
 }
 
@@ -64,6 +68,28 @@ func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec)
 	f.startedSpecs = append(f.startedSpecs, spec)
 	f.states[spec.Name] = containerStateRunning
 	f.mounts[spec.Name] = slices.Clone(spec.Mounts)
+	if len(spec.Ports) > 0 {
+		published := make([]publishedPort, 0, len(spec.Ports))
+		for _, p := range spec.Ports {
+			hostPort := p.HostPort
+			if hostPort == 0 {
+				if f.nextHostPort == 0 {
+					f.nextHostPort = 49152
+				}
+				hostPort = f.nextHostPort
+				f.nextHostPort++
+			}
+			published = append(published, publishedPort{
+				ContainerPort: p.ContainerPort,
+				HostIP:        "127.0.0.1",
+				HostPort:      hostPort,
+				URL:           formatLoopbackURL("127.0.0.1", hostPort),
+			})
+		}
+		f.ports[spec.Name] = published
+	} else {
+		delete(f.ports, spec.Name)
+	}
 	return nil
 }
 func (f *fakeRuntime) StopContainer(_ context.Context, name string) error {
@@ -84,6 +110,12 @@ func (f *fakeRuntime) InspectState(_ context.Context, name string) (containerSta
 		return containerStateMissing, nil
 	}
 	return state, nil
+}
+func (f *fakeRuntime) InspectPorts(_ context.Context, name string) ([]publishedPort, error) {
+	if f.states[name] != containerStateRunning {
+		return nil, nil
+	}
+	return slices.Clone(f.ports[name]), nil
 }
 func (f *fakeRuntime) HasMount(_ context.Context, name string, targetPath string) (bool, error) {
 	for _, m := range f.mounts[name] {
@@ -107,6 +139,7 @@ func (f *fakeRuntime) Remove(_ context.Context, name string) error {
 	f.removed = append(f.removed, name)
 	delete(f.states, name)
 	delete(f.mounts, name)
+	delete(f.ports, name)
 	return nil
 }
 

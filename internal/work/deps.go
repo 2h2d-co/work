@@ -685,6 +685,8 @@ type pendingDepTarget struct {
 	containerWorkdir string
 	cacheHash        string
 	targetCacheDir   string
+	cfg              *Config
+	stateRoot        string
 }
 
 // prepareHostDepsForAttachedRepos runs Phase 1 (host-first) of CoW dependency
@@ -695,6 +697,18 @@ type pendingDepTarget struct {
 func (a *App) prepareHostDepsForAttachedRepos(
 	ctx context.Context,
 	cfg *Config,
+	rt containerRuntime,
+	session sessionRecord,
+	repos []attachedRepo,
+	noDeps bool,
+) ([]pendingDepTarget, error) {
+	return a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, nil, rt, session, repos, noDeps)
+}
+
+func (a *App) prepareHostDepsForAttachedReposWithStore(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
 	rt containerRuntime,
 	session sessionRecord,
 	repos []attachedRepo,
@@ -719,12 +733,34 @@ func (a *App) prepareHostDepsForAttachedRepos(
 		}
 	}
 
+	var openedStore *stateStore
+	defer func() {
+		if openedStore != nil {
+			_ = openedStore.close()
+		}
+	}()
+
 	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
 	var pending []pendingDepTarget
 	for _, repo := range repos {
-		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
+		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(repo.SourcePath)
 		if err != nil {
 			return nil, err
+		}
+		if projectConfigHasCustomDepCommands(repoProjectCfg) {
+			activeStore := store
+			if activeStore == nil {
+				if openedStore == nil {
+					openedStore, err = openStateStore(stateRoot)
+					if err != nil {
+						return nil, err
+					}
+				}
+				activeStore = openedStore
+			}
+			if err := requireTrustedProjectConfig(ctx, activeStore, cfg, repo.SourcePath, rawBytes); err != nil {
+				return nil, err
+			}
 		}
 		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
 		if err != nil {
@@ -736,6 +772,8 @@ func (a *App) prepareHostDepsForAttachedRepos(
 				return nil, err
 			}
 			if !hit {
+				item.cfg = cfg
+				item.stateRoot = stateRoot
 				pending = append(pending, item)
 			}
 		}
@@ -797,6 +835,17 @@ func (a *App) completeContainerDepsForSession(
 	session sessionRecord,
 	pending []pendingDepTarget,
 ) error {
+	return a.completeContainerDepsForSessionWithStore(ctx, nil, nil, rt, session, pending)
+}
+
+func (a *App) completeContainerDepsForSessionWithStore(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	session sessionRecord,
+	pending []pendingDepTarget,
+) error {
 	if len(pending) == 0 || rt == nil {
 		return nil
 	}
@@ -806,7 +855,47 @@ func (a *App) completeContainerDepsForSession(
 		}
 		return nil
 	}
+
+	var openedStore *stateStore
+	defer func() {
+		if openedStore != nil {
+			_ = openedStore.close()
+		}
+	}()
+
 	for _, item := range pending {
+		effectiveCfg := cfg
+		if effectiveCfg == nil {
+			effectiveCfg = item.cfg
+		}
+		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(item.repo.SourcePath)
+		if err != nil {
+			return err
+		}
+		if projectConfigHasCustomDepCommands(repoProjectCfg) {
+			activeStore := store
+			if activeStore == nil {
+				if openedStore == nil {
+					stateRoot := item.stateRoot
+					if stateRoot == "" && effectiveCfg != nil {
+						stateRoot, err = effectiveCfg.StateRootPath()
+						if err != nil {
+							return err
+						}
+					}
+					if stateRoot != "" {
+						openedStore, err = openStateStore(stateRoot)
+						if err != nil {
+							return err
+						}
+					}
+				}
+				activeStore = openedStore
+			}
+			if err := requireTrustedProjectConfig(ctx, activeStore, effectiveCfg, item.repo.SourcePath, rawBytes); err != nil {
+				return err
+			}
+		}
 		if err := a.completeSingleContainerDepTarget(ctx, rt, session, item); err != nil {
 			return err
 		}
@@ -884,9 +973,21 @@ func (a *App) cacheDepsForAttachedRepos(
 	repos []attachedRepo,
 	noDeps bool,
 ) error {
-	pending, err := a.prepareHostDepsForAttachedRepos(ctx, cfg, rt, session, repos, noDeps)
+	return a.cacheDepsForAttachedReposWithStore(ctx, cfg, nil, rt, session, repos, noDeps)
+}
+
+func (a *App) cacheDepsForAttachedReposWithStore(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	session sessionRecord,
+	repos []attachedRepo,
+	noDeps bool,
+) error {
+	pending, err := a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, store, rt, session, repos, noDeps)
 	if err != nil {
 		return err
 	}
-	return a.completeContainerDepsForSession(ctx, rt, session, pending)
+	return a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, session, pending)
 }

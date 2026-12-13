@@ -99,8 +99,8 @@ func TestStateStoreMigratesV1ToV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("migrated version = %d, want 3", version)
+	if version != stateDBVersion {
+		t.Fatalf("migrated version = %d, want %d", version, stateDBVersion)
 	}
 
 	session, err := store.getSession(context.Background(), "legacy-1")
@@ -288,8 +288,8 @@ func TestStateStoreMigratesV2ToV3WithDuplicateNamesAndMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("version = %d, want 3", version)
+	if version != stateDBVersion {
+		t.Fatalf("version = %d, want %d", version, stateDBVersion)
 	}
 
 	ctx := context.Background()

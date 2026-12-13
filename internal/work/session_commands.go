@@ -27,6 +27,7 @@ type sessionJSONOutput struct {
 	Runtime       string            `json:"runtime"`
 	Host          string            `json:"host"`
 	WorkspaceMode string            `json:"workspace_mode"`
+	IsolationMode string            `json:"isolation_mode,omitempty"`
 	ContainerName string            `json:"container_name"`
 	ContainerPath string            `json:"container_path"`
 	ContainerHome string            `json:"container_home"`
@@ -35,8 +36,11 @@ type sessionJSONOutput struct {
 	BaseCommit    string            `json:"base_commit,omitempty"`
 	Owner         string            `json:"owner,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	Profile       string            `json:"profile,omitempty"`
+	Offline       bool              `json:"offline,omitempty"`
 	Image         string            `json:"image"`
 	AttachedRepos []string          `json:"attached_repos"`
+	Ports         []publishedPort   `json:"ports,omitempty"`
 	Status        string            `json:"status"`
 }
 
@@ -67,6 +71,7 @@ func sessionToJSON(session sessionRecord, host string) sessionJSONOutput {
 		Runtime:       session.Runtime,
 		Host:          host,
 		WorkspaceMode: session.WorkspaceMode,
+		IsolationMode: effectiveSessionIsolationMode(session),
 		ContainerName: session.ContainerName,
 		ContainerPath: session.ContainerProjectPath,
 		ContainerHome: session.ContainerHome,
@@ -75,6 +80,8 @@ func sessionToJSON(session sessionRecord, host string) sessionJSONOutput {
 		BaseCommit:    session.BaseCommit,
 		Owner:         session.Owner,
 		Labels:        maps.Clone(session.Labels),
+		Profile:       session.Profile,
+		Offline:       session.Offline,
 		Image:         session.Image,
 		AttachedRepos: repos,
 		Status:        session.Status,
@@ -253,6 +260,7 @@ func (a *App) newOnCommand() *cobra.Command {
 	var baseRef string
 	var mountPath string
 	var runtimeFlag string
+	var isolationFlag string
 	var host string
 	var copyEnv bool
 	var noDeps bool
@@ -260,6 +268,10 @@ func (a *App) newOnCommand() *cobra.Command {
 	var ifExists string
 	var owner string
 	var labelFlags []string
+	var portFlags []string
+	var pitchforkProxy bool
+	var profile string
+	var offline bool
 	var detach bool
 	var jsonOutput bool
 
@@ -281,6 +293,13 @@ func (a *App) newOnCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ports, err := parsePortFlags(portFlags)
+			if err != nil {
+				return err
+			}
+			if err := validateIsolationMode("--isolation", isolationFlag, true); err != nil {
+				return err
+			}
 			effectiveNoDeps := noDeps || noSeedLegacy
 
 			optionalCfg := a.loadOptionalConfig()
@@ -297,11 +316,16 @@ func (a *App) newOnCommand() *cobra.Command {
 					BaseRef:       baseRef,
 					MountPath:     mountPath,
 					RuntimeFlag:   rRuntime,
+					IsolationFlag: strings.TrimSpace(isolationFlag),
 					CopyEnv:       copyEnv,
 					NoDeps:        effectiveNoDeps,
 					IfExists:      ifExists,
 					Owner:         owner,
 					Labels:        labelFlags,
+					Ports:         portFlags,
+					Pitchfork:     pitchforkProxy,
+					Profile:       profile,
+					Offline:       offline,
 					Detach:        detach,
 					JSONOutput:    jsonOutput,
 					TrailingCmd:   trailingCmd,
@@ -328,11 +352,16 @@ func (a *App) newOnCommand() *cobra.Command {
 				BaseRef:            baseRef,
 				MountPath:          mountPath,
 				RuntimeOverride:    rRuntime,
+				IsolationOverride:  strings.TrimSpace(isolationFlag),
 				CopyEnv:            copyEnv,
 				NoDeps:             effectiveNoDeps,
 				IfExists:           policy,
 				Owner:              owner,
 				Labels:             labels,
+				Ports:              ports,
+				Pitchfork:          pitchforkProxy,
+				Profile:            profile,
+				Offline:            offline,
 			}, detach, jsonOutput, trailingCmd)
 		},
 	}
@@ -344,6 +373,7 @@ func (a *App) newOnCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseRef, "base", "", "Git ref or commit to start new linked worktrees from (defaults to host HEAD)")
 	cmd.Flags().StringVar(&mountPath, "mount-path", "", "override canonical container mount path (default <canonical_root>/<name>)")
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
+	cmd.Flags().StringVar(&isolationFlag, "isolation", "", "Git isolation mode: worktree (default) or private (CoW-cloned .git with zero host .git mounts)")
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&copyEnv, "copy-env", false, "copy .env* files from source into the session workspace")
 	cmd.Flags().BoolVar(&noDeps, "no-deps", false, "skip copy-on-write dependency caching for attached repositories")
@@ -352,6 +382,10 @@ func (a *App) newOnCommand() *cobra.Command {
 	cmd.Flags().StringVar(&ifExists, "if-exists", "", "behavior when a session with NAME already exists: error (default) or reuse")
 	cmd.Flags().StringVar(&owner, "owner", "", "optional owner identifier stored on the session record")
 	cmd.Flags().StringArrayVar(&labelFlags, "label", nil, "metadata label in KEY=VALUE form (may be repeated)")
+	cmd.Flags().StringArrayVarP(&portFlags, "port", "p", nil, "publish container port on host loopback (PORT or NAME:PORT; may be repeated)")
+	cmd.Flags().BoolVar(&pitchforkProxy, "pitchfork", false, "register published ports with local pitchfork reverse proxy")
+	cmd.Flags().StringVar(&profile, "profile", "", "permission profile to apply (built-ins: trusted, restricted, review; or configured [profiles.<name>])")
+	cmd.Flags().BoolVar(&offline, "offline", false, "disable container networking (forces --network none)")
 	cmd.Flags().BoolVarP(&detach, "detach", "d", false, "start container in the background without attaching a shell")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print session details as JSON (implies --detach unless a command is given)")
 	return cmd
@@ -366,11 +400,16 @@ type onRemoteArgsSpec struct {
 	BaseRef       string
 	MountPath     string
 	RuntimeFlag   string
+	IsolationFlag string
 	CopyEnv       bool
 	NoDeps        bool
 	IfExists      string
 	Owner         string
 	Labels        []string
+	Ports         []string
+	Pitchfork     bool
+	Profile       string
+	Offline       bool
 	Detach        bool
 	JSONOutput    bool
 	TrailingCmd   []string
@@ -399,6 +438,9 @@ func buildOnRemoteArgs(spec onRemoteArgsSpec) []string {
 	if spec.RuntimeFlag != "" {
 		args = append(args, "--runtime", spec.RuntimeFlag)
 	}
+	if spec.IsolationFlag != "" {
+		args = append(args, "--isolation", spec.IsolationFlag)
+	}
 	if spec.CopyEnv {
 		args = append(args, "--copy-env")
 	}
@@ -414,6 +456,18 @@ func buildOnRemoteArgs(spec onRemoteArgsSpec) []string {
 	for _, label := range spec.Labels {
 		args = append(args, "--label", label)
 	}
+	for _, port := range spec.Ports {
+		args = append(args, "--port", port)
+	}
+	if spec.Pitchfork {
+		args = append(args, "--pitchfork")
+	}
+	if strings.TrimSpace(spec.Profile) != "" {
+		args = append(args, "--profile", strings.TrimSpace(spec.Profile))
+	}
+	if spec.Offline {
+		args = append(args, "--offline")
+	}
 	if spec.Detach {
 		args = append(args, "--detach")
 	}
@@ -427,10 +481,60 @@ func buildOnRemoteArgs(spec onRemoteArgsSpec) []string {
 	return args
 }
 
-func (a *App) finishOnSession(
+func (a *App) inspectSessionPublishedPorts(
 	ctx context.Context,
+	cfg *Config,
 	rt containerRuntime,
 	session sessionRecord,
+	syncPitchfork bool,
+	explicitPitchfork bool,
+) []publishedPort {
+	if rt == nil || strings.TrimSpace(session.ContainerName) == "" {
+		return nil
+	}
+	live, err := rt.InspectPorts(ctx, session.ContainerName)
+	if err != nil {
+		a.verbosef("inspect ports for %s failed: %v", session.ContainerName, err)
+		return nil
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	var specs []portSpec
+	if cfg != nil {
+		if stateRoot, rootErr := cfg.StateRootPath(); rootErr == nil {
+			if loaded, loadErr := loadSessionPorts(sessionDirForRecord(stateRoot, session)); loadErr == nil {
+				specs = loaded
+			}
+		}
+	}
+	enriched := enrichPublishedPorts(live, specs)
+	if syncPitchfork {
+		return a.syncSessionPitchfork(ctx, cfg, session, enriched, explicitPitchfork)
+	}
+	return a.resolveSessionPitchforkURLs(ctx, cfg, session, enriched)
+}
+
+func (a *App) printPublishedPorts(ports []publishedPort) {
+	if len(ports) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(a.out, "Ports:")
+	for _, p := range ports {
+		label := fmt.Sprintf(":%d", p.ContainerPort)
+		if p.Name != "" {
+			label = fmt.Sprintf("%s (:%d)", p.Name, p.ContainerPort)
+		}
+		_, _ = fmt.Fprintf(a.out, "  %-20s -> %s:%d  %s\n", label, p.HostIP, p.HostPort, p.URL)
+	}
+}
+
+func (a *App) finishOnSession(
+	ctx context.Context,
+	cfg *Config,
+	rt containerRuntime,
+	session sessionRecord,
+	ports []publishedPort,
 	reused bool,
 	detach bool,
 	jsonOutput bool,
@@ -438,6 +542,8 @@ func (a *App) finishOnSession(
 ) error {
 	if jsonOutput {
 		if len(trailingCmd) > 0 {
+			stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+			defer stopRelay()
 			if err := rt.Exec(ctx, containerExecSpec{
 				ContainerName: session.ContainerName,
 				Workdir:       session.ContainerProjectPath,
@@ -446,7 +552,9 @@ func (a *App) finishOnSession(
 				return err
 			}
 		}
-		return json.NewEncoder(a.out).Encode(sessionToJSON(session, "local"))
+		out := sessionToJSON(session, "local")
+		out.Ports = ports
+		return json.NewEncoder(a.out).Encode(out)
 	}
 	if detach {
 		verb := "Created"
@@ -456,8 +564,12 @@ func (a *App) finishOnSession(
 		_, _ = fmt.Fprintf(a.out, "%s session %s (%s)\n", verb, session.ID, session.Runtime)
 		_, _ = fmt.Fprintf(a.out, "Workspace: %s\n", session.RepoPath)
 		_, _ = fmt.Fprintf(a.out, "Container path: %s\n", session.ContainerProjectPath)
+		a.printPublishedPorts(ports)
 		return nil
 	}
+
+	stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+	defer stopRelay()
 
 	execCmd := trailingCmd
 	if len(execCmd) == 0 {
@@ -506,10 +618,14 @@ func (a *App) reuseExistingSession(
 	if err != nil {
 		return err
 	}
-	return a.finishOnSession(ctx, rt, session, true, detach, jsonOutput, trailingCmd)
+	ports := a.inspectSessionPublishedPorts(ctx, cfg, rt, session, false, false)
+	return a.finishOnSession(ctx, cfg, rt, session, ports, true, detach, jsonOutput, trailingCmd)
 }
 
 func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOptions, detach bool, jsonOutput bool, trailingCmd []string) error {
+	if _, err := resolveProfile(cfg, opts.Profile); err != nil {
+		return err
+	}
 	stateRoot, err := cfg.StateRootPath()
 	if err != nil {
 		return err
@@ -534,12 +650,15 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	if err != nil {
 		return err
 	}
-	projectCfg, _, err := loadProjectConfig(target.SourcePath)
+	projectCfg, rawProjectCfg, _, err := loadProjectConfigWithRaw(target.SourcePath)
 	if err != nil {
 		return err
 	}
+	if err := enforceProjectConfigTrustIfNeeded(ctx, store, cfg, target.SourcePath, projectCfg, rawProjectCfg); err != nil {
+		return err
+	}
 
-	runtimeRequested, image, shell, _, _, _, _ := resolveEffectiveContainerSettings(cfg, projectCfg, opts.RuntimeOverride)
+	runtimeRequested, image, shell, _, _ := resolveEffectiveContainerSettings(cfg, projectCfg, opts.RuntimeOverride)
 	rt, err := a.resolveRuntime(ctx, runtimeRequested)
 	if err != nil {
 		return err
@@ -579,6 +698,23 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		return err
 	}
 
+	cfgPorts, portErr := projectCfg.effectivePorts()
+	if portErr != nil {
+		cleanupSessionArtifacts(ctx, session, sessionRoot)
+		unlockSessions()
+		return portErr
+	}
+	pfPorts, pfErr := discoverPitchforkPorts(collectSessionPitchforkSearchDirs(session)...)
+	if pfErr != nil {
+		a.verbosef("ignoring malformed pitchfork.toml during port discovery: %v", pfErr)
+	}
+	mergedPorts := mergePortSpecs(opts.Ports, cfgPorts, pfPorts)
+	if err := saveSessionPorts(sessionRoot, mergedPorts); err != nil {
+		cleanupSessionArtifacts(ctx, session, sessionRoot)
+		unlockSessions()
+		return err
+	}
+
 	if err := store.createSession(ctx, project, session); err != nil {
 		cleanupSessionArtifacts(ctx, session, sessionRoot)
 		unlockSessions()
@@ -596,6 +732,7 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	}
 
 	cleanupOnFailure := func(cause error) error {
+		a.unregisterSessionPitchfork(ctx, cfg, session)
 		_ = rt.Remove(ctx, session.ContainerName)
 		_ = store.deleteSession(ctx, session.ID)
 		unlockSession()
@@ -609,7 +746,7 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 
 	// Phase 1 (Host-first): Resolve dep targets and CoW-clone exact cache hits
 	// into the worktree before starting/mounting the container.
-	pendingDeps, err := a.prepareHostDepsForAttachedRepos(ctx, cfg, rt, session, session.AttachedRepos, opts.NoDeps)
+	pendingDeps, err := a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, store, rt, session, session.AttachedRepos, opts.NoDeps)
 	if err != nil {
 		return cleanupOnFailure(err)
 	}
@@ -625,22 +762,18 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 
 	// Phase 2 (Post-start): Build and capture remaining cold-miss / near-hit
 	// dependency targets inside the running container.
-	if err := a.completeContainerDepsForSession(ctx, rt, session, pendingDeps); err != nil {
+	if err := a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, session, pendingDeps); err != nil {
 		return cleanupOnFailure(err)
 	}
 
-	for _, initCmd := range projectCfg.effectiveInit() {
-		trimmed := strings.TrimSpace(initCmd)
-		if trimmed == "" {
-			continue
-		}
-		if err := rt.Exec(ctx, containerExecSpec{
-			ContainerName: session.ContainerName,
-			Workdir:       session.ContainerProjectPath,
-			Command:       []string{session.Shell, "-lc", trimmed},
-		}, nil, a.errOut, a.errOut); err != nil {
-			return cleanupOnFailure(fmt.Errorf("work.toml init command %q failed: %w", trimmed, err))
-		}
+	if err := a.runOnCreateHooks(ctx, cfg, store, rt, session, projectCfg); err != nil {
+		return cleanupOnFailure(err)
+	}
+	if err := a.runOnAttachHooks(ctx, cfg, store, rt, session, session.AttachedRepos); err != nil {
+		return cleanupOnFailure(err)
+	}
+	if err := a.runOnStartHooks(ctx, cfg, store, rt, session, projectCfg); err != nil {
+		return cleanupOnFailure(err)
 	}
 
 	session.Status = sessionStatusRunning
@@ -649,14 +782,15 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		unlockSession()
 		return err
 	}
+	ports := a.inspectSessionPublishedPorts(ctx, cfg, rt, session, true, opts.Pitchfork)
 	unlockSession()
 
-	return a.finishOnSession(ctx, rt, session, false, detach, jsonOutput, trailingCmd)
+	return a.finishOnSession(ctx, cfg, rt, session, ports, false, detach, jsonOutput, trailingCmd)
 }
 
 func cleanupSessionArtifacts(ctx context.Context, session sessionRecord, sessionRoot string) {
 	for _, repo := range session.AttachedRepos {
-		_ = removeLinkedWorktree(ctx, repo.SourcePath, repo.WorktreePath)
+		_ = removeAttachedRepo(ctx, session, repo)
 	}
 	if sessionRoot != "" {
 		_ = removeAllWithRetry(sessionRoot)
@@ -746,6 +880,9 @@ func (a *App) newAttachCommand() *cobra.Command {
 			if err := store.updateSessionAttachedRepos(cmd.Context(), session.ID, session.AttachedRepos, session.UpdatedAt); err != nil {
 				return err
 			}
+			if _, err := writeSessionManifest(stateRoot, session); err != nil {
+				return err
+			}
 
 			if len(newlyAttached) > 0 {
 				var attachRT containerRuntime
@@ -758,14 +895,16 @@ func (a *App) newAttachCommand() *cobra.Command {
 				// or before refreshing mounts).
 				var pendingDeps []pendingDepTarget
 				if !effectiveNoDeps && cfg.DepsAutoEnabled() {
-					pendingDeps, err = a.prepareHostDepsForAttachedRepos(cmd.Context(), cfg, attachRT, session, newlyAttached, effectiveNoDeps)
+					pendingDeps, err = a.prepareHostDepsForAttachedReposWithStore(cmd.Context(), cfg, store, attachRT, session, newlyAttached, effectiveNoDeps)
 					if err != nil {
 						return err
 					}
 				}
 
+				var recreated bool
 				if !noRestart {
-					if err := a.refreshRunningContainerMountsIfNeeded(cmd.Context(), cfg, &session, newlyAttached); err != nil {
+					recreated, err = a.refreshRunningContainerMountsIfNeeded(cmd.Context(), cfg, &session, newlyAttached)
+					if err != nil {
 						return err
 					}
 				}
@@ -773,8 +912,25 @@ func (a *App) newAttachCommand() *cobra.Command {
 				// Phase 2 (Post-start): Build and capture remaining cold-miss / near-hit
 				// targets inside the running container when available.
 				if len(pendingDeps) > 0 && attachRT != nil {
-					if err := a.completeContainerDepsForSession(cmd.Context(), attachRT, session, pendingDeps); err != nil {
+					if err := a.completeContainerDepsForSessionWithStore(cmd.Context(), cfg, store, attachRT, session, pendingDeps); err != nil {
 						return err
+					}
+				}
+
+				if attachRT != nil {
+					if state, stateErr := attachRT.InspectState(cmd.Context(), session.ContainerName); stateErr == nil && state == containerStateRunning {
+						if err := a.runOnAttachHooks(cmd.Context(), cfg, store, attachRT, session, newlyAttached); err != nil {
+							return err
+						}
+						if recreated && strings.TrimSpace(session.SourcePath) != "" {
+							projectCfg, _, cfgErr := loadProjectConfig(session.SourcePath)
+							if cfgErr != nil {
+								return cfgErr
+							}
+							if err := a.runOnStartHooks(cmd.Context(), cfg, store, attachRT, session, projectCfg); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}
@@ -803,21 +959,21 @@ func (a *App) newAttachCommand() *cobra.Command {
 	return cmd
 }
 
-func (a *App) refreshRunningContainerMountsIfNeeded(ctx context.Context, cfg *Config, session *sessionRecord, newlyAttached []attachedRepo) error {
+func (a *App) refreshRunningContainerMountsIfNeeded(ctx context.Context, cfg *Config, session *sessionRecord, newlyAttached []attachedRepo) (bool, error) {
 	rt, err := a.resolveSessionRuntime(ctx, cfg, *session, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if availErr := rt.Available(ctx); availErr != nil {
 		a.verbosef("runtime %s unavailable during attach refresh: %v", rt.Name(), availErr)
-		return nil
+		return false, nil
 	}
 	state, err := rt.InspectState(ctx, session.ContainerName)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if state == containerStateMissing {
-		return nil
+		return false, nil
 	}
 
 	// Zero-restart fast path: if every newly attached repo's .git common dir is already
@@ -836,26 +992,27 @@ func (a *App) refreshRunningContainerMountsIfNeeded(ctx context.Context, cfg *Co
 	}
 	if !needsRecreate {
 		a.verbosef("all newly attached .git directories are already mounted in %s; skipping container restart", session.ContainerName)
-		return nil
+		return false, nil
 	}
 
 	projectCfg, _, err := loadProjectConfig(session.SourcePath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	hostHome, _ := os.UserHomeDir()
 	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, *session, hostHome)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := rt.Remove(ctx, session.ContainerName); err != nil {
-		return err
+		return false, err
 	}
 	if err := rt.StartContainer(ctx, spec); err != nil {
-		return err
+		return false, err
 	}
 	session.Status = sessionStatusRunning
-	return nil
+	_ = a.inspectSessionPublishedPorts(ctx, cfg, rt, *session, true, false)
+	return true, nil
 }
 
 func (a *App) newResumeCommand() *cobra.Command {
@@ -917,6 +1074,9 @@ func (a *App) newResumeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+
+			stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+			defer stopRelay()
 
 			execCmd := trailingCmd
 			if len(execCmd) == 0 {
@@ -995,6 +1155,7 @@ func (a *App) newStopCommand() *cobra.Command {
 			if err := rt.StopContainer(cmd.Context(), session.ContainerName); err != nil {
 				return err
 			}
+			a.unregisterSessionPitchfork(cmd.Context(), cfg, session)
 			session.Status = sessionStatusStopped
 			session.UpdatedAt = time.Now()
 			if err := store.updateSessionStatus(cmd.Context(), session.ID, session.Status, session.UpdatedAt); err != nil {
@@ -1088,6 +1249,9 @@ func (a *App) newExecCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+
+			stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+			defer stopRelay()
 
 			targetDir := session.ContainerProjectPath
 			if strings.TrimSpace(workdir) != "" {
@@ -1324,12 +1488,13 @@ func (a *App) newRemoveCommand() *cobra.Command {
 			if err := a.removeSessionContainer(cmd.Context(), cfg, session, runtimeFlag, force); err != nil {
 				return err
 			}
+			a.unregisterSessionPitchfork(cmd.Context(), cfg, session)
 
 			for _, repo := range session.AttachedRepos {
-				if err := removeLinkedWorktree(cmd.Context(), repo.SourcePath, repo.WorktreePath); err != nil && !force {
+				if err := removeAttachedRepo(cmd.Context(), session, repo); err != nil && !force {
 					return fmt.Errorf("remove worktree %s: %w", repo.WorktreePath, err)
 				}
-				if deleteBranch {
+				if deleteBranch && !isPrivateIsolationSession(session) {
 					if err := deleteLocalGitBranch(cmd.Context(), repo.SourcePath, repo.Branch, force); err != nil && !force {
 						return fmt.Errorf("delete branch %s in %s: %w", repo.Branch, repo.SourcePath, err)
 					}
@@ -1432,8 +1597,9 @@ func (a *App) newPruneCommand() *cobra.Command {
 				}
 				if !dryRun {
 					_ = a.removeSessionContainer(cmd.Context(), cfg, session, "", true)
+					a.unregisterSessionPitchfork(cmd.Context(), cfg, session)
 					for _, repo := range session.AttachedRepos {
-						_ = removeLinkedWorktree(cmd.Context(), repo.SourcePath, repo.WorktreePath)
+						_ = removeAttachedRepo(cmd.Context(), session, repo)
 					}
 					sessionDir := sessionDirForRecord(stateRoot, session)
 					_ = removeAllWithRetry(sessionDir)
@@ -1528,21 +1694,42 @@ func (a *App) ensureSessionContainerRunning(ctx context.Context, cfg *Config, st
 	if err != nil {
 		return nil, err
 	}
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return nil, err
+	}
+
+	var started bool
+	var projectCfg ProjectConfig
+	var projectCfgLoaded bool
 	switch state {
 	case containerStateRunning:
 		// Ready.
 	case containerStateStopped:
+		session.UpdatedAt = time.Now()
+		if _, err := writeSessionManifest(stateRoot, *session); err != nil {
+			return nil, err
+		}
 		if err := rt.EnsureStarted(ctx, session.ContainerName); err != nil {
 			return nil, err
 		}
+		started = true
 	default:
-		projectCfg, _, err := loadProjectConfig(session.SourcePath)
-		if err != nil {
-			return nil, err
+		var rawProjectCfg []byte
+		if strings.TrimSpace(session.SourcePath) != "" {
+			projectCfg, rawProjectCfg, _, err = loadProjectConfigWithRaw(session.SourcePath)
+			if err != nil {
+				return nil, err
+			}
+			projectCfgLoaded = true
+			if err := enforceProjectConfigTrustIfNeeded(ctx, store, cfg, session.SourcePath, projectCfg, rawProjectCfg); err != nil {
+				return nil, err
+			}
 		}
 		if err := a.ensureImageReady(ctx, rt, cfg, session.Image, session.SourcePath, projectCfg, buildOut); err != nil {
 			return nil, err
 		}
+		session.UpdatedAt = time.Now()
 		hostHome, _ := os.UserHomeDir()
 		spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, *session, hostHome)
 		if err != nil {
@@ -1551,12 +1738,27 @@ func (a *App) ensureSessionContainerRunning(ctx context.Context, cfg *Config, st
 		if err := rt.StartContainer(ctx, spec); err != nil {
 			return nil, err
 		}
+		started = true
 	}
+
+	if started {
+		if !projectCfgLoaded && strings.TrimSpace(session.SourcePath) != "" {
+			projectCfg, _, err = loadProjectConfig(session.SourcePath)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := a.runOnStartHooks(ctx, cfg, store, rt, *session, projectCfg); err != nil {
+			return nil, err
+		}
+	}
+
 	session.Status = sessionStatusRunning
 	session.UpdatedAt = time.Now()
 	if err := store.updateSessionStatus(ctx, session.ID, session.Status, session.UpdatedAt); err != nil {
 		return nil, err
 	}
+	_ = a.inspectSessionPublishedPorts(ctx, cfg, rt, *session, true, false)
 	return rt, nil
 }
 

@@ -38,11 +38,16 @@ type sessionCreateOptions struct {
 	BaseRef            string
 	MountPath          string
 	RuntimeOverride    string
+	IsolationOverride  string
 	CopyEnv            bool
 	NoDeps             bool
 	IfExists           string
 	Owner              string
 	Labels             map[string]string
+	Ports              []portSpec
+	Pitchfork          bool
+	Profile            string
+	Offline            bool
 }
 
 func detectWorkspaceTarget(ctx context.Context, targetDir string, forceWorkspaceRoot bool) (workspaceTarget, error) {
@@ -112,7 +117,7 @@ func resolveContainerHome(cfg *Config, projectCfg ProjectConfig) string {
 	return cfg.Container.EffectiveHome()
 }
 
-func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, runtimeOverride string) (runtimeName, image, shell string, sshEnabled, readOnlyRoot bool, cpus int, memory string) {
+func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, runtimeOverride string) (runtimeName, image, shell string, cpus int, memory string) {
 	runtimeName = cfg.Container.EffectiveRuntime()
 	if strings.TrimSpace(projectCfg.Container.Runtime) != "" {
 		runtimeName = strings.TrimSpace(projectCfg.Container.Runtime)
@@ -131,18 +136,6 @@ func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, ru
 		shell = strings.TrimSpace(projectCfg.Container.Shell)
 	}
 
-	sshEnabled = cfg.Container.SSH
-	if projectCfg.Container.SSH != nil {
-		sshEnabled = *projectCfg.Container.SSH
-	}
-
-	// Repo work.toml may only tighten read_only_root (false -> true), never weaken
-	// a host-level read_only_root = true policy.
-	readOnlyRoot = cfg.Container.ReadOnlyRoot
-	if projectCfg.Container.ReadOnlyRoot != nil && *projectCfg.Container.ReadOnlyRoot {
-		readOnlyRoot = true
-	}
-
 	cpus = cfg.Container.CPUs
 	if projectCfg.Container.CPUs > 0 {
 		cpus = projectCfg.Container.CPUs
@@ -153,7 +146,24 @@ func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, ru
 		memory = strings.TrimSpace(projectCfg.Container.Memory)
 	}
 
-	return runtimeName, image, shell, sshEnabled, readOnlyRoot, cpus, memory
+	return runtimeName, image, shell, cpus, memory
+}
+
+func resolveEffectiveSSH(cfg *Config, projectCfg ProjectConfig, profile resolvedProfile) bool {
+	if profile.SSHExplicit {
+		if !profile.SSH {
+			return false
+		}
+		if projectCfg.Container.SSH != nil && !*projectCfg.Container.SSH {
+			return false
+		}
+		return true
+	}
+	sshEnabled := cfg != nil && cfg.Container.SSH
+	if projectCfg.Container.SSH != nil {
+		sshEnabled = *projectCfg.Container.SSH
+	}
+	return sshEnabled
 }
 
 func materializeSessionWorkspace(
@@ -184,6 +194,11 @@ func materializeSessionWorkspace(
 	if branch == "" {
 		branch = defaultWorkBranch(opts.Name, id)
 	}
+	profile, err := resolveProfile(cfg, opts.Profile)
+	if err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+	isolationMode := resolveEffectiveIsolationModeWithProfile(cfg, profile, projectCfg, opts.IsolationOverride)
 
 	sessionRoot, workspacePath, homePath, logsPath, err := createSessionDirectories(stateRoot, target.Key, id)
 	if err != nil {
@@ -192,15 +207,16 @@ func materializeSessionWorkspace(
 
 	var attached []attachedRepo
 	cleanupWorktrees := func(cause error) (sessionRecord, projectRecord, string, error) {
+		cleanupSession := sessionRecord{IsolationMode: isolationMode}
 		for _, repo := range attached {
-			_ = removeLinkedWorktree(ctx, repo.SourcePath, repo.WorktreePath)
+			_ = removeAttachedRepo(ctx, cleanupSession, repo)
 		}
 		return sessionRecord{}, projectRecord{}, "", removeSessionRootOnError(sessionRoot, cause)
 	}
 
 	switch target.Mode {
 	case workspaceModeWorktree:
-		repo, wtErr := createLinkedWorktree(ctx, target.Name, target.SourcePath, workspacePath, branch, opts.BaseRef)
+		repo, wtErr := materializeAttachedRepo(ctx, isolationMode, target.Name, target.SourcePath, workspacePath, branch, opts.BaseRef)
 		if wtErr != nil {
 			return cleanupWorktrees(wtErr)
 		}
@@ -226,7 +242,7 @@ func materializeSessionWorkspace(
 		for _, relRepo := range reposToAttach {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
 			destRepo := filepath.Join(workspacePath, filepath.FromSlash(relRepo))
-			repo, wtErr := createLinkedWorktree(ctx, relRepo, sourceRepo, destRepo, branch, opts.BaseRef)
+			repo, wtErr := materializeAttachedRepo(ctx, isolationMode, relRepo, sourceRepo, destRepo, branch, opts.BaseRef)
 			if wtErr != nil {
 				return cleanupWorktrees(wtErr)
 			}
@@ -273,6 +289,7 @@ func materializeSessionWorkspace(
 		ContainerName:        "work-" + id,
 		Runtime:              rtName,
 		WorkspaceMode:        target.Mode,
+		IsolationMode:        isolationMode,
 		AttachedRepos:        attached,
 		Image:                image,
 		Shell:                shell,
@@ -280,6 +297,8 @@ func materializeSessionWorkspace(
 		BaseCommit:           baseCommit,
 		Owner:                strings.TrimSpace(opts.Owner),
 		Labels:               maps.Clone(opts.Labels),
+		Profile:              strings.TrimSpace(opts.Profile),
+		Offline:              opts.Offline,
 		Status:               sessionStatusStarting,
 		CreatedAt:            now,
 		UpdatedAt:            now,
@@ -382,12 +401,12 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 		}
 		sourceRepo := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
 		destRepo := filepath.Join(session.RepoPath, filepath.FromSlash(relRepo))
-		repo, err := createLinkedWorktree(ctx, relRepo, sourceRepo, destRepo, branch, "")
+		repo, err := materializeAttachedRepo(ctx, effectiveSessionIsolationMode(*session), relRepo, sourceRepo, destRepo, branch, "")
 		if err != nil {
 			return newlyAttached, err
 		}
 		if err := copyIgnoredFiles(sourceRepo, repo.WorktreePath, copyEnv, nil); err != nil {
-			_ = removeLinkedWorktree(ctx, repo.SourcePath, repo.WorktreePath)
+			_ = removeAttachedRepo(ctx, *session, repo)
 			return newlyAttached, err
 		}
 		session.AttachedRepos = append(session.AttachedRepos, repo)
@@ -977,9 +996,12 @@ func collectWorkspaceGitDirs(ctx context.Context, session sessionRecord, rtName 
 		safeDirs = append(safeDirs, trimmed)
 	}
 
+	privateIsolation := isPrivateIsolationSession(session)
 	addSafeDir(session.ContainerProjectPath)
 	for _, repo := range session.AttachedRepos {
-		addGitDir(repo.GitDir)
+		if !privateIsolation {
+			addGitDir(repo.GitDir)
+		}
 		addSafeDir(containerRepoWorkdir(session, repo))
 	}
 
@@ -990,7 +1012,7 @@ func collectWorkspaceGitDirs(ctx context.Context, session sessionRecord, rtName 
 		if discovered, err := discoverChildGitRepos(session.SourcePath); err == nil {
 			for _, relRepo := range discovered {
 				addSafeDir(path.Join(session.ContainerProjectPath, relRepo))
-				if rtName == runtimeDocker {
+				if rtName == runtimeDocker && !privateIsolation {
 					repoPath := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
 					if commonDir, err := gitCommonDir(ctx, repoPath); err == nil {
 						addGitDir(commonDir)
@@ -1013,7 +1035,37 @@ func buildContainerStartSpec(
 	session sessionRecord,
 	hostHome string,
 ) (containerStartSpec, error) {
-	rtName, _, _, sshEnabled, readOnlyRoot, cpus, memory := resolveEffectiveContainerSettings(cfg, projectCfg, session.Runtime)
+	rtName, _, effectiveShell, cpus, memory := resolveEffectiveContainerSettings(cfg, projectCfg, session.Runtime)
+
+	profile, err := resolveProfile(cfg, session.Profile)
+	if err != nil {
+		return containerStartSpec{}, err
+	}
+
+	sshEnabled := resolveEffectiveSSH(cfg, projectCfg, profile)
+
+	readOnlyRoot := cfg.Container.ReadOnlyRoot
+	if profile.ReadOnlyRoot != nil {
+		readOnlyRoot = *profile.ReadOnlyRoot
+	}
+	if projectCfg.Container.ReadOnlyRoot != nil && *projectCfg.Container.ReadOnlyRoot {
+		readOnlyRoot = true
+	}
+
+	networkMode := profile.Network
+	if session.Offline {
+		networkMode = networkNone
+	}
+
+	pidsLimit := cfg.Container.PidsLimit
+	if profile.PidsLimit > 0 {
+		pidsLimit = profile.PidsLimit
+	}
+	if pidsLimit <= 0 {
+		pidsLimit = defaultPidsLimit
+	}
+
+	readOnlyWorkspace := profile.ReadOnlyWorkspace
 
 	containerHome := session.ContainerHome
 	if containerHome == "" {
@@ -1025,18 +1077,19 @@ func buildContainerStartSpec(
 	}
 
 	mounts := []mountSpec{
-		{Source: session.RepoPath, Target: session.ContainerProjectPath},
+		{Source: session.RepoPath, Target: session.ContainerProjectPath, ReadOnly: readOnlyWorkspace},
 		{Source: session.HomePath, Target: containerHome},
 	}
 
 	gitDirs, safeDirs := collectWorkspaceGitDirs(ctx, session, rtName)
 	for _, gitDir := range gitDirs {
 		mounts = append(mounts, mountSpec{
-			Source: gitDir,
-			Target: gitDir,
+			Source:   gitDir,
+			Target:   gitDir,
+			ReadOnly: readOnlyWorkspace,
 		})
 		// Protect host Git hooks and repo config from in-container modification.
-		if rtName == runtimeDocker {
+		if rtName == runtimeDocker && !readOnlyWorkspace {
 			hooksDir := filepath.Join(gitDir, "hooks")
 			if info, err := os.Stat(hooksDir); err == nil && info.IsDir() {
 				mounts = append(mounts, mountSpec{
@@ -1057,7 +1110,7 @@ func buildContainerStartSpec(
 	}
 
 	homeMounts, gitOverrides, err := prepareSessionHomeAndMounts(
-		cfg.Tools,
+		profile.Tools,
 		session.HomePath,
 		containerHome,
 		session.ContainerProjectPath,
@@ -1080,6 +1133,41 @@ func buildContainerStartSpec(
 	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, stateRoot, runtime.GOOS)
 	mounts = append(mounts, cacheMounts...)
 
+	if strings.TrimSpace(stateRoot) != "" && strings.TrimSpace(session.ProjectKey) != "" && strings.TrimSpace(session.ID) != "" {
+		manifestDir, err := writeSessionManifest(stateRoot, session)
+		if err != nil {
+			return containerStartSpec{}, err
+		}
+		mounts = append(mounts, mountSpec{
+			Source:   manifestDir,
+			Target:   containerManifestMountDir,
+			ReadOnly: true,
+		})
+	}
+
+	sessionDir := sessionDirForRecord(stateRoot, session)
+	if strings.TrimSpace(session.Shell) != "" {
+		effectiveShell = session.Shell
+	}
+	identityMounts, err := prepareLinuxIdentityMounts(
+		runtime.GOOS,
+		rtName,
+		os.Getuid(),
+		os.Getgid(),
+		sessionDir,
+		containerHome,
+		effectiveShell,
+	)
+	if err != nil {
+		return containerStartSpec{}, err
+	}
+	mounts = append(mounts, identityMounts...)
+
+	sshRelayDir, err := prepareLinuxSSHRelayDir(runtime.GOOS, rtName, sshEnabled, sessionDir)
+	if err != nil {
+		return containerStartSpec{}, err
+	}
+
 	env := []string{
 		"HOME=" + containerHome,
 		"MISE_DATA_DIR=" + containerMiseDataDir,
@@ -1091,7 +1179,11 @@ func buildContainerStartSpec(
 	env = append(env, formatGitConfigEnv(gitOverrides)...)
 	env = append(env, cacheEnv...)
 
-	allowedEnv, _ := projectCfg.effectiveEnvPassthrough(cfg.Container.EnvPassthrough)
+	baseEnvPassthrough := cfg.Container.EnvPassthrough
+	if profile.EnvPassthrough != nil {
+		baseEnvPassthrough = profile.EnvPassthrough
+	}
+	allowedEnv, _ := projectCfg.effectiveEnvPassthrough(baseEnvPassthrough)
 	for _, key := range allowedEnv {
 		if val, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+val)
@@ -1103,6 +1195,22 @@ func buildContainerStartSpec(
 		tmpfs = []string{"/tmp", "/var/tmp"}
 	}
 
+	var ports []portSpec
+	if strings.TrimSpace(stateRoot) != "" && strings.TrimSpace(session.ProjectKey) != "" && strings.TrimSpace(session.ID) != "" {
+		loadedPorts, loadErr := loadSessionPorts(sessionDirForRecord(stateRoot, session))
+		if loadErr != nil {
+			return containerStartSpec{}, loadErr
+		}
+		ports = loadedPorts
+	}
+	if len(ports) == 0 {
+		cfgPorts, portErr := projectCfg.effectivePorts()
+		if portErr != nil {
+			return containerStartSpec{}, portErr
+		}
+		ports = cfgPorts
+	}
+
 	return containerStartSpec{
 		Name:         session.ContainerName,
 		Image:        session.Image,
@@ -1111,9 +1219,13 @@ func buildContainerStartSpec(
 		Home:         containerHome,
 		ReadOnlyRoot: readOnlyRoot,
 		SSH:          sshEnabled,
+		SSHRelayDir:  sshRelayDir,
+		Network:      networkMode,
+		PidsLimit:    pidsLimit,
 		CPUs:         cpus,
 		Memory:       memory,
 		Mounts:       mounts,
+		Ports:        ports,
 		Tmpfs:        tmpfs,
 		Env:          env,
 		Command:      []string{"sleep", "infinity"},

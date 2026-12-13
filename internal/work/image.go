@@ -17,8 +17,9 @@ var embeddedDefaultContainerfile []byte
 
 func (a *App) newImageCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "image",
-		Short: "Manage work container images",
+		Use:     "image",
+		Short:   "Manage work container images",
+		Example: "  work image build\n  work image build --tag work-base:debian13-mise --host linux-box",
 	}
 	cmd.AddCommand(a.newImageBuildCommand())
 	return cmd
@@ -34,10 +35,11 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 	var noMiseBake bool
 
 	cmd := &cobra.Command{
-		Use:   "build",
-		Short: "Build a work base container image",
-		Long:  "Build the embedded debian13-mise.Containerfile (or a custom Containerfile) with optional baked Mise tooling from config.toml or --mise-config.",
-		Args:  cobra.NoArgs,
+		Use:     "build",
+		Short:   "Build a work base container image",
+		Long:    "Build the embedded debian13-mise.Containerfile (or a custom Containerfile) with optional baked Mise tooling from config.toml or --mise-config.",
+		Example: "  work image build\n  work image build --tag work-base:custom --file ./Containerfile",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var loadedCfg *Config
 			if cfg, err := LoadConfig(a.configPath); err == nil && cfg.Exists {
@@ -92,7 +94,7 @@ func (a *App) newImageBuildCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&tag, "tag", "t", defaultBuiltImage, "image tag to build")
 	cmd.Flags().StringVarP(&file, "file", "f", "", "path to a custom Containerfile (defaults to embedded debian13-mise.Containerfile)")
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().StringVar(&miseConfig, "mise-config", "", "path to a host mise config.toml to bake into the image")
 	cmd.Flags().StringSliceVar(&miseExclude, "mise-exclude", nil, "comma-separated mise tool names to exclude when baking")
 	cmd.Flags().BoolVar(&noMiseBake, "no-mise-bake", false, "skip baking tools from container.mise_config")

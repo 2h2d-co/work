@@ -27,6 +27,9 @@ func TestDockerRunArgsMacOSAndLinux(t *testing.T) {
 	macArgs := dockerRunArgs(spec, "darwin", "/ignored/on/darwin.sock")
 	wantMac := []string{
 		"run", "-d", "--init", "--name", "work-test-1",
+		"--security-opt", "no-new-privileges",
+		"--cap-drop=ALL",
+		"--pids-limit", "4096",
 		"--read-only",
 		"--tmpfs", "/tmp",
 		"--tmpfs", "/var/tmp",

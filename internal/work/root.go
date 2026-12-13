@@ -14,15 +14,17 @@ type remoteRunnerFunc func(ctx context.Context, host string, allocateTTY bool, a
 
 // App holds process-wide CLI settings shared by work commands.
 type App struct {
-	configPath     string
-	verbose        bool
-	debug          bool
-	version        string
-	stdin          io.Reader
-	out            io.Writer
-	errOut         io.Writer
-	runtimeFactory func(name string) (containerRuntime, error)
-	remoteRunner   remoteRunnerFunc
+	configPath      string
+	verbose         bool
+	debug           bool
+	version         string
+	stdin           io.Reader
+	out             io.Writer
+	errOut          io.Writer
+	runtimeFactory  func(name string) (containerRuntime, error)
+	remoteRunner    remoteRunnerFunc
+	hookTrustCheck  hookTrustFunc
+	pitchforkRunner pitchforkRunnerFunc
 }
 
 // NewRootCommand builds the root work command tree.
@@ -40,6 +42,18 @@ func newRootCommand(version string, out io.Writer, errOut io.Writer) *cobra.Comm
 	return app.buildRootCommand()
 }
 
+const (
+	commandGroupSessions  = "sessions"
+	commandGroupWorkspace = "workspace"
+	commandGroupSecurity  = "security"
+	commandGroupSetup     = "setup"
+)
+
+func addGroupedCommand(root *cobra.Command, groupID string, cmd *cobra.Command) {
+	cmd.GroupID = groupID
+	root.AddCommand(cmd)
+}
+
 func (a *App) buildRootCommand() *cobra.Command {
 	if a.stdin == nil {
 		a.stdin = os.Stdin
@@ -48,7 +62,7 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "work",
 		Short:         "Run coding-agent work inside isolated containers",
-		Long:          "work creates isolated container sessions with lazy Git worktrees, canonical container paths, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
+		Long:          "work creates isolated container sessions with lazy Git worktrees or private CoW-cloned repositories, canonical container paths, copy-on-write dependency caching and snapshots, permission profiles, loopback port publishing, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
 		Version:       a.version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -59,20 +73,40 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "print diagnostics to stderr")
 	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
 
-	root.AddCommand(a.newInitCommand())
-	root.AddCommand(a.newOnCommand())
-	root.AddCommand(a.newAttachCommand())
-	root.AddCommand(a.newResumeCommand())
-	root.AddCommand(a.newStopCommand())
-	root.AddCommand(a.newExecCommand())
-	root.AddCommand(a.newListCommand())
-	root.AddCommand(a.newStatusCommand())
-	root.AddCommand(a.newDiffCommand())
-	root.AddCommand(a.newPathCommand())
-	root.AddCommand(a.newRemoveCommand())
-	root.AddCommand(a.newPruneCommand())
-	root.AddCommand(a.newImageCommand())
-	root.AddCommand(a.newDoctorCommand())
+	root.AddGroup(
+		&cobra.Group{ID: commandGroupSessions, Title: "Session Lifecycle:"},
+		&cobra.Group{ID: commandGroupWorkspace, Title: "Workspace & Git:"},
+		&cobra.Group{ID: commandGroupSecurity, Title: "Security & Trust:"},
+		&cobra.Group{ID: commandGroupSetup, Title: "Setup & Diagnostics:"},
+	)
+
+	// Session Lifecycle
+	addGroupedCommand(root, commandGroupSessions, a.newOnCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newResumeCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newExecCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newStopCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newListCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newStatusCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newPathCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newRemoveCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newPruneCommand())
+
+	// Workspace & Git
+	addGroupedCommand(root, commandGroupWorkspace, a.newAttachCommand())
+	addGroupedCommand(root, commandGroupWorkspace, a.newDiffCommand())
+	addGroupedCommand(root, commandGroupWorkspace, a.newFetchCommand())
+	addGroupedCommand(root, commandGroupWorkspace, a.newSnapshotCommand())
+
+	// Security & Trust
+	addGroupedCommand(root, commandGroupSecurity, a.newTrustCommand())
+	addGroupedCommand(root, commandGroupSecurity, a.newUntrustCommand())
+
+	// Setup & Diagnostics
+	addGroupedCommand(root, commandGroupSetup, a.newInitCommand())
+	addGroupedCommand(root, commandGroupSetup, a.newImageCommand())
+	addGroupedCommand(root, commandGroupSetup, a.newDoctorCommand())
+
+	// Additional commands
 	root.AddCommand(newCompletionCommand(root))
 	root.AddCommand(a.newManCommand(root))
 

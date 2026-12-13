@@ -15,7 +15,7 @@ import (
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
 )
 
-const stateDBVersion = 3
+const stateDBVersion = 4
 
 const (
 	workspaceModeWorktree  = "worktree"
@@ -61,6 +61,7 @@ type sessionRecord struct {
 	ContainerName        string
 	Runtime              string
 	WorkspaceMode        string
+	IsolationMode        string
 	AttachedRepos        []attachedRepo
 	Image                string
 	Shell                string
@@ -68,6 +69,8 @@ type sessionRecord struct {
 	BaseCommit           string
 	Owner                string
 	Labels               map[string]string
+	Profile              string
+	Offline              bool
 	Status               string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
@@ -210,6 +213,7 @@ func migrateStateDB(db *sql.DB) error {
 	container_name TEXT NOT NULL UNIQUE,
 	runtime TEXT NOT NULL DEFAULT '',
 	workspace_mode TEXT NOT NULL DEFAULT 'worktree',
+	isolation_mode TEXT NOT NULL DEFAULT 'worktree',
 	attached_repos_json TEXT NOT NULL DEFAULT '[]',
 	image TEXT NOT NULL,
 	shell TEXT NOT NULL,
@@ -217,6 +221,8 @@ func migrateStateDB(db *sql.DB) error {
 	base_commit TEXT NOT NULL DEFAULT '',
 	owner TEXT NOT NULL DEFAULT '',
 	labels_json TEXT NOT NULL DEFAULT '{}',
+	profile TEXT NOT NULL DEFAULT '',
+	offline INTEGER NOT NULL DEFAULT 0,
 	status TEXT NOT NULL,
 	created_at_unix INTEGER NOT NULL,
 	updated_at_unix INTEGER NOT NULL,
@@ -236,12 +242,15 @@ func migrateStateDB(db *sql.DB) error {
 			`CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_key, updated_at_unix DESC)`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS sessions_name_unique_idx ON sessions(name)`,
 			`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
-			`PRAGMA user_version = 3`,
+			`PRAGMA user_version = 4`,
 		}
 		for _, statement := range statements {
 			if _, err := tx.Exec(statement); err != nil {
 				return err
 			}
+		}
+		if err := ensureV040SchemaInTx(tx); err != nil {
+			return err
 		}
 		return tx.Commit()
 	}
@@ -290,7 +299,72 @@ func migrateStateDB(db *sql.DB) error {
 		}
 	}
 
+	if err := ensureV040SchemaInTx(tx); err != nil {
+		return err
+	}
+	if version < stateDBVersion {
+		if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit()
+}
+
+func ensureV040SchemaInTx(tx *sql.Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS trusted_configs (
+	path TEXT PRIMARY KEY,
+	sha256 TEXT NOT NULL,
+	trusted_at TEXT NOT NULL
+)`); err != nil {
+		return err
+	}
+	cols, err := tableColumnsInTx(tx, "sessions")
+	if err != nil {
+		return err
+	}
+	if _, ok := cols["isolation_mode"]; !ok {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN isolation_mode TEXT NOT NULL DEFAULT 'worktree'`); err != nil {
+			return err
+		}
+	}
+	if _, ok := cols["profile"]; !ok {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, ok := cols["offline"]; !ok {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN offline INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tableColumnsInTx(tx *sql.Tx, table string) (map[string]struct{}, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	cols := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name string
+		var colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
 }
 
 type duplicateSessionRow struct {
@@ -358,6 +432,9 @@ func (s *stateStore) createSession(ctx context.Context, project projectRecord, s
 	if session.WorkspaceMode == "" {
 		session.WorkspaceMode = workspaceModeWorktree
 	}
+	if session.IsolationMode == "" {
+		session.IsolationMode = isolationWorktree
+	}
 	if session.SourcePath == "" {
 		session.SourcePath = project.SourcePath
 	}
@@ -385,19 +462,26 @@ ON CONFLICT(project_key) DO UPDATE SET
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(
 	id, project_key, source_path, name, repo_path, home_path, logs_path,
 	container_project_path, container_home, container_name, runtime,
-	workspace_mode, attached_repos_json, image, shell, branch, base_commit,
-	owner, labels_json, status, created_at_unix, updated_at_unix
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	workspace_mode, isolation_mode, attached_repos_json, image, shell, branch, base_commit,
+	owner, labels_json, profile, offline, status, created_at_unix, updated_at_unix
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, project.Key, session.SourcePath, session.Name, session.RepoPath, session.HomePath, session.LogsPath,
 		session.ContainerProjectPath, session.ContainerHome, session.ContainerName, session.Runtime,
-		session.WorkspaceMode, attachedJSON, session.Image, session.Shell, session.Branch, session.BaseCommit,
-		session.Owner, labelsJSON, session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
+		session.WorkspaceMode, session.IsolationMode, attachedJSON, session.Image, session.Shell, session.Branch, session.BaseCommit,
+		session.Owner, labelsJSON, strings.TrimSpace(session.Profile), boolToSQLiteInt(session.Offline), session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.status, s.created_at_unix, s.updated_at_unix`
+func boolToSQLiteInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, COALESCE(NULLIF(s.isolation_mode, ''), 'worktree'), s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.profile, s.offline, s.status, s.created_at_unix, s.updated_at_unix`
 
 func (s *stateStore) listSessions(ctx context.Context) ([]sessionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionSelectColumns+`
@@ -548,6 +632,61 @@ func (s *stateStore) deleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
+func (s *stateStore) setTrustedConfig(ctx context.Context, path string, sha256Hash string, trustedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO trusted_configs(path, sha256, trusted_at)
+VALUES (?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET
+	sha256 = excluded.sha256,
+	trusted_at = excluded.trusted_at`, path, sha256Hash, trustedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *stateStore) getTrustedConfig(ctx context.Context, path string) (trustedConfigRecord, bool, error) {
+	var rec trustedConfigRecord
+	err := s.db.QueryRowContext(ctx, `SELECT path, sha256, trusted_at FROM trusted_configs WHERE path = ?`, path).
+		Scan(&rec.Path, &rec.SHA256, &rec.TrustedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trustedConfigRecord{}, false, nil
+	}
+	if err != nil {
+		return trustedConfigRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *stateStore) deleteTrustedConfig(ctx context.Context, path string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM trusted_configs WHERE path = ?`, path)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+func (s *stateStore) listTrustedConfigs(ctx context.Context) ([]trustedConfigRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path, sha256, trusted_at FROM trusted_configs ORDER BY path ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var records []trustedConfigRecord
+	for rows.Next() {
+		var rec trustedConfigRecord
+		if err := rows.Scan(&rec.Path, &rec.SHA256, &rec.TrustedAt); err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
 type sessionScanner interface {
 	Scan(dest ...any) error
 }
@@ -556,6 +695,7 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 	var session sessionRecord
 	var attachedJSON string
 	var labelsJSON string
+	var offlineInt int
 	var createdAtUnix int64
 	var updatedAtUnix int64
 	if err := scanner.Scan(
@@ -571,6 +711,7 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 		&session.ContainerName,
 		&session.Runtime,
 		&session.WorkspaceMode,
+		&session.IsolationMode,
 		&attachedJSON,
 		&session.Image,
 		&session.Shell,
@@ -578,6 +719,8 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 		&session.BaseCommit,
 		&session.Owner,
 		&labelsJSON,
+		&session.Profile,
+		&offlineInt,
 		&session.Status,
 		&createdAtUnix,
 		&updatedAtUnix,
@@ -594,6 +737,7 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 	}
 	session.AttachedRepos = repos
 	session.Labels = labels
+	session.Offline = offlineInt != 0
 	session.CreatedAt = time.Unix(createdAtUnix, 0)
 	session.UpdatedAt = time.Unix(updatedAtUnix, 0)
 	return session, nil

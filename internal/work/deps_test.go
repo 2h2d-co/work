@@ -47,6 +47,9 @@ func (f *depsFakeRuntime) InspectState(_ context.Context, _ string) (containerSt
 	}
 	return f.state, nil
 }
+func (f *depsFakeRuntime) InspectPorts(_ context.Context, _ string) ([]publishedPort, error) {
+	return nil, nil
+}
 func (f *depsFakeRuntime) Exec(_ context.Context, spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
 	f.execCalls = append(f.execCalls, spec)
 	if f.execHandler != nil {

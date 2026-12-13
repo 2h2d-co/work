@@ -1,0 +1,312 @@
+package work
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+)
+
+const (
+	containerSSHRelayDir  = "/run/work-ssh"
+	containerSSHRelaySock = "/run/work-ssh/agent.sock"
+	sshRelaySocketName    = "agent.sock"
+
+	defaultImageUID = 1000
+	defaultImageGID = 1000
+)
+
+func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
+	return filepath.Join(sessionDirForRecord(stateRoot, session), "run")
+}
+
+// prepareLinuxSSHRelayDir creates <sessionDir>/run (0700) on Linux Docker when
+// SSH agent forwarding is enabled so containers mount a stable directory at
+// /run/work-ssh rather than an ephemeral host SSH_AUTH_SOCK path.
+func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, sessionDir string) (string, error) {
+	if goos != "linux" || rtName != runtimeDocker || !sshEnabled || strings.TrimSpace(sessionDir) == "" {
+		return "", nil
+	}
+	runDir := filepath.Join(sessionDir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return "", fmt.Errorf("create session ssh relay dir %s: %w", runDir, err)
+	}
+	return runDir, nil
+}
+
+// prepareLinuxIdentityMounts generates minimal <sessionDir>/etc/passwd and
+// <sessionDir>/etc/group files and returns read-only mounts to /etc/passwd and
+// /etc/group when running Linux Docker with a host UID or GID different from 1000.
+func prepareLinuxIdentityMounts(
+	goos string,
+	rtName string,
+	uid int,
+	gid int,
+	sessionDir string,
+	containerHome string,
+	shell string,
+) ([]mountSpec, error) {
+	if goos != "linux" || rtName != runtimeDocker || uid <= 0 || (uid == defaultImageUID && gid == defaultImageGID) {
+		return nil, nil
+	}
+	if strings.TrimSpace(sessionDir) == "" {
+		return nil, errors.New("session directory is required for Linux identity mounts")
+	}
+	home := strings.TrimSpace(containerHome)
+	if home == "" {
+		home = defaultContainerHome
+	}
+	sh := strings.TrimSpace(shell)
+	if sh == "" {
+		sh = "/bin/bash"
+	}
+
+	etcDir := filepath.Join(sessionDir, "etc")
+	if err := os.MkdirAll(etcDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create session etc dir %s: %w", etcDir, err)
+	}
+
+	passwdContent := renderLinuxPasswd(uid, gid, home, sh)
+	groupContent := renderLinuxGroup(gid)
+
+	passwdPath := filepath.Join(etcDir, "passwd")
+	if err := atomicWritePrivateFile(passwdPath, []byte(passwdContent)); err != nil {
+		return nil, fmt.Errorf("write session passwd: %w", err)
+	}
+	groupPath := filepath.Join(etcDir, "group")
+	if err := atomicWritePrivateFile(groupPath, []byte(groupContent)); err != nil {
+		return nil, fmt.Errorf("write session group: %w", err)
+	}
+
+	return []mountSpec{
+		{Source: passwdPath, Target: "/etc/passwd", ReadOnly: true},
+		{Source: groupPath, Target: "/etc/group", ReadOnly: true},
+	}, nil
+}
+
+func renderLinuxPasswd(uid int, gid int, containerHome string, shell string) string {
+	type passwdEntry struct {
+		uid  int
+		line string
+	}
+	defaults := []passwdEntry{
+		{uid: 0, line: "root:x:0:0:root:/root:/bin/bash"},
+		{uid: 1, line: "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"},
+		{uid: 2, line: "bin:x:2:2:bin:/bin:/usr/sbin/nologin"},
+		{uid: 3, line: "sys:x:3:3:sys:/dev:/usr/sbin/nologin"},
+		{uid: 65534, line: "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin"},
+	}
+	var b strings.Builder
+	for _, entry := range defaults {
+		if entry.uid == uid {
+			continue
+		}
+		b.WriteString(entry.line)
+		b.WriteByte('\n')
+	}
+	_, _ = fmt.Fprintf(&b, "work:x:%d:%d::%s:%s\n", uid, gid, containerHome, shell)
+	return b.String()
+}
+
+func renderLinuxGroup(gid int) string {
+	type groupEntry struct {
+		gid  int
+		line string
+	}
+	defaults := []groupEntry{
+		{gid: 0, line: "root:x:0:"},
+		{gid: 1, line: "daemon:x:1:"},
+		{gid: 2, line: "bin:x:2:"},
+		{gid: 3, line: "sys:x:3:"},
+		{gid: 65534, line: "nogroup:x:65534:"},
+	}
+	var b strings.Builder
+	for _, entry := range defaults {
+		if entry.gid == gid {
+			continue
+		}
+		b.WriteString(entry.line)
+		b.WriteByte('\n')
+	}
+	_, _ = fmt.Fprintf(&b, "work:x:%d:\n", gid)
+	return b.String()
+}
+
+type sshAgentRelay struct {
+	sockPath string
+	listener net.Listener
+	done     chan struct{}
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+// startSSHAgentRelay listens on <sessionRunDir>/agent.sock (0600) and
+// bidirectionally relays each accepted connection to hostAuthSock.
+func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRelay, error) {
+	runDir := strings.TrimSpace(sessionRunDir)
+	upstream := strings.TrimSpace(hostAuthSock)
+	if runDir == "" {
+		return nil, errors.New("ssh relay run directory is required")
+	}
+	if upstream == "" {
+		return nil, errors.New("host SSH_AUTH_SOCK path is required")
+	}
+	cleanUpstream := filepath.Clean(upstream)
+	if !filepath.IsAbs(cleanUpstream) {
+		return nil, fmt.Errorf("host SSH_AUTH_SOCK %q must be an absolute path", upstream)
+	}
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create ssh relay directory %s: %w", runDir, err)
+	}
+
+	sockPath := filepath.Join(runDir, sshRelaySocketName)
+	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove stale ssh relay socket %s: %w", sockPath, err)
+	}
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen on ssh relay socket %s: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("chmod ssh relay socket %s: %w", sockPath, err)
+	}
+
+	relay := &sshAgentRelay{
+		sockPath: sockPath,
+		listener: ln,
+		done:     make(chan struct{}),
+	}
+	relay.wg.Add(1)
+	go relay.acceptLoop(cleanUpstream)
+	return relay, nil
+}
+
+func (r *sshAgentRelay) acceptLoop(hostAuthSock string) {
+	defer r.wg.Done()
+	upstreamAddr := &net.UnixAddr{Name: hostAuthSock, Net: "unix"}
+	for {
+		clientConn, err := r.listener.Accept()
+		if err != nil {
+			select {
+			case <-r.done:
+				return
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		r.wg.Add(1)
+		go func(c net.Conn) {
+			defer r.wg.Done()
+			upstreamConn, dialErr := net.DialUnix("unix", nil, upstreamAddr)
+			if dialErr != nil {
+				_ = c.Close()
+				return
+			}
+			relayUnixConn(c, upstreamConn, r.done)
+		}(clientConn)
+	}
+}
+
+func relayUnixConn(client net.Conn, upstream net.Conn, done <-chan struct{}) {
+	defer func() { _ = client.Close() }()
+	defer func() { _ = upstream.Close() }()
+
+	connDone := make(chan struct{})
+	defer close(connDone)
+	go func() {
+		select {
+		case <-done:
+			_ = client.Close()
+			_ = upstream.Close()
+		case <-connDone:
+		}
+	}()
+
+	var copyWG sync.WaitGroup
+	copyWG.Add(2)
+	go func() {
+		defer copyWG.Done()
+		_, _ = io.Copy(upstream, client)
+		if uc, ok := upstream.(*net.UnixConn); ok {
+			_ = uc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer copyWG.Done()
+		_, _ = io.Copy(client, upstream)
+		if cc, ok := client.(*net.UnixConn); ok {
+			_ = cc.CloseWrite()
+		}
+	}()
+	copyWG.Wait()
+}
+
+// Stop closes the relay listener, waits for active relays to terminate, and unlinks agent.sock.
+func (r *sshAgentRelay) Stop() error {
+	if r == nil {
+		return nil
+	}
+	var stopErr error
+	r.stopOnce.Do(func() {
+		close(r.done)
+		if err := r.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			stopErr = errors.Join(stopErr, err)
+		}
+		r.wg.Wait()
+		if err := os.Remove(r.sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			stopErr = errors.Join(stopErr, err)
+		}
+	})
+	return stopErr
+}
+
+func sessionSSHEnabled(cfg *Config, session sessionRecord) bool {
+	var projectCfg ProjectConfig
+	if strings.TrimSpace(session.SourcePath) != "" {
+		if loaded, ok, err := loadProjectConfig(session.SourcePath); err == nil && ok {
+			projectCfg = loaded
+		}
+	}
+	profile, err := resolveProfile(cfg, session.Profile)
+	if err != nil {
+		profile, _ = builtinProfileBase(profileTrusted)
+	}
+	return resolveEffectiveSSH(cfg, projectCfg, profile)
+}
+
+func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session sessionRecord) func() {
+	if runtime.GOOS != "linux" || rt == nil || rt.Name() != runtimeDocker {
+		return func() {}
+	}
+	hostAuthSock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK"))
+	if hostAuthSock == "" {
+		return func() {}
+	}
+	if !sessionSSHEnabled(cfg, session) {
+		return func() {}
+	}
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return func() {}
+	}
+	runDir := sessionSSHRelayDir(stateRoot, session)
+	relay, err := startSSHAgentRelay(runDir, hostAuthSock)
+	if err != nil {
+		a.verbosef("ssh agent relay unavailable for %s: %v", session.ID, err)
+		return func() {}
+	}
+	return func() {
+		_ = relay.Stop()
+	}
+}
