@@ -607,6 +607,13 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		a.verbosef("ignoring work.toml env_passthrough keys not allowlisted in config.toml: %s", strings.Join(blockedEnv, ", "))
 	}
 
+	// Phase 1 (Host-first): Resolve dep targets and CoW-clone exact cache hits
+	// into the worktree before starting/mounting the container.
+	pendingDeps, err := a.prepareHostDepsForAttachedRepos(ctx, cfg, rt, session, session.AttachedRepos, opts.NoDeps)
+	if err != nil {
+		return cleanupOnFailure(err)
+	}
+
 	hostHome, _ := os.UserHomeDir()
 	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, session, hostHome)
 	if err != nil {
@@ -616,7 +623,9 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		return cleanupOnFailure(err)
 	}
 
-	if err := a.cacheDepsForAttachedRepos(ctx, cfg, rt, session, session.AttachedRepos, opts.NoDeps); err != nil {
+	// Phase 2 (Post-start): Build and capture remaining cold-miss / near-hit
+	// dependency targets inside the running container.
+	if err := a.completeContainerDepsForSession(ctx, rt, session, pendingDeps); err != nil {
 		return cleanupOnFailure(err)
 	}
 
@@ -738,20 +747,35 @@ func (a *App) newAttachCommand() *cobra.Command {
 				return err
 			}
 
-			if len(newlyAttached) > 0 && !noRestart {
-				if err := a.refreshRunningContainerMountsIfNeeded(cmd.Context(), cfg, &session, newlyAttached); err != nil {
-					return err
+			if len(newlyAttached) > 0 {
+				var attachRT containerRuntime
+				if rt, rtErr := a.resolveSessionRuntime(cmd.Context(), cfg, session, ""); rtErr == nil && rt.Available(cmd.Context()) == nil {
+					attachRT = rt
 				}
-			}
 
-			if len(newlyAttached) > 0 && !effectiveNoDeps && cfg.DepsAutoEnabled() {
-				rt, rtErr := a.resolveSessionRuntime(cmd.Context(), cfg, session, "")
-				if rtErr == nil && rt.Available(cmd.Context()) == nil {
-					if err := a.cacheDepsForAttachedRepos(cmd.Context(), cfg, rt, session, newlyAttached, effectiveNoDeps); err != nil {
+				// Phase 1 (Host-first): CoW-clone exact cache hits into newly attached
+				// worktrees on the host immediately (even if the container is stopped
+				// or before refreshing mounts).
+				var pendingDeps []pendingDepTarget
+				if !effectiveNoDeps && cfg.DepsAutoEnabled() {
+					pendingDeps, err = a.prepareHostDepsForAttachedRepos(cmd.Context(), cfg, attachRT, session, newlyAttached, effectiveNoDeps)
+					if err != nil {
 						return err
 					}
-				} else if err := a.cacheDepsForAttachedRepos(cmd.Context(), cfg, nil, session, newlyAttached, effectiveNoDeps); err != nil {
-					return err
+				}
+
+				if !noRestart {
+					if err := a.refreshRunningContainerMountsIfNeeded(cmd.Context(), cfg, &session, newlyAttached); err != nil {
+						return err
+					}
+				}
+
+				// Phase 2 (Post-start): Build and capture remaining cold-miss / near-hit
+				// targets inside the running container when available.
+				if len(pendingDeps) > 0 && attachRT != nil {
+					if err := a.completeContainerDepsForSession(cmd.Context(), attachRT, session, pendingDeps); err != nil {
+						return err
+					}
 				}
 			}
 

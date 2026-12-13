@@ -678,6 +678,201 @@ func containerRepoWorkdir(session sessionRecord, repo attachedRepo) string {
 	return path.Join(session.ContainerProjectPath, repo.Name)
 }
 
+type pendingDepTarget struct {
+	repo             attachedRepo
+	spec             depTargetSpec
+	targetRoot       string
+	containerWorkdir string
+	cacheHash        string
+	targetCacheDir   string
+}
+
+// prepareHostDepsForAttachedRepos runs Phase 1 (host-first) of CoW dependency
+// hydration before container startup or mount refresh: it resolves dependency
+// targets and lockfile/toolchain hashes, acquires per-target locks, and
+// CoW-clones exact cache hits directly into the worktree on the host. Any
+// cold-miss or near-hit targets are returned for Phase 2 after container start.
+func (a *App) prepareHostDepsForAttachedRepos(
+	ctx context.Context,
+	cfg *Config,
+	rt containerRuntime,
+	session sessionRecord,
+	repos []attachedRepo,
+	noDeps bool,
+) ([]pendingDepTarget, error) {
+	if noDeps || !cfg.DepsAutoEnabled() || len(repos) == 0 {
+		return nil, nil
+	}
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return nil, err
+	}
+	if !supportsCoW(stateRoot) {
+		a.verbosef("state root %s does not support copy-on-write; skipping CoW dependency caching", stateRoot)
+		return nil, nil
+	}
+
+	imageKey := session.Image
+	if rt != nil {
+		if id, idErr := rt.ImageID(ctx, session.Image); idErr == nil && strings.TrimSpace(id) != "" {
+			imageKey = strings.TrimSpace(id)
+		}
+	}
+
+	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
+	var pending []pendingDepTarget
+	for _, repo := range repos {
+		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
+		if err != nil {
+			return nil, err
+		}
+		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
+		if err != nil {
+			return nil, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err)
+		}
+		for _, spec := range specs {
+			item, hit, err := a.prepareHostDepTarget(stateRoot, linuxPlatform, imageKey, session, repo, spec)
+			if err != nil {
+				return nil, err
+			}
+			if !hit {
+				pending = append(pending, item)
+			}
+		}
+	}
+	return pending, nil
+}
+
+func (a *App) prepareHostDepTarget(
+	stateRoot string,
+	linuxPlatform string,
+	imageKey string,
+	session sessionRecord,
+	repo attachedRepo,
+	spec depTargetSpec,
+) (pendingDepTarget, bool, error) {
+	targetRoot := depTargetRootDir(repo.WorktreePath, spec.Dir)
+	containerWorkdir := containerDepTargetWorkdir(session, repo, spec.Dir)
+	cacheHash, err := computeDepCacheHash(repo.WorktreePath, spec, containerWorkdir, imageKey)
+	if err != nil {
+		return pendingDepTarget{}, false, fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, err)
+	}
+
+	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
+	unlock, err := acquireFileLock(filepath.Join(targetCacheDir, ".deps.lock"))
+	if err != nil {
+		return pendingDepTarget{}, false, err
+	}
+	defer unlock()
+
+	exactDir := filepath.Join(targetCacheDir, cacheHash)
+	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", repo.Name, spec.ID, cacheHash)
+		if applyErr := applyDepCacheToWorktree(exactDir, manifest, targetRoot); applyErr != nil {
+			return pendingDepTarget{}, false, fmt.Errorf("apply cached deps %s for %s: %w", spec.ID, repo.Name, applyErr)
+		}
+		// Touch cached entry mtime so host-level TTL reflects last-used time.
+		now := time.Now()
+		_ = os.Chtimes(exactDir, now, now)
+		return pendingDepTarget{}, true, nil
+	}
+
+	return pendingDepTarget{
+		repo:             repo,
+		spec:             spec,
+		targetRoot:       targetRoot,
+		containerWorkdir: containerWorkdir,
+		cacheHash:        cacheHash,
+		targetCacheDir:   targetCacheDir,
+	}, false, nil
+}
+
+// completeContainerDepsForSession runs Phase 2 (post-start) of CoW dependency
+// hydration for targets that missed the host-side exact cache check: it
+// performs near-hit pre-cloning (except `npm ci`), executes the install command
+// inside the running container, and atomically captures the resulting cache.
+func (a *App) completeContainerDepsForSession(
+	ctx context.Context,
+	rt containerRuntime,
+	session sessionRecord,
+	pending []pendingDepTarget,
+) error {
+	if len(pending) == 0 || rt == nil {
+		return nil
+	}
+	if state, stateErr := rt.InspectState(ctx, session.ContainerName); stateErr != nil || state != containerStateRunning {
+		for _, item := range pending {
+			a.verbosef("container %s is not running; deferring cold dep build for %s/%s", session.ContainerName, item.repo.Name, item.spec.ID)
+		}
+		return nil
+	}
+	for _, item := range pending {
+		if err := a.completeSingleContainerDepTarget(ctx, rt, session, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) completeSingleContainerDepTarget(
+	ctx context.Context,
+	rt containerRuntime,
+	session sessionRecord,
+	item pendingDepTarget,
+) error {
+	unlock, err := acquireFileLock(filepath.Join(item.targetCacheDir, ".deps.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// Re-check exact hit under lock in case a concurrent session populated the
+	// cache while this container was starting.
+	exactDir := filepath.Join(item.targetCacheDir, item.cacheHash)
+	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", item.repo.Name, item.spec.ID, item.cacheHash)
+		if applyErr := applyDepCacheToWorktree(exactDir, manifest, item.targetRoot); applyErr != nil {
+			return fmt.Errorf("apply cached deps %s for %s: %w", item.spec.ID, item.repo.Name, applyErr)
+		}
+		now := time.Now()
+		_ = os.Chtimes(exactDir, now, now)
+		return nil
+	}
+
+	// Near-hit: CoW-clone latest existing cache first so incremental installers
+	// (pnpm, uv) only apply the delta. Skip for `npm ci`, which wipes node_modules first.
+	if !isNpmCleanInstallCommand(item.spec.Command) {
+		if prevDir, prevManifest, hasPrev := findLatestDepDir(item.targetCacheDir, item.cacheHash); hasPrev {
+			a.verbosef("deps near-hit for %s/%s (%s -> %s); CoW-cloning base before delta install", item.repo.Name, item.spec.ID, prevManifest.Hash, item.cacheHash)
+			if err := applyDepCacheToWorktree(prevDir, prevManifest, item.targetRoot); err != nil {
+				a.verbosef("near-hit clone warning for %s/%s: %v", item.repo.Name, item.spec.ID, err)
+			}
+		} else {
+			a.verbosef("deps cold miss for %s/%s (%s); running %q in container", item.repo.Name, item.spec.ID, item.cacheHash, item.spec.Command)
+		}
+	} else {
+		a.verbosef("deps miss for %s/%s (%s); running %q in container", item.repo.Name, item.spec.ID, item.cacheHash, item.spec.Command)
+	}
+
+	execErr := rt.Exec(ctx, containerExecSpec{
+		ContainerName: session.ContainerName,
+		Workdir:       item.containerWorkdir,
+		Command:       []string{session.Shell, "-lc", item.spec.Command},
+	}, nil, a.errOut, a.errOut)
+	if execErr != nil {
+		if item.spec.Explicit {
+			return fmt.Errorf("dependency install for %s/%s (%q) failed: %w", item.repo.Name, item.spec.ID, item.spec.Command, execErr)
+		}
+		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", item.repo.Name, item.spec.ID, item.spec.Command, execErr)
+		return nil
+	}
+
+	if capErr := captureDepCacheFromWorktree(item.targetCacheDir, item.spec, item.cacheHash, item.targetRoot); capErr != nil {
+		return fmt.Errorf("capture dep cache %s for %s: %w", item.spec.ID, item.repo.Name, capErr)
+	}
+	return nil
+}
+
 // cacheDepsForAttachedRepos applies CoW-backed Linux dependency caches (or
 // builds and captures them lazily inside the running container on a cold miss)
 // for each target in each newly attached repository when state.root supports CoW.
@@ -689,119 +884,9 @@ func (a *App) cacheDepsForAttachedRepos(
 	repos []attachedRepo,
 	noDeps bool,
 ) error {
-	if noDeps || !cfg.DepsAutoEnabled() || len(repos) == 0 {
-		return nil
-	}
-	stateRoot, err := cfg.StateRootPath()
+	pending, err := a.prepareHostDepsForAttachedRepos(ctx, cfg, rt, session, repos, noDeps)
 	if err != nil {
 		return err
 	}
-	if !supportsCoW(stateRoot) {
-		a.verbosef("state root %s does not support copy-on-write; skipping CoW dependency caching", stateRoot)
-		return nil
-	}
-
-	imageKey := session.Image
-	if rt != nil {
-		if id, idErr := rt.ImageID(ctx, session.Image); idErr == nil && strings.TrimSpace(id) != "" {
-			imageKey = strings.TrimSpace(id)
-		}
-	}
-
-	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
-	for _, repo := range repos {
-		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
-		if err != nil {
-			return err
-		}
-		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
-		if err != nil {
-			return fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err)
-		}
-		for _, spec := range specs {
-			if err := a.cacheSingleDepTarget(ctx, stateRoot, linuxPlatform, imageKey, rt, session, repo, spec); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (a *App) cacheSingleDepTarget(
-	ctx context.Context,
-	stateRoot string,
-	linuxPlatform string,
-	imageKey string,
-	rt containerRuntime,
-	session sessionRecord,
-	repo attachedRepo,
-	spec depTargetSpec,
-) error {
-	targetRoot := depTargetRootDir(repo.WorktreePath, spec.Dir)
-	containerWorkdir := containerDepTargetWorkdir(session, repo, spec.Dir)
-	cacheHash, err := computeDepCacheHash(repo.WorktreePath, spec, containerWorkdir, imageKey)
-	if err != nil {
-		return fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, err)
-	}
-
-	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
-	unlock, err := acquireFileLock(filepath.Join(targetCacheDir, ".deps.lock"))
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	exactDir := filepath.Join(targetCacheDir, cacheHash)
-	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
-		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", repo.Name, spec.ID, cacheHash)
-		if applyErr := applyDepCacheToWorktree(exactDir, manifest, targetRoot); applyErr != nil {
-			return fmt.Errorf("apply cached deps %s for %s: %w", spec.ID, repo.Name, applyErr)
-		}
-		// Touch cached entry mtime so host-level TTL reflects last-used time.
-		now := time.Now()
-		_ = os.Chtimes(exactDir, now, now)
-		return nil
-	}
-
-	// Cold miss / near-hit requires a running container to build Linux dependencies.
-	if rt == nil {
-		return nil
-	}
-	if state, stateErr := rt.InspectState(ctx, session.ContainerName); stateErr != nil || state != containerStateRunning {
-		a.verbosef("container %s is not running; deferring cold dep build for %s/%s", session.ContainerName, repo.Name, spec.ID)
-		return nil
-	}
-
-	// Near-hit: CoW-clone latest existing cache first so incremental installers
-	// (pnpm, uv) only apply the delta. Skip for `npm ci`, which wipes node_modules first.
-	if !isNpmCleanInstallCommand(spec.Command) {
-		if prevDir, prevManifest, hasPrev := findLatestDepDir(targetCacheDir, cacheHash); hasPrev {
-			a.verbosef("deps near-hit for %s/%s (%s -> %s); CoW-cloning base before delta install", repo.Name, spec.ID, prevManifest.Hash, cacheHash)
-			if err := applyDepCacheToWorktree(prevDir, prevManifest, targetRoot); err != nil {
-				a.verbosef("near-hit clone warning for %s/%s: %v", repo.Name, spec.ID, err)
-			}
-		} else {
-			a.verbosef("deps cold miss for %s/%s (%s); running %q in container", repo.Name, spec.ID, cacheHash, spec.Command)
-		}
-	} else {
-		a.verbosef("deps miss for %s/%s (%s); running %q in container", repo.Name, spec.ID, cacheHash, spec.Command)
-	}
-
-	execErr := rt.Exec(ctx, containerExecSpec{
-		ContainerName: session.ContainerName,
-		Workdir:       containerWorkdir,
-		Command:       []string{session.Shell, "-lc", spec.Command},
-	}, nil, a.errOut, a.errOut)
-	if execErr != nil {
-		if spec.Explicit {
-			return fmt.Errorf("dependency install for %s/%s (%q) failed: %w", repo.Name, spec.ID, spec.Command, execErr)
-		}
-		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", repo.Name, spec.ID, spec.Command, execErr)
-		return nil
-	}
-
-	if capErr := captureDepCacheFromWorktree(targetCacheDir, spec, cacheHash, targetRoot); capErr != nil {
-		return fmt.Errorf("capture dep cache %s for %s: %w", spec.ID, repo.Name, capErr)
-	}
-	return nil
+	return a.completeContainerDepsForSession(ctx, rt, session, pending)
 }

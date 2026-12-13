@@ -1,10 +1,13 @@
 package work
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -85,7 +88,26 @@ func cloneTreeCoW(srcDir string, dstDir string) error {
 	return cloneTreeWalk(cleanSrc, cleanDst)
 }
 
-func cloneTreeWalk(srcDir string, dstDir string) error {
+type cloneFileJob struct {
+	srcPath string
+	dstPath string
+	perm    os.FileMode
+}
+
+type dirPermFix struct {
+	path string
+	mode os.FileMode
+}
+
+func cloneWorkerCount(jobCount int) int {
+	if jobCount <= 1 {
+		return 1
+	}
+	workers := min(max(runtime.NumCPU(), 1), 8)
+	return min(workers, jobCount)
+}
+
+func collectCloneTreeJobs(srcDir string, dstDir string, jobs *[]cloneFileJob, permFixes *[]dirPermFix) error {
 	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
 		return err
@@ -94,7 +116,12 @@ func cloneTreeWalk(srcDir string, dstDir string) error {
 	if mode == 0 {
 		mode = 0o750
 	}
-	if err := os.MkdirAll(dstDir, mode); err != nil {
+	mkdirMode := mode
+	if mode&0o700 != 0o700 {
+		mkdirMode = mode | 0o700
+		*permFixes = append(*permFixes, dirPermFix{path: dstDir, mode: mode})
+	}
+	if err := os.MkdirAll(dstDir, mkdirMode); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(srcDir)
@@ -119,13 +146,89 @@ func cloneTreeWalk(srcDir string, dstDir string) error {
 				return symErr
 			}
 		case info.IsDir():
-			if dirErr := cloneTreeWalk(srcPath, dstPath); dirErr != nil {
+			if dirErr := collectCloneTreeJobs(srcPath, dstPath, jobs, permFixes); dirErr != nil {
 				return dirErr
 			}
 		case info.Mode().IsRegular():
-			if fileErr := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); fileErr != nil {
-				return fileErr
+			*jobs = append(*jobs, cloneFileJob{
+				srcPath: srcPath,
+				dstPath: dstPath,
+				perm:    info.Mode().Perm(),
+			})
+		}
+	}
+	return nil
+}
+
+func runCloneFileJobs(jobs []cloneFileJob, cloneFn func(srcPath string, dstPath string, perm os.FileMode) error) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	workers := cloneWorkerCount(len(jobs))
+	if workers == 1 {
+		for _, job := range jobs {
+			if err := cloneFn(job.srcPath, job.dstPath, job.perm); err != nil {
+				return err
 			}
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobCh := make(chan cloneFileJob)
+	var firstErr error
+	var errOnce sync.Once
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := cloneFn(job.srcPath, job.dstPath, job.perm); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+
+sendLoop:
+	for _, job := range jobs {
+		select {
+		case <-ctx.Done():
+			break sendLoop
+		case jobCh <- job:
+		}
+	}
+	close(jobCh)
+	wg.Wait()
+	return firstErr
+}
+
+func cloneTreeWalk(srcDir string, dstDir string) error {
+	var jobs []cloneFileJob
+	var permFixes []dirPermFix
+	if err := collectCloneTreeJobs(srcDir, dstDir, &jobs, &permFixes); err != nil {
+		return err
+	}
+	if err := runCloneFileJobs(jobs, cloneFileCoW); err != nil {
+		return err
+	}
+	for i := len(permFixes) - 1; i >= 0; i-- {
+		if err := os.Chmod(permFixes[i].path, permFixes[i].mode); err != nil {
+			return err
 		}
 	}
 	return nil
