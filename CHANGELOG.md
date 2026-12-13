@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-13
+
 ### Added
 
 - Add daemonless in-container repository attach for writable whole-workspace sessions via a POSIX `/run/work/work-attach` helper (advertised as `control_attach_helper` in `/run/work/session.json`) and a per-session `/run/work-control` request/response spool (`WORK_CONTROL_DIR`) polled while `work on`, `work resume`, `work exec`, or interactive `work fork` is active, enforcing strict `attach`-only validation, symlink/16 KiB size guards, pre-mounted `.git` verification without container restart, host-first CoW dependency hydration, `work trust`-gated `on_attach` hooks, SQLite persistence, atomic `session.json` refresh, and `repo.attached` lifecycle events (`via: "control_spool"`).
