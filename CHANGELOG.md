@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-13
+
 ### Added
 
 - Add copy-on-write session workspace snapshots (`work snapshot save|restore|list|rm` with `--host` and `--json`) capturing Git `HEAD`, index state, and CoW-cloned workspace trees and restoring them in-place without recreating running containers or changing the bind-mounted workspace root inode (across both `worktree` and `private` isolation modes).
