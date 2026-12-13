@@ -546,9 +546,9 @@ func TestStateStoreMigratesV3ToV4Idempotently(t *testing.T) {
 			_ = store.close()
 			t.Fatal(err)
 		}
-		if version != 4 {
+		if version != stateDBVersion {
 			_ = store.close()
-			t.Fatalf("attempt %d version = %d, want 4", attempt, version)
+			t.Fatalf("attempt %d version = %d, want %d", attempt, version, stateDBVersion)
 		}
 
 		ctx := context.Background()
@@ -586,7 +586,7 @@ func TestRootHelpRendersGroupedCommandSurface(t *testing.T) {
 	}{
 		{
 			heading:  "Session Lifecycle:",
-			commands: []string{"on", "resume", "exec", "stop", "list", "status", "path", "rm", "prune"},
+			commands: []string{"on", "fork", "resume", "exec", "kill", "stop", "list", "status", "path", "events", "rm", "prune"},
 		},
 		{
 			heading:  "Workspace & Git:",

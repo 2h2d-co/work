@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
@@ -17,6 +18,7 @@ type App struct {
 	configPath      string
 	verbose         bool
 	debug           bool
+	clientProtocol  int
 	version         string
 	stdin           io.Reader
 	out             io.Writer
@@ -30,6 +32,58 @@ type App struct {
 // NewRootCommand builds the root work command tree.
 func NewRootCommand(version string) *cobra.Command {
 	return newRootCommand(version, os.Stdout, os.Stderr)
+}
+
+// CommandRequestedJSON reports whether --json was requested on the executed
+// command or in raw CLI arguments prior to any `--` separator.
+func CommandRequestedJSON(executed *cobra.Command, args []string) bool {
+	if executed != nil {
+		if flag := executed.Flags().Lookup("json"); flag != nil && flag.Changed {
+			return flag.Value.String() == "true"
+		}
+	}
+	jsonRequested := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
+			jsonRequested = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--json=") {
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--json="))
+			jsonRequested = strings.EqualFold(val, "true") || val == "1"
+		}
+	}
+	return jsonRequested
+}
+
+// Execute runs the work CLI with the provided arguments and I/O streams,
+// emits either a structured JSON error envelope (when --json was requested)
+// or a plain error line to errOut on failure, and returns the process exit code.
+func Execute(version string, args []string, stdin io.Reader, out io.Writer, errOut io.Writer) int {
+	app := &App{
+		version: version,
+		stdin:   stdin,
+		out:     out,
+		errOut:  errOut,
+	}
+	return app.execute(args)
+}
+
+func (a *App) execute(args []string) int {
+	cmd := a.buildRootCommand()
+	if args == nil {
+		args = []string{}
+	}
+	cmd.SetArgs(args)
+	executed, err := cmd.ExecuteC()
+	if err == nil {
+		return ExitSuccess
+	}
+	jsonMode := CommandRequestedJSON(executed, args)
+	return WriteCLIError(a.errOut, err, jsonMode)
 }
 
 func newRootCommand(version string, out io.Writer, errOut io.Writer) *cobra.Command {
@@ -66,12 +120,17 @@ func (a *App) buildRootCommand() *cobra.Command {
 		Version:       a.version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+			return validateClientProtocol(a.clientProtocol)
+		},
 	}
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
 	root.PersistentFlags().StringVar(&a.configPath, "config", "", "config file path (overrides WORK_CONFIG; default $XDG_CONFIG_HOME/work/config.toml or ~/.config/work/config.toml)")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "print diagnostics to stderr")
 	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
+	root.PersistentFlags().IntVar(&a.clientProtocol, "client-protocol", 0, "remote client protocol version")
+	_ = root.PersistentFlags().MarkHidden("client-protocol")
 
 	root.AddGroup(
 		&cobra.Group{ID: commandGroupSessions, Title: "Session Lifecycle:"},
@@ -82,12 +141,15 @@ func (a *App) buildRootCommand() *cobra.Command {
 
 	// Session Lifecycle
 	addGroupedCommand(root, commandGroupSessions, a.newOnCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newForkCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newResumeCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newExecCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newKillCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newStopCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newListCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newStatusCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newPathCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newEventsCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newRemoveCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newPruneCommand())
 
@@ -116,10 +178,10 @@ func (a *App) buildRootCommand() *cobra.Command {
 func (a *App) loadConfig() (*Config, error) {
 	cfg, err := LoadConfig(a.configPath)
 	if err != nil {
-		return nil, err
+		return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 	}
 	if !cfg.Exists {
-		return nil, fmt.Errorf("work config not found at %s; run `work init`", cfg.Path)
+		return nil, newCLIError(ExitUsage, ErrCodeConfigError, fmt.Sprintf("work config not found at %s; run `work init`", cfg.Path), nil)
 	}
 	a.verbosef("config: %s", cfg.Path)
 	return cfg, nil
@@ -148,7 +210,7 @@ func newCompletionCommand(root *cobra.Command) *cobra.Command {
 			case "powershell":
 				return root.GenPowerShellCompletion(cmd.OutOrStdout())
 			default:
-				return fmt.Errorf("unsupported shell %q", args[0])
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("unsupported shell %q", args[0]), nil)
 			}
 		},
 	}

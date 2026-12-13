@@ -1,0 +1,515 @@
+package work
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	execLockFileName       = "exec.lock"
+	execLeaseFileName      = "exec-lease.json"
+	sessionExecPIDsDirName = "exec-pids"
+	containerExecPIDsDir   = "/run/work-exec"
+	execCleanupTimeout     = 5 * time.Second
+)
+
+type execLeaseMetadata struct {
+	Owner     string `json:"owner"`
+	HostPID   int    `json:"host_pid"`
+	ExecID    string `json:"exec_id"`
+	StartedAt string `json:"started_at"`
+}
+
+type execLease struct {
+	lockFile *os.File
+	metaPath string
+	meta     execLeaseMetadata
+	once     sync.Once
+}
+
+func sessionExecLockPath(sessionDir string) string {
+	return filepath.Join(sessionDir, execLockFileName)
+}
+
+func sessionExecLeasePath(sessionDir string) string {
+	return filepath.Join(sessionDir, execLeaseFileName)
+}
+
+func sessionExecPIDsDir(stateRoot string, session sessionRecord) string {
+	return filepath.Join(sessionDirForRecord(stateRoot, session), sessionExecPIDsDirName)
+}
+
+// prepareSessionExecPIDsDir provisions <sessionDir>/exec-pids (0700) for RW
+// mounting at /run/work-exec inside the session container.
+func prepareSessionExecPIDsDir(stateRoot string, session sessionRecord) (string, error) {
+	if strings.TrimSpace(stateRoot) == "" {
+		return "", errors.New("state root is required to prepare exec pids directory")
+	}
+	if strings.TrimSpace(session.ProjectKey) == "" || strings.TrimSpace(session.ID) == "" {
+		return "", errors.New("session project key and id are required to prepare exec pids directory")
+	}
+	dir := sessionExecPIDsDir(stateRoot, session)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create session exec pids directory %s: %w", dir, err)
+	}
+	if canonical, err := evalSymlinksOrAbs(dir); err == nil {
+		dir = canonical
+	}
+	return dir, nil
+}
+
+// acquireExecLease takes a non-blocking exclusive advisory flock on
+// <sessionDir>/exec.lock and records holder metadata in exec-lease.json.
+func acquireExecLease(sessionDir string, sessionName string, owner string, execID string) (*execLease, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, newCLIError(ExitUsage, ErrCodeInvalidArgument, "--lease owner must not be empty", nil)
+	}
+	lockPath := filepath.Clean(sessionExecLockPath(sessionDir))
+	metaPath := filepath.Clean(sessionExecLeasePath(sessionDir))
+
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create exec lease directory %s: %w", filepath.Dir(lockPath), err)
+	}
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open exec lease lock %s: %w", lockPath, err)
+	}
+
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, formatExecLeaseContentionError(sessionName, metaPath)
+		}
+		return nil, fmt.Errorf("acquire exec lease lock %s: %w", lockPath, err)
+	}
+
+	meta := execLeaseMetadata{
+		Owner:     cleanOwner,
+		HostPID:   os.Getpid(),
+		ExecID:    execID,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+		return nil, fmt.Errorf("encode exec lease metadata: %w", err)
+	}
+	data = append(data, '\n')
+	if err := atomicWritePrivateFile(metaPath, data); err != nil {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+		return nil, fmt.Errorf("write exec lease metadata %s: %w", metaPath, err)
+	}
+
+	return &execLease{
+		lockFile: file,
+		metaPath: metaPath,
+		meta:     meta,
+	}, nil
+}
+
+// Release removes exec-lease.json while holding the advisory lock, then unlocks
+// and closes exec.lock.
+func (l *execLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.metaPath != "" {
+			_ = os.Remove(l.metaPath)
+		}
+		if l.lockFile != nil {
+			_ = unix.Flock(int(l.lockFile.Fd()), unix.LOCK_UN)
+			_ = l.lockFile.Close()
+		}
+	})
+}
+
+func formatExecLeaseContentionError(sessionName string, metaPath string) error {
+	label := strings.TrimSpace(sessionName)
+	if label == "" {
+		label = "unknown"
+	}
+	if holder, ok := readExecLeaseMetadataWithRetry(metaPath); ok {
+		if holder.Owner != "" && holder.StartedAt != "" {
+			return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %s exec lease already held by %s since %s", label, holder.Owner, holder.StartedAt), nil)
+		}
+		if holder.Owner != "" {
+			return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %s exec lease already held by %s", label, holder.Owner), nil)
+		}
+	}
+	return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %s exec lease already held", label), nil)
+}
+
+func readExecLeaseMetadata(metaPath string) (execLeaseMetadata, error) {
+	data, err := os.ReadFile(filepath.Clean(metaPath))
+	if err != nil {
+		return execLeaseMetadata{}, err
+	}
+	var meta execLeaseMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return execLeaseMetadata{}, err
+	}
+	return meta, nil
+}
+
+func readExecLeaseMetadataWithRetry(metaPath string) (execLeaseMetadata, bool) {
+	for attempt := range 10 {
+		meta, err := readExecLeaseMetadata(metaPath)
+		if err == nil && strings.TrimSpace(meta.Owner) != "" {
+			return meta, true
+		}
+		if attempt < 9 {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return execLeaseMetadata{}, false
+}
+
+// wrapExecCommandForProcessGroup wraps command in a POSIX sh invocation that
+// starts the target command in its own session/process group (via setsid when
+// available and not attached to a TTY) and records its PGID into
+// /run/work-exec/<execID>.pid before exec'ing the target command.
+func wrapExecCommandForProcessGroup(execID string, command []string, useTTY bool) []string {
+	pidFile := path.Join(containerExecPIDsDir, execID+".pid")
+	var script string
+	if useTTY {
+		script = `echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"`
+	} else {
+		script = `if command -v setsid >/dev/null 2>&1; then setsid sh -c 'echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"' _ "$@"; rc=$?; exit $rc; else echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"; fi`
+	}
+	wrapped := make([]string, 0, len(command)+5)
+	wrapped = append(wrapped, "sh", "-c", script, "_", pidFile)
+	wrapped = append(wrapped, command...)
+	return wrapped
+}
+
+func readTrackedPIDFile(pidPath string) (int, error) {
+	data, err := os.ReadFile(filepath.Clean(pidPath))
+	if err != nil {
+		return 0, err
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return 0, errors.New("empty pid file")
+	}
+	pid, err := strconv.Atoi(trimmed)
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("invalid pid %q", trimmed)
+	}
+	return pid, nil
+}
+
+func buildCleanupProcessGroupCommand(pid int) []string {
+	p := strconv.Itoa(pid)
+	script := fmt.Sprintf(
+		"kill -TERM -- -%s 2>/dev/null || kill -TERM %s 2>/dev/null || true; "+
+			"if kill -0 -- -%s 2>/dev/null || kill -0 %s 2>/dev/null; then "+
+			"sleep 0.5 2>/dev/null || sleep 1; "+
+			"kill -KILL -- -%s 2>/dev/null || kill -KILL %s 2>/dev/null || true; "+
+			"fi",
+		p, p, p, p, p, p,
+	)
+	return []string{"sh", "-c", script}
+}
+
+func buildSignalProcessGroupCommand(pid int, sig string) []string {
+	p := strconv.Itoa(pid)
+	script := fmt.Sprintf("kill -%s -- -%s 2>/dev/null || kill -%s %s 2>/dev/null", sig, p, sig, p)
+	return []string{"sh", "-c", script}
+}
+
+func cleanupContainerProcessGroup(rt containerRuntime, containerName string, pid int) {
+	if rt == nil || strings.TrimSpace(containerName) == "" || pid <= 0 {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), execCleanupTimeout)
+	defer cancel()
+	_ = rt.Exec(cleanupCtx, containerExecSpec{
+		ContainerName: containerName,
+		Command:       buildCleanupProcessGroupCommand(pid),
+	}, nil, io.Discard, io.Discard)
+}
+
+type trackedExecPID struct {
+	ExecID string
+	PID    int
+	Path   string
+}
+
+type killExecResult struct {
+	ExecID string `json:"exec_id"`
+	PID    int    `json:"pid"`
+	Signal string `json:"signal"`
+}
+
+type killJSONOutput struct {
+	SessionID    string           `json:"session_id"`
+	SessionName  string           `json:"session_name"`
+	Host         string           `json:"host"`
+	Signal       string           `json:"signal"`
+	Killed       []killExecResult `json:"killed"`
+	RemovedStale []string         `json:"removed_stale,omitempty"`
+}
+
+func normalizeKillSignal(raw string) (string, error) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	upper = strings.TrimPrefix(upper, "SIG")
+	switch upper {
+	case "", "TERM":
+		return "TERM", nil
+	case "KILL":
+		return "KILL", nil
+	default:
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("unsupported --signal %q; expected TERM or KILL", raw), nil)
+	}
+}
+
+func validateExecIDFilter(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, `/\`) || filepath.Base(trimmed) != trimmed {
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid --exec-id %q", raw), nil)
+	}
+	return trimmed, nil
+}
+
+func readValidTrackedPID(pidPath string) (int, bool) {
+	pid, err := readTrackedPIDFile(pidPath)
+	if err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+func scanTrackedExecPIDs(dir string, filterExecID string) ([]trackedExecPID, []string, error) {
+	if filterExecID != "" {
+		fullPath := filepath.Join(dir, filterExecID+".pid")
+		info, err := os.Stat(fullPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.IsDir() {
+			return nil, nil, nil
+		}
+		if pid, ok := readValidTrackedPID(fullPath); ok {
+			return []trackedExecPID{{ExecID: filterExecID, PID: pid, Path: fullPath}}, nil, nil
+		}
+		_ = os.Remove(fullPath)
+		return nil, []string{filterExecID}, nil
+	}
+
+	dirEntries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var tracked []trackedExecPID
+	var stale []string
+	for _, entry := range dirEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
+			continue
+		}
+		execID := strings.TrimSuffix(entry.Name(), ".pid")
+		fullPath := filepath.Join(dir, entry.Name())
+		pid, ok := readValidTrackedPID(fullPath)
+		if !ok {
+			_ = os.Remove(fullPath)
+			stale = append(stale, execID)
+			continue
+		}
+		tracked = append(tracked, trackedExecPID{
+			ExecID: execID,
+			PID:    pid,
+			Path:   fullPath,
+		})
+	}
+	return tracked, stale, nil
+}
+
+func (a *App) newKillCommand() *cobra.Command {
+	var signalFlag string
+	var execIDFlag string
+	var runtimeFlag string
+	var host string
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "kill SESSION",
+		Short: "Signal tracked exec process groups inside a running work session",
+		Example: "  work kill fix-auth\n" +
+			"  work kill fix-auth --signal KILL --json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sig, err := normalizeKillSignal(signalFlag)
+			if err != nil {
+				return err
+			}
+			cleanExecID, err := validateExecIDFilter(execIDFlag)
+			if err != nil {
+				return err
+			}
+
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
+				effectiveRuntime := runtimeFlag
+				if effectiveRuntime == "" {
+					effectiveRuntime = hostRuntime
+				}
+				remoteArgs := []string{"kill", args[0]}
+				if effectiveRuntime != "" {
+					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
+				}
+				if cmd.Flags().Changed("signal") || sig != "TERM" {
+					remoteArgs = append(remoteArgs, "--signal", sig)
+				}
+				if cleanExecID != "" {
+					remoteArgs = append(remoteArgs, "--exec-id", cleanExecID)
+				}
+				if jsonOutput {
+					remoteArgs = append(remoteArgs, "--json")
+					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+			}
+
+			if err := requireSupportedPlatform(); err != nil {
+				return err
+			}
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			stateRoot, err := cfg.StateRootPath()
+			if err != nil {
+				return err
+			}
+			store, err := a.openConfiguredStateStore(cfg)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.close() }()
+
+			session, err := store.resolveSession(cmd.Context(), args[0])
+			if err != nil {
+				return formatSessionLookupError(args[0], err)
+			}
+			rt, err := a.resolveSessionRuntime(cmd.Context(), cfg, session, runtimeFlag)
+			if err != nil {
+				return classifyRuntimeResolveError(err)
+			}
+			if err := rt.Available(cmd.Context()); err != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			}
+
+			state, err := rt.InspectState(cmd.Context(), session.ContainerName)
+			if err != nil {
+				return err
+			}
+
+			execPIDsDir := sessionExecPIDsDir(stateRoot, session)
+			tracked, stale, err := scanTrackedExecPIDs(execPIDsDir, cleanExecID)
+			if err != nil {
+				return err
+			}
+
+			killed := make([]killExecResult, 0, len(tracked))
+			if state != containerStateRunning {
+				for _, entry := range tracked {
+					_ = os.Remove(entry.Path)
+					stale = append(stale, entry.ExecID)
+				}
+			} else {
+				for _, entry := range tracked {
+					execErr := rt.Exec(cmd.Context(), containerExecSpec{
+						ContainerName: session.ContainerName,
+						Command:       buildSignalProcessGroupCommand(entry.PID, sig),
+					}, nil, io.Discard, io.Discard)
+					if execErr != nil {
+						_ = os.Remove(entry.Path)
+						stale = append(stale, entry.ExecID)
+						continue
+					}
+					killed = append(killed, killExecResult{
+						ExecID: entry.ExecID,
+						PID:    entry.PID,
+						Signal: sig,
+					})
+					if sig == "KILL" {
+						_ = os.Remove(entry.Path)
+					}
+				}
+			}
+
+			if len(killed) > 0 {
+				execIDs := make([]string, 0, len(killed))
+				pids := make([]int, 0, len(killed))
+				for _, item := range killed {
+					execIDs = append(execIDs, item.ExecID)
+					pids = append(pids, item.PID)
+				}
+				if _, err := store.appendEvent(cmd.Context(), session.ID, session.Name, eventSessionKilled, map[string]any{
+					"signal":       sig,
+					"killed_count": len(killed),
+					"exec_ids":     execIDs,
+					"pids":         pids,
+				}); err != nil {
+					return err
+				}
+			}
+
+			if jsonOutput {
+				return json.NewEncoder(a.out).Encode(killJSONOutput{
+					SessionID:    session.ID,
+					SessionName:  session.Name,
+					Host:         "local",
+					Signal:       sig,
+					Killed:       killed,
+					RemovedStale: stale,
+				})
+			}
+
+			if len(killed) == 0 && len(stale) == 0 {
+				_, _ = fmt.Fprintf(a.out, "No tracked exec processes found for session %s.\n", session.Name)
+				return nil
+			}
+			for _, item := range killed {
+				_, _ = fmt.Fprintf(a.out, "Signaled exec %s (pgid %d) with SIG%s\n", item.ExecID, item.PID, item.Signal)
+			}
+			for _, staleID := range stale {
+				_, _ = fmt.Fprintf(a.out, "Removed stale pid file for exec %s\n", staleID)
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&signalFlag, "signal", "s", "TERM", "signal to send to tracked process groups: TERM or KILL")
+	cmd.Flags().StringVar(&execIDFlag, "exec-id", "", "limit signaling to a specific tracked exec ID")
+	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime override: auto, docker, or apple")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
+	return cmd
+}

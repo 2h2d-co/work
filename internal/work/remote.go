@@ -74,22 +74,31 @@ func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, inte
 	if err != nil {
 		return err
 	}
+	protocolArgs := prependClientProtocolArgs(remoteWorkArgs)
 	allocateTTY := interactive && isTerminalReader(a.stdin)
-	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(remoteWorkArgs))
+	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(protocolArgs))
 
+	stderrCapture := &cappedBuffer{limit: remoteStderrCaptureLimit}
+	stderrWriter := io.Writer(stderrCapture)
+	if a.errOut != nil {
+		stderrWriter = io.MultiWriter(a.errOut, stderrCapture)
+	}
+
+	var runErr error
 	if a.remoteRunner != nil {
-		return a.remoteRunner(ctx, cleanHost, allocateTTY, remoteWorkArgs, a.stdin, stdout, a.errOut)
+		runErr = a.remoteRunner(ctx, cleanHost, allocateTTY, protocolArgs, a.stdin, stdout, stderrWriter)
+	} else {
+		sshArgs, buildErr := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, protocolArgs)
+		if buildErr != nil {
+			return buildErr
+		}
+		runErr = runProcess(ctx, "ssh", sshArgs, processOptions{
+			Stdin:  a.stdin,
+			Stdout: stdout,
+			Stderr: stderrWriter,
+		})
 	}
-
-	sshArgs, err := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, remoteWorkArgs)
-	if err != nil {
-		return err
-	}
-	return runProcess(ctx, "ssh", sshArgs, processOptions{
-		Stdin:  a.stdin,
-		Stdout: stdout,
-		Stderr: a.errOut,
-	})
+	return translateRemoteProtocolError(cleanHost, runErr, stderrCapture.String())
 }
 
 // dispatchRemoteJSONWithOptions dispatches a --json command over SSH and rewrites

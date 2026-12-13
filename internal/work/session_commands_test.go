@@ -474,25 +474,25 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if calls[0].host != "eminent-cattle" || calls[0].allocateTTY {
 		t.Fatalf("call[0] = %+v", calls[0])
 	}
-	if !slices.Equal(calls[0].args, []string{"on", "fix-bug", "--repos", "work", "--detach", "--json"}) {
+	if !slices.Equal(calls[0].args, prependClientProtocolArgs([]string{"on", "fix-bug", "--repos", "work", "--detach", "--json"})) {
 		t.Fatalf("call[0].args = %#v", calls[0].args)
 	}
-	if !slices.Equal(calls[1].args, []string{"exec", "sess-1", "--", "git", "status", "-s"}) {
+	if !slices.Equal(calls[1].args, prependClientProtocolArgs([]string{"exec", "sess-1", "--", "git", "status", "-s"})) {
 		t.Fatalf("call[1].args = %#v", calls[1].args)
 	}
-	if !slices.Equal(calls[2].args, []string{"stop", "sess-1"}) {
+	if !slices.Equal(calls[2].args, prependClientProtocolArgs([]string{"stop", "sess-1"})) {
 		t.Fatalf("call[2].args = %#v", calls[2].args)
 	}
-	if !slices.Equal(calls[3].args, []string{"list", "--json"}) {
+	if !slices.Equal(calls[3].args, prependClientProtocolArgs([]string{"list", "--json"})) {
 		t.Fatalf("call[3].args = %#v", calls[3].args)
 	}
-	if !slices.Equal(calls[4].args, []string{"rm", "sess-1", "--force", "--delete-branch"}) {
+	if !slices.Equal(calls[4].args, prependClientProtocolArgs([]string{"rm", "sess-1", "--force", "--delete-branch"})) {
 		t.Fatalf("call[4].args = %#v", calls[4].args)
 	}
-	if !slices.Equal(calls[5].args, []string{"prune", "--dry-run", "--json"}) {
+	if !slices.Equal(calls[5].args, prependClientProtocolArgs([]string{"prune", "--dry-run", "--json"})) {
 		t.Fatalf("call[5].args = %#v", calls[5].args)
 	}
-	if !slices.Equal(calls[6].args, []string{"doctor", "--runtime", "docker"}) {
+	if !slices.Equal(calls[6].args, prependClientProtocolArgs([]string{"doctor", "--runtime", "docker"})) {
 		t.Fatalf("call[6].args = %#v", calls[6].args)
 	}
 }

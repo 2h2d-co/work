@@ -718,6 +718,13 @@ func saveSessionSnapshot(
 		return snapshotManifest{}, session, fmt.Errorf("finalize snapshot %s: %w", snapID, err)
 	}
 	committed = true
+	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotSaved, map[string]any{
+		"snapshot_id": manifest.ID,
+		"label":       manifest.Label,
+		"repo_count":  len(manifest.Repos),
+	}); err != nil {
+		return snapshotManifest{}, session, err
+	}
 	return manifest, session, nil
 }
 
@@ -952,6 +959,14 @@ func restoreSessionSnapshot(
 	// plumbing commands see clean stat entries without altering staged state.
 	for _, item := range prepared {
 		_, _ = runGit(ctx, item.worktreePath, "update-index", "--refresh", "-q")
+	}
+
+	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
+		"snapshot_id": manifest.ID,
+		"label":       manifest.Label,
+		"repo_count":  len(manifest.Repos),
+	}); err != nil {
+		return snapshotManifest{}, session, err
 	}
 
 	return manifest, session, nil

@@ -448,7 +448,7 @@ repos = ["work"]
 	if remoteHost != "eminent-cattle" {
 		t.Fatalf("remoteHost = %q, want eminent-cattle", remoteHost)
 	}
-	if !slices.Equal(remoteArgs, []string{"on", "fix-auth", "--workspace", "~/dev/2h2d-co", "--repos", "work", "--runtime", "docker", "--detach", "--json"}) {
+	if !slices.Equal(remoteArgs, prependClientProtocolArgs([]string{"on", "fix-auth", "--workspace", "~/dev/2h2d-co", "--repos", "work", "--runtime", "docker", "--detach", "--json"})) {
 		t.Fatalf("remoteArgs = %#v", remoteArgs)
 	}
 

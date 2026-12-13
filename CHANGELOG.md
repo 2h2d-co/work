@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Add daemonless in-container repository attach for writable whole-workspace sessions via a POSIX `/run/work/work-attach` helper (advertised as `control_attach_helper` in `/run/work/session.json`) and a per-session `/run/work-control` request/response spool (`WORK_CONTROL_DIR`) polled while `work on`, `work resume`, `work exec`, or interactive `work fork` is active, enforcing strict `attach`-only validation, symlink/16 KiB size guards, pre-mounted `.git` verification without container restart, host-first CoW dependency hydration, `work trust`-gated `on_attach` hooks, SQLite persistence, atomic `session.json` refresh, and `repo.attached` lifecycle events (`via: "control_spool"`).
+- Add `--all-hosts` parallel fan-out to `work list` and `work status` across local state and all configured `[hosts.<alias>]` targets with bounded concurrency (8), per-host timeouts (15s), deterministic host/session sorting, `HOST`-prefixed tables and `[<host>]` status headers, and partial-failure `host_errors` reporting in `--json` mode.
+- Add side-effect-free `--plan [--json]` dry-run planning and `--progress=json` NDJSON stderr progress streaming on `work on` and `work attach`, strict transactional `--no-restart` on `work attach` (refusing before worktree or SQLite mutation when a running container requires restart), and typed CLI exit codes (`0` success, `1` internal, `2` usage/config, `3` not found, `4` conflict, `5` runtime/transport unavailable, `6` preparation failed, `7` policy/safety refused) with structured stderr JSON error envelopes when `--json` is requested.
+- Add exclusive non-blocking `work exec --lease OWNER` advisory locking (`exec.lock` + `exec-lease.json`, returning exit code `4` on contention), `--kill-on-exit` process-group tracking via `/run/work-exec` with automatic host-cancellation cleanup (defaulting to `true` when `--lease` is set), `work kill SESSION [--signal TERM|KILL] [--exec-id ID] [--host] [--json]` (recording `session.killed` events), and remote `--client-protocol 1` version negotiation returning exit code `5` (`transport_error`) on mismatch.
+- Add `work fork SRC NEW [--dirty] [--branch] [--owner] [--label] [--detach] [--no-deps] [--host] [--json]` to branch new isolated sessions from an existing session's exact Git `HEAD` or CoW-cloned uncommitted working tree, staged index, and cached dependencies across both `worktree` and `private` isolation modes.
+- Add resumable SQLite lifecycle event logging (`work events [SESSION] [--after ID] [--limit N] [--follow] [--host] [--json]`) backed by SQLite schema v5 (`session_events` table with idempotent v4-to-v5 migration), recording `session.created`, `session.forked`, `repo.attached`, `session.stopped`, `session.resumed`, `session.killed`, `snapshot.saved`, `snapshot.restored`, and `session.removed` with one-shot JSON arrays and 200ms daemonless `--follow` NDJSON streaming.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

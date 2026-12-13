@@ -1,0 +1,677 @@
+package work
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+)
+
+type sessionForkOptions struct {
+	SrcRef string
+	Name   string
+	Dirty  bool
+	Branch string
+	Owner  string
+	Labels map[string]string
+	NoDeps bool
+}
+
+type forkSessionJSONOutput struct {
+	sessionJSONOutput
+	SourceSessionID   string `json:"source_session_id"`
+	SourceSessionName string `json:"source_session_name"`
+	Dirty             bool   `json:"dirty"`
+}
+
+type forkRemoteArgsSpec struct {
+	SrcRef     string
+	NewName    string
+	Dirty      bool
+	Branch     string
+	Owner      string
+	Labels     []string
+	Detach     bool
+	NoDeps     bool
+	JSONOutput bool
+}
+
+func buildForkRemoteArgs(spec forkRemoteArgsSpec) []string {
+	args := []string{"fork", spec.SrcRef, spec.NewName}
+	if spec.Dirty {
+		args = append(args, "--dirty")
+	}
+	if strings.TrimSpace(spec.Branch) != "" {
+		args = append(args, "--branch", strings.TrimSpace(spec.Branch))
+	}
+	if strings.TrimSpace(spec.Owner) != "" {
+		args = append(args, "--owner", strings.TrimSpace(spec.Owner))
+	}
+	for _, label := range spec.Labels {
+		args = append(args, "--label", label)
+	}
+	if spec.Detach {
+		args = append(args, "--detach")
+	}
+	if spec.NoDeps {
+		args = append(args, "--no-deps")
+	}
+	if spec.JSONOutput {
+		args = append(args, "--json")
+	}
+	return args
+}
+
+func (a *App) newForkCommand() *cobra.Command {
+	var dirty bool
+	var branch string
+	var owner string
+	var labelFlags []string
+	var detach bool
+	var noDeps bool
+	var host string
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "fork SRC NEW [flags]",
+		Short: "Fork an existing work session into a new isolated session",
+		Long:  "Create a new isolated session starting from SRC's current Git HEAD (or its uncommitted working tree and staged index with --dirty), preserving workspace mode, isolation mode, profile, network settings, runtime, image, shell, container paths, and published ports.",
+		Example: "  work fork fix-auth fix-auth-alt\n" +
+			"  work fork fix-auth fix-auth-exp --dirty --detach --json",
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			srcRef := strings.TrimSpace(args[0])
+			newName := strings.TrimSpace(args[1])
+			if srcRef == "" {
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "source session reference is required", nil)
+			}
+			if newName == "" {
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "new session name is required", nil)
+			}
+			labels, err := parseLabelFlags(labelFlags)
+			if err != nil {
+				return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+			}
+
+			if isRemoteHost(host) {
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
+				remoteArgs := buildForkRemoteArgs(forkRemoteArgsSpec{
+					SrcRef:     srcRef,
+					NewName:    newName,
+					Dirty:      dirty,
+					Branch:     branch,
+					Owner:      owner,
+					Labels:     labelFlags,
+					Detach:     detach,
+					NoDeps:     noDeps,
+					JSONOutput: jsonOutput,
+				})
+				if jsonOutput {
+					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
+				}
+				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, !detach, forwardAgent, remoteArgs)
+			}
+
+			if err := requireSupportedPlatform(); err != nil {
+				return err
+			}
+			cfg, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			return a.runForkLocal(cmd.Context(), cfg, sessionForkOptions{
+				SrcRef: srcRef,
+				Name:   newName,
+				Dirty:  dirty,
+				Branch: branch,
+				Owner:  owner,
+				Labels: labels,
+				NoDeps: noDeps,
+			}, detach, jsonOutput)
+		},
+	}
+
+	cmd.Flags().BoolVar(&dirty, "dirty", false, "CoW-clone uncommitted tracked/untracked files, staged Git index, and local dependencies from SRC")
+	cmd.Flags().StringVar(&branch, "branch", "", "branch name to create or check out for forked repositories")
+	cmd.Flags().StringVar(&owner, "owner", "", "owner identifier for the forked session (defaults to SRC owner)")
+	cmd.Flags().StringArrayVar(&labelFlags, "label", nil, "metadata label in KEY=VALUE form (may be repeated; overrides SRC labels)")
+	cmd.Flags().BoolVarP(&detach, "detach", "d", false, "start forked container in the background without attaching a shell")
+	cmd.Flags().BoolVar(&noDeps, "no-deps", false, "skip copy-on-write dependency caching when forking cleanly")
+	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print forked session details as JSON (implies --detach)")
+	return cmd
+}
+
+func (a *App) runForkLocal(
+	ctx context.Context,
+	cfg *Config,
+	opts sessionForkOptions,
+	detach bool,
+	jsonOutput bool,
+) error {
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return err
+	}
+	store, err := a.openConfiguredStateStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.close() }()
+
+	// Fast-path validation before runtime/image checks.
+	srcSession, err := store.resolveSession(ctx, opts.SrcRef)
+	if err != nil {
+		return formatSessionLookupError(opts.SrcRef, err)
+	}
+	if existing, found, err := store.findSessionByName(ctx, opts.Name); err != nil {
+		return err
+	} else if found {
+		return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name), nil)
+	}
+	if _, err := resolveProfile(cfg, srcSession.Profile); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+
+	var projectCfg ProjectConfig
+	if strings.TrimSpace(srcSession.SourcePath) != "" {
+		var rawProjectCfg []byte
+		projectCfg, rawProjectCfg, _, err = loadProjectConfigWithRaw(srcSession.SourcePath)
+		if err != nil {
+			return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		}
+		if err := enforceProjectConfigTrustIfNeeded(ctx, store, cfg, srcSession.SourcePath, projectCfg, rawProjectCfg); err != nil {
+			return err
+		}
+	}
+
+	rt, err := a.resolveSessionRuntime(ctx, cfg, srcSession, "")
+	if err != nil {
+		return classifyRuntimeResolveError(err)
+	}
+	if err := rt.Available(ctx); err != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+	}
+
+	buildOut := a.out
+	if jsonOutput {
+		buildOut = a.errOut
+	}
+	if err := a.ensureImageReady(ctx, rt, cfg, srcSession.Image, srcSession.SourcePath, projectCfg, buildOut); err != nil {
+		return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err)
+	}
+
+	// Lock ordering: always acquire <stateRoot>/.sessions.lock BEFORE any per-session
+	// .session.lock to avoid deadlocks with `work on`, `work rm`, `work attach`, and `work snapshot`.
+	unlockSessions, err := acquireFileLock(sessionsLockPath(stateRoot))
+	if err != nil {
+		return err
+	}
+
+	if existing, found, err := store.findSessionByName(ctx, opts.Name); err != nil {
+		unlockSessions()
+		return err
+	} else if found {
+		unlockSessions()
+		return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name), nil)
+	}
+
+	srcSession, err = store.resolveSession(ctx, opts.SrcRef)
+	if err != nil {
+		unlockSessions()
+		return formatSessionLookupError(opts.SrcRef, err)
+	}
+	unlockSrc, err := acquireSessionLockIfDirExists(stateRoot, srcSession)
+	if err != nil {
+		unlockSessions()
+		return err
+	}
+
+	// Reload SRC under its per-session lock so AttachedRepos reflects concurrent attaches.
+	srcSession, err = store.getSession(ctx, srcSession.ID)
+	if err != nil {
+		unlockSrc()
+		unlockSessions()
+		return formatSessionLookupError(opts.SrcRef, err)
+	}
+
+	newSession, project, newSessionRoot, err := materializeForkedWorkspace(ctx, stateRoot, projectCfg, srcSession, opts, rt.Name())
+	if err != nil {
+		unlockSrc()
+		unlockSessions()
+		return err
+	}
+
+	// Preserve SRC's declared ports by copying <srcSessionDir>/ports.json if present.
+	srcSessionDir := sessionDirForRecord(stateRoot, srcSession)
+	srcPorts, portErr := loadSessionPorts(srcSessionDir)
+	if portErr != nil {
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		unlockSrc()
+		unlockSessions()
+		return portErr
+	}
+	if len(srcPorts) > 0 {
+		if err := saveSessionPorts(newSessionRoot, srcPorts); err != nil {
+			cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+			unlockSrc()
+			unlockSessions()
+			return err
+		}
+	}
+
+	if err := store.createSession(ctx, project, newSession); err != nil {
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		unlockSrc()
+		unlockSessions()
+		return err
+	}
+
+	// Acquire NEW's per-session lock before releasing SRC and global locks.
+	unlockNew, lockErr := acquireFileLock(filepath.Join(newSessionRoot, ".session.lock"))
+	unlockSrc()
+	unlockSessions()
+	if lockErr != nil {
+		_ = store.deleteSession(ctx, newSession.ID)
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		return lockErr
+	}
+
+	cleanupOnFailure := func(cause error) error {
+		a.unregisterSessionPitchfork(ctx, cfg, newSession)
+		_ = rt.Remove(ctx, newSession.ContainerName)
+		_ = store.deleteSession(ctx, newSession.ID)
+		unlockNew()
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		return cause
+	}
+
+	if _, blockedEnv := projectCfg.effectiveEnvPassthrough(cfg.Container.EnvPassthrough); len(blockedEnv) > 0 {
+		a.verbosef("ignoring work.toml env_passthrough keys not allowlisted in config.toml: %s", strings.Join(blockedEnv, ", "))
+	}
+
+	// Clean fork runs host-first CoW deps + post-start deps; --dirty already cloned
+	// SRC's working tree (including cached node_modules / .venv).
+	var pendingDeps []pendingDepTarget
+	if !opts.Dirty {
+		pendingDeps, err = a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, store, rt, newSession, newSession.AttachedRepos, opts.NoDeps)
+		if err != nil {
+			return cleanupOnFailure(err)
+		}
+	}
+
+	hostHome, _ := os.UserHomeDir()
+	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, newSession, hostHome)
+	if err != nil {
+		return cleanupOnFailure(err)
+	}
+	if err := rt.StartContainer(ctx, spec); err != nil {
+		return cleanupOnFailure(err)
+	}
+
+	if !opts.Dirty {
+		if err := a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, newSession, pendingDeps); err != nil {
+			return cleanupOnFailure(err)
+		}
+	}
+
+	if err := a.runOnCreateHooks(ctx, cfg, store, rt, newSession, projectCfg); err != nil {
+		return cleanupOnFailure(err)
+	}
+	if err := a.runOnAttachHooks(ctx, cfg, store, rt, newSession, newSession.AttachedRepos); err != nil {
+		return cleanupOnFailure(err)
+	}
+	if err := a.runOnStartHooks(ctx, cfg, store, rt, newSession, projectCfg); err != nil {
+		return cleanupOnFailure(err)
+	}
+
+	newSession.Status = sessionStatusRunning
+	newSession.UpdatedAt = time.Now()
+	if err := store.updateSessionStatus(ctx, newSession.ID, newSession.Status, newSession.UpdatedAt); err != nil {
+		unlockNew()
+		return err
+	}
+	if _, err := store.appendEvent(ctx, newSession.ID, newSession.Name, eventSessionForked, map[string]any{
+		"source_session_id":   srcSession.ID,
+		"source_session_name": srcSession.Name,
+		"dirty":               opts.Dirty,
+		"runtime":             newSession.Runtime,
+		"workspace_mode":      newSession.WorkspaceMode,
+		"isolation_mode":      effectiveSessionIsolationMode(newSession),
+		"branch":              newSession.Branch,
+	}); err != nil {
+		unlockNew()
+		return err
+	}
+	ports := a.inspectSessionPublishedPorts(ctx, cfg, rt, newSession, true, false)
+	unlockNew()
+
+	return a.finishForkSession(ctx, cfg, store, rt, srcSession, newSession, ports, opts.Dirty, detach, jsonOutput)
+}
+
+func (a *App) finishForkSession(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	srcSession sessionRecord,
+	newSession sessionRecord,
+	ports []publishedPort,
+	dirty bool,
+	detach bool,
+	jsonOutput bool,
+) error {
+	if jsonOutput {
+		base := sessionToJSON(newSession, "")
+		base.Ports = ports
+		return json.NewEncoder(a.out).Encode(forkSessionJSONOutput{
+			sessionJSONOutput: base,
+			SourceSessionID:   srcSession.ID,
+			SourceSessionName: srcSession.Name,
+			Dirty:             dirty,
+		})
+	}
+	if detach {
+		_, _ = fmt.Fprintf(a.out, "Forked session %s from %s (%s)\n", newSession.ID, srcSession.Name, newSession.Runtime)
+		_, _ = fmt.Fprintf(a.out, "Workspace: %s\n", newSession.RepoPath)
+		_, _ = fmt.Fprintf(a.out, "Container path: %s\n", newSession.ContainerProjectPath)
+		a.printPublishedPorts(ports)
+		return nil
+	}
+
+	stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, newSession)
+	defer stopRelay()
+	stopWatcher := a.maybeStartControlSpoolWatcher(ctx, cfg, store, rt, newSession)
+	defer stopWatcher()
+
+	return rt.Exec(ctx, containerExecSpec{
+		ContainerName: newSession.ContainerName,
+		Workdir:       newSession.ContainerProjectPath,
+		Command:       []string{newSession.Shell, "-l"},
+		Interactive:   true,
+		TTY:           isTerminalReader(a.stdin),
+	}, a.stdin, a.out, a.errOut)
+}
+
+type forkedRepoPair struct {
+	src attachedRepo
+	dst attachedRepo
+}
+
+func materializeForkedWorkspace(
+	ctx context.Context,
+	stateRoot string,
+	projectCfg ProjectConfig,
+	srcSession sessionRecord,
+	opts sessionForkOptions,
+	rtName string,
+) (sessionRecord, projectRecord, string, error) {
+	srcInfo, err := os.Lstat(filepath.Clean(srcSession.RepoPath))
+	if err != nil {
+		return sessionRecord{}, projectRecord{}, "", fmt.Errorf("stat source session workspace %s: %w", srcSession.RepoPath, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
+		return sessionRecord{}, projectRecord{}, "", fmt.Errorf("source session workspace %s is not a directory", srcSession.RepoPath)
+	}
+	canonicalSrcRoot, err := evalSymlinksOrAbs(srcSession.RepoPath)
+	if err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+
+	newID, err := newUUIDv4()
+	if err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+
+	projectKey := strings.TrimSpace(srcSession.ProjectKey)
+	if projectKey == "" {
+		projectKey = projectKeyForPath(srcSession.SourcePath)
+	}
+	branch := strings.TrimSpace(opts.Branch)
+	if branch == "" {
+		branch = defaultWorkBranch(opts.Name, newID)
+	}
+	isolationMode := effectiveSessionIsolationMode(srcSession)
+	containerHome := strings.TrimSpace(srcSession.ContainerHome)
+	if containerHome == "" {
+		containerHome = defaultContainerHome
+	}
+	workspaceMode := strings.TrimSpace(srcSession.WorkspaceMode)
+	if workspaceMode == "" {
+		workspaceMode = workspaceModeWorktree
+	}
+
+	sessionRoot, workspacePath, homePath, logsPath, err := createSessionDirectories(stateRoot, projectKey, newID)
+	if err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+
+	var attached []attachedRepo
+	cleanupWorktrees := func(cause error) (sessionRecord, projectRecord, string, error) {
+		cleanupSession := sessionRecord{IsolationMode: isolationMode}
+		for _, repo := range attached {
+			_ = removeAttachedRepo(ctx, cleanupSession, repo)
+		}
+		return sessionRecord{}, projectRecord{}, "", removeSessionRootOnError(sessionRoot, cause)
+	}
+
+	srcRepos := sessionReposForSnapshot(srcSession)
+	pairs := make([]forkedRepoPair, 0, len(srcRepos))
+
+	switch workspaceMode {
+	case workspaceModeWorktree, workspaceModeClone:
+		if len(srcRepos) == 0 {
+			return cleanupWorktrees(fmt.Errorf("source session %q has no Git repository to fork", srcSession.Name))
+		}
+		srcRepo := srcRepos[0]
+		newRepo, matErr := materializeForkedRepo(ctx, isolationMode, srcRepo, workspacePath, branch)
+		if matErr != nil {
+			return cleanupWorktrees(matErr)
+		}
+		attached = append(attached, newRepo)
+		pairs = append(pairs, forkedRepoPair{src: srcRepo, dst: newRepo})
+		workspacePath = newRepo.WorktreePath
+		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
+			if copyErr := copyIgnoredFiles(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored()); copyErr != nil {
+				return cleanupWorktrees(copyErr)
+			}
+		}
+	case workspaceModeWorkspace:
+		if err := os.Mkdir(workspacePath, 0o700); err != nil {
+			return cleanupWorktrees(fmt.Errorf("create forked workspace %s: %w", workspacePath, err))
+		}
+		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
+			if err := materializeWorkspaceControlFiles(srcSession.SourcePath, workspacePath); err != nil {
+				return cleanupWorktrees(err)
+			}
+			if err := copyIgnoredFiles(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored()); err != nil {
+				return cleanupWorktrees(err)
+			}
+		}
+		for _, srcRepo := range srcRepos {
+			rel, relErr := resolveSnapshotWorktreeRel(canonicalSrcRoot, srcRepo.WorktreePath)
+			if relErr != nil {
+				return cleanupWorktrees(relErr)
+			}
+			destRepo, destErr := resolveWorktreePathFromRel(workspacePath, rel)
+			if destErr != nil {
+				return cleanupWorktrees(destErr)
+			}
+			newRepo, matErr := materializeForkedRepo(ctx, isolationMode, srcRepo, destRepo, branch)
+			if matErr != nil {
+				return cleanupWorktrees(matErr)
+			}
+			attached = append(attached, newRepo)
+			pairs = append(pairs, forkedRepoPair{src: srcRepo, dst: newRepo})
+			if !opts.Dirty && strings.TrimSpace(srcRepo.SourcePath) != "" {
+				if copyErr := copyIgnoredFiles(srcRepo.SourcePath, newRepo.WorktreePath, false, nil); copyErr != nil {
+					return cleanupWorktrees(copyErr)
+				}
+			}
+		}
+	default:
+		return cleanupWorktrees(fmt.Errorf("unsupported workspace mode %q", workspaceMode))
+	}
+
+	if opts.Dirty {
+		if err := applyDirtyForkOverlay(ctx, canonicalSrcRoot, workspacePath, pairs); err != nil {
+			return cleanupWorktrees(err)
+		}
+	}
+
+	baseCommit := ""
+	if len(attached) == 1 && attached[0].BaseCommit != "" {
+		baseCommit = attached[0].BaseCommit
+	}
+
+	if canonicalWorkspace, evalErr := evalSymlinksOrAbs(workspacePath); evalErr == nil {
+		workspacePath = canonicalWorkspace
+	}
+	if canonicalHome, evalErr := evalSymlinksOrAbs(homePath); evalErr == nil {
+		homePath = canonicalHome
+	}
+
+	owner := srcSession.Owner
+	if strings.TrimSpace(opts.Owner) != "" {
+		owner = strings.TrimSpace(opts.Owner)
+	}
+	labels := maps.Clone(srcSession.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for k, v := range opts.Labels {
+		labels[k] = v
+	}
+
+	now := time.Now()
+	project := projectRecord{
+		Key:        projectKey,
+		SourcePath: srcSession.SourcePath,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	newSession := sessionRecord{
+		ID:                   newID,
+		ProjectKey:           projectKey,
+		SourcePath:           srcSession.SourcePath,
+		Name:                 opts.Name,
+		RepoPath:             workspacePath,
+		HomePath:             homePath,
+		LogsPath:             logsPath,
+		ContainerProjectPath: srcSession.ContainerProjectPath,
+		ContainerHome:        containerHome,
+		ContainerName:        "work-" + newID,
+		Runtime:              rtName,
+		WorkspaceMode:        workspaceMode,
+		IsolationMode:        isolationMode,
+		AttachedRepos:        attached,
+		Image:                srcSession.Image,
+		Shell:                srcSession.Shell,
+		Branch:               branch,
+		BaseCommit:           baseCommit,
+		Owner:                owner,
+		Labels:               labels,
+		Profile:              srcSession.Profile,
+		Offline:              srcSession.Offline,
+		Status:               sessionStatusStarting,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	return newSession, project, sessionRoot, nil
+}
+
+func materializeForkedRepo(
+	ctx context.Context,
+	isolationMode string,
+	srcRepo attachedRepo,
+	destPath string,
+	branch string,
+) (attachedRepo, error) {
+	headSHA, err := gitResolveCommit(ctx, srcRepo.WorktreePath, "HEAD")
+	if err != nil {
+		return attachedRepo{}, fmt.Errorf("resolve HEAD for repo %q in %s: %w", srcRepo.Name, srcRepo.WorktreePath, err)
+	}
+
+	if strings.TrimSpace(isolationMode) == isolationPrivate {
+		// In private isolation, commits created inside SRC exist only in SRC's private .git,
+		// so clone from SRC's worktree and preserve the original host SourcePath metadata.
+		repo, err := createPrivateGitRepo(ctx, srcRepo.Name, srcRepo.WorktreePath, destPath, branch, headSHA)
+		if err != nil {
+			return attachedRepo{}, err
+		}
+		if strings.TrimSpace(srcRepo.SourcePath) != "" {
+			repo.SourcePath = srcRepo.SourcePath
+		}
+		return repo, nil
+	}
+
+	sourceRepo := srcRepo.SourcePath
+	if strings.TrimSpace(sourceRepo) == "" {
+		sourceRepo = srcRepo.WorktreePath
+	}
+	return createLinkedWorktree(ctx, srcRepo.Name, sourceRepo, destPath, branch, headSHA)
+}
+
+func applyDirtyForkOverlay(
+	ctx context.Context,
+	srcWorkspaceRoot string,
+	dstWorkspaceRoot string,
+	pairs []forkedRepoPair,
+) error {
+	// Step 1: Copy each attached repo's Git index before syncing working-tree files
+	// so staged changes carry over while NEW keeps its own branch and HEAD ref.
+	for _, pair := range pairs {
+		if err := copyRepoGitIndex(ctx, pair.src.WorktreePath, pair.dst.WorktreePath); err != nil {
+			return fmt.Errorf("copy git index for repo %q: %w", pair.src.Name, err)
+		}
+	}
+
+	// Step 2: CoW-clone SRC's working tree into NEW in-place while skipping all .git
+	// entries (preserving NEW's worktree pointer files or private .git directories).
+	if err := syncTreeInPlace(srcWorkspaceRoot, dstWorkspaceRoot); err != nil {
+		return fmt.Errorf("clone dirty workspace from %s to %s: %w", srcWorkspaceRoot, dstWorkspaceRoot, err)
+	}
+
+	// Step 3: Refresh each repo's Git index stat cache against the cloned files
+	// without altering staged changes.
+	for _, pair := range pairs {
+		_, _ = runGit(ctx, pair.dst.WorktreePath, "update-index", "--refresh", "-q")
+	}
+	return nil
+}
+
+func copyRepoGitIndex(ctx context.Context, srcWorktree string, dstWorktree string) error {
+	srcIdx, err := gitIndexPath(ctx, srcWorktree)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(srcIdx)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat source git index %s: %w", srcIdx, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("source git index %s is not a regular file", srcIdx)
+	}
+	dstIdx, err := gitIndexPath(ctx, dstWorktree)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Clean(srcIdx))
+	if err != nil {
+		return fmt.Errorf("read source git index %s: %w", srcIdx, err)
+	}
+	if err := atomicWritePrivateFile(dstIdx, data); err != nil {
+		return fmt.Errorf("write forked git index %s: %w", dstIdx, err)
+	}
+	return nil
+}

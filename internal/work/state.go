@@ -15,7 +15,7 @@ import (
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
 )
 
-const stateDBVersion = 4
+const stateDBVersion = 5
 
 const (
 	workspaceModeWorktree  = "worktree"
@@ -242,7 +242,7 @@ func migrateStateDB(db *sql.DB) error {
 			`CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_key, updated_at_unix DESC)`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS sessions_name_unique_idx ON sessions(name)`,
 			`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
-			`PRAGMA user_version = 4`,
+			`PRAGMA user_version = 5`,
 		}
 		for _, statement := range statements {
 			if _, err := tx.Exec(statement); err != nil {
@@ -250,6 +250,9 @@ func migrateStateDB(db *sql.DB) error {
 			}
 		}
 		if err := ensureV040SchemaInTx(tx); err != nil {
+			return err
+		}
+		if err := ensureEventsSchemaInTx(tx); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -302,8 +305,11 @@ func migrateStateDB(db *sql.DB) error {
 	if err := ensureV040SchemaInTx(tx); err != nil {
 		return err
 	}
+	if err := ensureEventsSchemaInTx(tx); err != nil {
+		return err
+	}
 	if version < stateDBVersion {
-		if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
+		if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
 			return err
 		}
 	}

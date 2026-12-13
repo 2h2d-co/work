@@ -774,7 +774,7 @@ ssh = "remote-box"
 	if gotFetchHost != "remote-box" {
 		t.Fatalf("remote fetch host = %q, want remote-box", gotFetchHost)
 	}
-	wantSubArgs := []string{"fetch", "demo", "--repo", "api", "--branch", "imported", "--json"}
+	wantSubArgs := prependClientProtocolArgs([]string{"fetch", "demo", "--repo", "api", "--branch", "imported", "--json"})
 	if !slices.Equal(gotFetchArgs, wantSubArgs) {
 		t.Fatalf("remote fetch args = %v, want %v", gotFetchArgs, wantSubArgs)
 	}

@@ -573,16 +573,16 @@ func TestRemoteHostForwardingForTrustProfileAndOffline(t *testing.T) {
 	if len(calls) != 4 {
 		t.Fatalf("expected 4 remote calls, got %d", len(calls))
 	}
-	if !slices.Equal(calls[0], []string{"on", "sec-remote", "--profile", "review", "--offline", "--detach"}) {
+	if !slices.Equal(calls[0], prependClientProtocolArgs([]string{"on", "sec-remote", "--profile", "review", "--offline", "--detach"})) {
 		t.Fatalf("call[0] = %#v", calls[0])
 	}
-	if !slices.Equal(calls[1], []string{"trust", "--json", "/srv/repo"}) {
+	if !slices.Equal(calls[1], prependClientProtocolArgs([]string{"trust", "--json", "/srv/repo"})) {
 		t.Fatalf("call[1] = %#v", calls[1])
 	}
-	if !slices.Equal(calls[2], []string{"trust", "--list", "--json"}) {
+	if !slices.Equal(calls[2], prependClientProtocolArgs([]string{"trust", "--list", "--json"})) {
 		t.Fatalf("call[2] = %#v", calls[2])
 	}
-	if !slices.Equal(calls[3], []string{"untrust", "--json", "/srv/repo"}) {
+	if !slices.Equal(calls[3], prependClientProtocolArgs([]string{"untrust", "--json", "/srv/repo"})) {
 		t.Fatalf("call[3] = %#v", calls[3])
 	}
 }

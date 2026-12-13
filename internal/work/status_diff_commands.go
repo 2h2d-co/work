@@ -133,6 +133,7 @@ func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host s
 
 func (a *App) newStatusCommand() *cobra.Command {
 	var host string
+	var allHosts bool
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -140,6 +141,15 @@ func (a *App) newStatusCommand() *cobra.Command {
 		Short: "Show live container and Git status for one or all work sessions",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if allHosts {
+				if cmd.Flags().Changed("host") || strings.TrimSpace(host) != "" {
+					return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--all-hosts cannot be combined with --host", nil)
+				}
+				if len(args) > 0 {
+					return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--all-hosts cannot be combined with a SESSION argument", nil)
+				}
+				return a.runAllHostsStatus(cmd.Context(), jsonOutput)
+			}
 			if isRemoteHost(host) {
 				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
 				remoteArgs := []string{"status"}
@@ -205,12 +215,21 @@ func (a *App) newStatusCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&allHosts, "all-hosts", false, "query local and all configured remote hosts in parallel")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
 
 func (a *App) printSessionStatus(s sessionStatusOutput) {
-	_, _ = fmt.Fprintf(a.out, "Session: %s (%s) [%s]\n", s.Name, s.ID, s.Status)
+	a.printSessionStatusWithHost(s, "")
+}
+
+func (a *App) printSessionStatusWithHost(s sessionStatusOutput, hostPrefix string) {
+	if hostPrefix != "" {
+		_, _ = fmt.Fprintf(a.out, "[%s] Session: %s (%s) [%s]\n", hostPrefix, s.Name, s.ID, s.Status)
+	} else {
+		_, _ = fmt.Fprintf(a.out, "Session: %s (%s) [%s]\n", s.Name, s.ID, s.Status)
+	}
 	_, _ = fmt.Fprintf(a.out, "Runtime: %s  Branch: %s  Path: %s\n", s.Runtime, s.Branch, s.ContainerPath)
 	if s.Owner != "" {
 		_, _ = fmt.Fprintf(a.out, "Owner:   %s\n", s.Owner)

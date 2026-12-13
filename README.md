@@ -10,20 +10,23 @@ Commands are organized into four groups in `work --help`:
 
 ### Session Lifecycle
 ```sh
-work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--base REF] [--mount-path PATH] [--runtime auto|docker|apple] [--isolation worktree|private] [--profile NAME] [--offline] [-p|--port [NAME:]PORT]... [--pitchfork] [--host SSH_HOST|ALIAS] [--copy-env] [--no-deps] [--if-exists error|reuse] [--owner OWNER] [--label KEY=VAL] [--detach] [--json] [-- cmd...]
+work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--base REF] [--mount-path PATH] [--runtime auto|docker|apple] [--isolation worktree|private] [--profile NAME] [--offline] [-p|--port [NAME:]PORT]... [--pitchfork] [--host SSH_HOST|ALIAS] [--copy-env] [--no-deps] [--if-exists error|reuse] [--owner OWNER] [--label KEY=VAL] [--plan] [--progress=json] [--detach] [--json] [-- cmd...]
+work fork <src> <new> [--dirty] [--branch BRANCH] [--owner OWNER] [--label KEY=VAL] [--detach] [--no-deps] [--host SSH_HOST|ALIAS] [--json]
 work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [-- cmd...]
-work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--env KEY=VAL] [--stdin] [--tty] [--host SSH_HOST|ALIAS] -- <cmd...>
+work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--env KEY=VAL] [--stdin] [--tty] [--lease OWNER] [--kill-on-exit] [--host SSH_HOST|ALIAS] -- <cmd...>
+work kill <session> [--signal TERM|KILL] [--exec-id ID] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--json]
 work stop <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
-work list [--host SSH_HOST|ALIAS] [--json]
-work status [session] [--host SSH_HOST|ALIAS] [--json]
+work list [--host SSH_HOST|ALIAS] [--all-hosts] [--json]
+work status [session] [--host SSH_HOST|ALIAS] [--all-hosts] [--json]
 work path <session> [--host SSH_HOST|ALIAS]
+work events [session] [--after ID] [--limit N] [--follow] [--host SSH_HOST|ALIAS] [--json]
 work rm <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--delete-branch] [--force]
 work prune [--dry-run] [--deps-older-than DURATION] [--all-deps] [--host SSH_HOST|ALIAS] [--json]
 ```
 
 ### Workspace & Git
 ```sh
-work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-deps] [--no-restart] [--host SSH_HOST|ALIAS] [--json]
+work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-deps] [--no-restart] [--plan] [--progress=json] [--host SSH_HOST|ALIAS] [--json]
 work diff <session> [--repo NAME] [--stat] [--host SSH_HOST|ALIAS] [--json]
 work fetch <session> [--repo NAME] [--branch TARGET_BRANCH] [--host SSH_HOST|ALIAS] [--json]
 work snapshot save <session> [label] [--host SSH_HOST|ALIAS] [--json]
@@ -105,7 +108,7 @@ cloudflare = false
 # repos = ["api"]
 ```
 
-Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v4) at `~/.local/state/work/work.db`.
+Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v5) at `~/.local/state/work/work.db`.
 
 Projects or workspaces may also provide an optional `work.toml` (host-level `container.env_passthrough` acts as the allowlist for forwarded host variables, `work.toml` cannot weaken global `read_only_root = true` or `container.isolation = "private"`, cannot reference a `containerfile` outside the project root, and executable fields—`[hooks]`, `init`, custom `[deps]` commands, or custom `container.containerfile`—require explicit approval via `work trust <dir>` or global `[trust] paths`):
 
@@ -152,14 +155,24 @@ When `state.root` lives on a copy-on-write filesystem (macOS APFS `clonefile` or
 - **Single Git repository:** creates a linked worktree on `work/<slug>-<shortid>` (or `--branch`) and mounts it at `/dev/<repo-name>`.
 - **Whole workspace root:** copies non-repo root control files (`AGENTS.md`, `.pi/`, `mise.toml`, `knowledge-base/`, etc.) while skipping child Git repos and heavy directories, mounts the workspace at `/dev/<workspace-name>`, and lazily attaches child repos via `--repos` (auto-attaching when a workspace has 4 or fewer child repos, or 0 up front for larger workspaces).
 
-On Docker, `work` pre-mounts each discovered child repository's `.git` common directory (never its working tree) at its host path, so running `work attach <session> <repo>...` materializes additional child repos inside `/dev/<workspace>` with **zero container restart** — running shells, agents, and dev servers stay alive.
+On Docker, `work` pre-mounts each discovered child repository's `.git` common directory (never its working tree) at its host path, so running `work attach <session> <repo>...` materializes additional child repos inside `/dev/<workspace>` with **zero container restart** — running shells, agents, and dev servers stay alive. Pass `--no-restart` to guarantee transactional refusal (exit `7` / `restart_required`) before mutating worktrees or SQLite if a running container lacks a required `.git` mount.
 
-### Private Git isolation, snapshots, manifest & hooks, and loopback ports
+Inside writable whole-workspace sessions (`read_only_workspace = false`), agents can also attach additional child repos directly from inside the container without a background host daemon by invoking `/run/work/work-attach <repo>...` (advertised as `control_attach_helper` in `/run/work/session.json`). Requests flow over a per-session `/run/work-control` spool polled only while `work on`, `work resume`, `work exec`, or interactive `work fork` is active, enforcing strict `attach`-only validation, symlink/size guards, pre-mounted `.git` checks, host-first CoW deps, and `work trust`-gated `on_attach` hooks.
+
+### Private Git isolation, snapshots, forks, manifest & hooks, and loopback ports
 
 - **Private Git isolation (`--isolation private` / `container.isolation = "private"`):** CoW-clones each repository's `.git` directory into the session workspace (excluding host `worktrees/`, `hooks/`, and transient index/merge state) so the container mounts **zero host `.git` directories** and still supports zero-restart `work attach`. Bring verified commits back to host branches with `work fetch <session> [--repo NAME] [--branch TARGET]` (runs `git -c core.hooksPath=/dev/null -c fetch.fsckObjects=true fetch --no-tags`).
 - **CoW workspace snapshots (`work snapshot`):** `work snapshot save <session> [label]` captures an instant CoW checkpoint of the workspace tree plus every attached repo's Git `HEAD` and index (in both `worktree` and `private` modes). `work snapshot restore <session> <snapshot>` reverts `HEAD`, index, and files in-place without recreating the container or changing the bind-mounted workspace root inode.
-- **In-container session manifest & lifecycle hooks:** every container bind-mounts `/run/work/session.json` read-only (schema v1 with `session_id`, `name`, `workspace_mode`, `isolation_mode`, `profile`, `offline`, `attached_repos`, and `available_repos`, refreshed atomically on `work attach` and `work resume`). Repositories can declare `[hooks]` (`on_create`, `on_attach`, `on_start`) in `work.toml` (gated by `work trust`).
+- **Session forks (`work fork SRC NEW [--dirty]`):** branches a new isolated session from `SRC`'s current Git `HEAD` (or CoW-clones uncommitted tracked/untracked files, staged Git index, and local dependencies with `--dirty`) across both `worktree` and `private` isolation modes while preserving workspace mode, profile, network settings, runtime, image, shell, container paths, and declared ports without affecting `SRC`.
+- **In-container session manifest & lifecycle hooks:** every container bind-mounts `/run/work/session.json` read-only (schema v1 with `session_id`, `name`, `workspace_mode`, `isolation_mode`, `profile`, `offline`, `attached_repos`, `available_repos`, and `control_attach_helper`, refreshed atomically on `work attach`, `work resume`, and control-spool attaches). Repositories can declare `[hooks]` (`on_create`, `on_attach`, `on_start`) in `work.toml` (gated by `work trust`).
 - **Loopback port publishing & Pitchfork proxy:** declare ports via repeatable `--port`/`-p [NAME:]PORT`, `work.toml` `ports` / `container.ports`, or `pitchfork.toml` `[daemons.<name>]` auto-discovery. Ports are published strictly on host `127.0.0.1`, surfaced in `work on` and `work status --json`, and optionally registered with local Pitchfork `2.37+` (`--pitchfork` or `[ports] pitchfork = true`).
+
+## Automation contracts, leases, process-group kill, and lifecycle events
+
+- **Dry-run plans & JSON progress:** pass `--plan [--json]` on `work on` or `work attach` for side-effect-free planning (including read-only dependency cache classification), and `--progress=json` to stream NDJSON phase updates to stderr while keeping stdout valid JSON.
+- **Typed exit codes & JSON error envelopes:** commands exit with stable codes — `0` success, `1` internal error, `2` usage/config error, `3` not found, `4` conflict (duplicate session or exec lease contention), `5` runtime/transport unavailable (including remote protocol mismatch), `6` preparation failed, and `7` policy/safety refused (untrusted `work.toml`, dirty worktree on `work rm`, or `restart_required` under `--no-restart`). When `--json` is passed, errors emit a single structured `{"error":{"code":"...","exit_code":N,"message":"..."}}` JSON object on stderr.
+- **Exclusive exec leases & process-group kill:** pass `work exec SESSION --lease OWNER -- <cmd...>` to acquire a non-blocking advisory lock (`exec.lock` + `exec-lease.json`, exiting `4` with holder details on contention). Tracked execs (`--kill-on-exit`, defaulting to `true` when `--lease` is set) record their in-container process group ID under `/run/work-exec`, automatically terminate that process group on host cancellation, and can be signaled on demand via `work kill SESSION [--signal TERM|KILL] [--exec-id ID] [--json]`.
+- **Resumable lifecycle events (`work events`):** SQLite schema v5 records `session.created`, `session.forked`, `repo.attached`, `session.stopped`, `session.resumed`, `session.killed`, `snapshot.saved`, `snapshot.restored`, and `session.removed`. Replay from any cursor with `work events [SESSION] [--after ID] [--limit N] [--json]` or stream live NDJSON events with `work events --follow --json`.
 
 ## Base image & baked Mise tooling
 
@@ -189,14 +202,18 @@ When baking from a host `mise.toml`, `work` automatically filters macOS-only too
 
 ## Remote execution
 
-Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over SSH:
+Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over SSH (negotiating `--client-protocol 1` automatically and failing with exit code `5` on version mismatch):
 
 ```sh
 work on 2h2d-co/fix-auth --host eminent-cattle --detach --json
-work exec fix-auth --host eminent-cattle -- git -C work status
+work exec fix-auth --host eminent-cattle --lease agent-1 -- git -C work status
+work list --all-hosts --json
+work status --all-hosts
 work stop fix-auth --host eminent-cattle
 work rm fix-auth --host eminent-cattle --delete-branch
 ```
+
+Use `--all-hosts` on `work list` or `work status` to query local state and all configured `[hosts.<alias>]` targets concurrently (bounded concurrency 8, 15s per-host timeout), surfacing partial host failures in stderr warnings (text mode) or `host_errors` (`--json` mode).
 
 ## Development
 

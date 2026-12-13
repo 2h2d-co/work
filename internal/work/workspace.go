@@ -1133,8 +1133,9 @@ func buildContainerStartSpec(
 	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, stateRoot, runtime.GOOS)
 	mounts = append(mounts, cacheMounts...)
 
+	var controlMounted bool
 	if strings.TrimSpace(stateRoot) != "" && strings.TrimSpace(session.ProjectKey) != "" && strings.TrimSpace(session.ID) != "" {
-		manifestDir, err := writeSessionManifest(stateRoot, session)
+		manifestDir, err := writeSessionManifest(stateRoot, cfg, session)
 		if err != nil {
 			return containerStartSpec{}, err
 		}
@@ -1142,6 +1143,26 @@ func buildContainerStartSpec(
 			Source:   manifestDir,
 			Target:   containerManifestMountDir,
 			ReadOnly: true,
+		})
+		if sessionControlEnabled(cfg, session) {
+			controlDir, err := prepareSessionControlDir(stateRoot, session)
+			if err != nil {
+				return containerStartSpec{}, err
+			}
+			mounts = append(mounts, mountSpec{
+				Source:   controlDir,
+				Target:   containerControlMountDir,
+				ReadOnly: false,
+			})
+			controlMounted = true
+		}
+		execPIDsDir, err := prepareSessionExecPIDsDir(stateRoot, session)
+		if err != nil {
+			return containerStartSpec{}, err
+		}
+		mounts = append(mounts, mountSpec{
+			Source: execPIDsDir,
+			Target: containerExecPIDsDir,
 		})
 	}
 
@@ -1175,6 +1196,9 @@ func buildContainerStartSpec(
 		"MISE_TRUSTED_CONFIG_PATHS=" + canonicalRoot + ":" + containerHome + ":" + containerMiseDataDir,
 		"WORK_SESSION_ID=" + session.ID,
 		"WORK_SESSION_NAME=" + session.Name,
+	}
+	if controlMounted {
+		env = append(env, controlDirEnvName+"="+containerControlMountDir)
 	}
 	env = append(env, formatGitConfigEnv(gitOverrides)...)
 	env = append(env, cacheEnv...)

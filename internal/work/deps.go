@@ -740,7 +740,7 @@ func (a *App) prepareHostDepsForAttachedReposWithStore(
 		}
 	}()
 
-	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
+	linuxPlatform := currentTargetLinuxPlatform()
 	var pending []pendingDepTarget
 	for _, repo := range repos {
 		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(repo.SourcePath)
@@ -759,7 +759,7 @@ func (a *App) prepareHostDepsForAttachedReposWithStore(
 				activeStore = openedStore
 			}
 			if err := requireTrustedProjectConfig(ctx, activeStore, cfg, repo.SourcePath, rawBytes); err != nil {
-				return nil, err
+				return nil, wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
 		}
 		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
@@ -807,7 +807,7 @@ func (a *App) prepareHostDepTarget(
 	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
 		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", repo.Name, spec.ID, cacheHash)
 		if applyErr := applyDepCacheToWorktree(exactDir, manifest, targetRoot); applyErr != nil {
-			return pendingDepTarget{}, false, fmt.Errorf("apply cached deps %s for %s: %w", spec.ID, repo.Name, applyErr)
+			return pendingDepTarget{}, false, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("apply cached deps %s for %s: %v", spec.ID, repo.Name, applyErr), applyErr)
 		}
 		// Touch cached entry mtime so host-level TTL reflects last-used time.
 		now := time.Now()
@@ -893,7 +893,7 @@ func (a *App) completeContainerDepsForSessionWithStore(
 				activeStore = openedStore
 			}
 			if err := requireTrustedProjectConfig(ctx, activeStore, effectiveCfg, item.repo.SourcePath, rawBytes); err != nil {
-				return err
+				return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
 		}
 		if err := a.completeSingleContainerDepTarget(ctx, rt, session, item); err != nil {
@@ -921,7 +921,7 @@ func (a *App) completeSingleContainerDepTarget(
 	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
 		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", item.repo.Name, item.spec.ID, item.cacheHash)
 		if applyErr := applyDepCacheToWorktree(exactDir, manifest, item.targetRoot); applyErr != nil {
-			return fmt.Errorf("apply cached deps %s for %s: %w", item.spec.ID, item.repo.Name, applyErr)
+			return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("apply cached deps %s for %s: %v", item.spec.ID, item.repo.Name, applyErr), applyErr)
 		}
 		now := time.Now()
 		_ = os.Chtimes(exactDir, now, now)
@@ -950,16 +950,154 @@ func (a *App) completeSingleContainerDepTarget(
 	}, nil, a.errOut, a.errOut)
 	if execErr != nil {
 		if item.spec.Explicit {
-			return fmt.Errorf("dependency install for %s/%s (%q) failed: %w", item.repo.Name, item.spec.ID, item.spec.Command, execErr)
+			return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("dependency install for %s/%s (%q) failed: %v", item.repo.Name, item.spec.ID, item.spec.Command, execErr), execErr)
 		}
 		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", item.repo.Name, item.spec.ID, item.spec.Command, execErr)
 		return nil
 	}
 
 	if capErr := captureDepCacheFromWorktree(item.targetCacheDir, item.spec, item.cacheHash, item.targetRoot); capErr != nil {
-		return fmt.Errorf("capture dep cache %s for %s: %w", item.spec.ID, item.repo.Name, capErr)
+		return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("capture dep cache %s for %s: %v", item.spec.ID, item.repo.Name, capErr), capErr)
 	}
 	return nil
+}
+
+const (
+	depPlanStatusHit         = "hit"
+	depPlanStatusNearHit     = "near_hit"
+	depPlanStatusColdMiss    = "cold_miss"
+	depPlanStatusDisabled    = "disabled"
+	depPlanStatusUnsupported = "unsupported"
+)
+
+type depPlanItem struct {
+	Repo   string `json:"repo"`
+	Target string `json:"target"`
+	Status string `json:"status"`
+}
+
+type plannedDepRepo struct {
+	Name             string
+	SourcePath       string
+	ContainerWorkdir string
+}
+
+func currentTargetLinuxPlatform() string {
+	return targetLinuxPlatformForArch(runtime.GOARCH)
+}
+
+func resolveImageKeyForDeps(ctx context.Context, rt containerRuntime, image string) string {
+	imageKey := strings.TrimSpace(image)
+	if rt != nil && imageKey != "" {
+		if id, err := rt.ImageID(ctx, imageKey); err == nil && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	return imageKey
+}
+
+// supportsCoWReadOnly probes copy-on-write support for dir's filesystem by
+// walking up to the nearest existing ancestor directory without creating dir.
+func supportsCoWReadOnly(dir string) bool {
+	probeDir := filepath.Clean(dir)
+	for {
+		info, err := os.Stat(probeDir)
+		if err == nil && info.IsDir() {
+			break
+		}
+		parent := filepath.Dir(probeDir)
+		if parent == probeDir {
+			return false
+		}
+		probeDir = parent
+	}
+	src, err := os.CreateTemp(probeDir, ".work-cow-probe-src-*")
+	if err != nil {
+		return false
+	}
+	srcPath := src.Name()
+	defer func() { _ = os.Remove(srcPath) }()
+
+	if _, err := src.WriteString("cow-probe"); err != nil {
+		_ = src.Close()
+		return false
+	}
+	if err := src.Close(); err != nil {
+		return false
+	}
+	dstPath := srcPath + ".dst"
+	defer func() { _ = os.Remove(dstPath) }()
+	return cloneFileNative(srcPath, dstPath, 0o600) == nil
+}
+
+// planDepsForRepos inspects each planned repository's dependency targets and
+// classifies cache state without creating directories, lockfiles, or worktrees.
+func planDepsForRepos(
+	cfg *Config,
+	stateRoot string,
+	imageKey string,
+	repos []plannedDepRepo,
+	noDeps bool,
+) ([]depPlanItem, error) {
+	items := make([]depPlanItem, 0)
+	if len(repos) == 0 {
+		return items, nil
+	}
+	globalDisabled := noDeps || !cfg.DepsAutoEnabled()
+	cowSupported := false
+	if !globalDisabled {
+		cowSupported = supportsCoWReadOnly(stateRoot)
+	}
+	linuxPlatform := currentTargetLinuxPlatform()
+
+	for _, repo := range repos {
+		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
+		if err != nil {
+			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		}
+		repoDisabled := globalDisabled || (repoProjectCfg.Deps.Enabled != nil && !*repoProjectCfg.Deps.Enabled)
+		inspectCfg := repoProjectCfg
+		if repoDisabled {
+			inspectCfg.Deps.Enabled = nil
+		}
+		specs, err := resolveRepoDepTargets(repo.SourcePath, inspectCfg)
+		if err != nil {
+			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err))
+		}
+		for _, spec := range specs {
+			status := depPlanStatusColdMiss
+			switch {
+			case repoDisabled:
+				status = depPlanStatusDisabled
+			case !cowSupported:
+				status = depPlanStatusUnsupported
+			default:
+				targetWorkdir := repo.ContainerWorkdir
+				if spec.Dir != "" && spec.Dir != "." {
+					targetWorkdir = path.Join(targetWorkdir, spec.Dir)
+				}
+				cacheHash, hashErr := computeDepCacheHash(repo.SourcePath, spec, targetWorkdir, imageKey)
+				if hashErr != nil {
+					return nil, fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, hashErr)
+				}
+				targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
+				exactDir := filepath.Join(targetCacheDir, cacheHash)
+				if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+					status = depPlanStatusHit
+				} else if !isNpmCleanInstallCommand(spec.Command) {
+					if _, _, hasPrev := findLatestDepDir(targetCacheDir, cacheHash); hasPrev {
+						status = depPlanStatusNearHit
+					}
+				}
+			}
+			items = append(items, depPlanItem{
+				Repo:   repo.Name,
+				Target: spec.ID,
+				Status: status,
+			})
+		}
+	}
+	return items, nil
 }
 
 // cacheDepsForAttachedRepos applies CoW-backed Linux dependency caches (or

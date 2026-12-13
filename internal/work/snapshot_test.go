@@ -740,8 +740,8 @@ ssh = "remote-box"
 			if gotTTY {
 				t.Fatal("expected allocateTTY=false for snapshot command")
 			}
-			if !slices.Equal(gotArgs, tc.wantArgs) {
-				t.Fatalf("forwarded args = %#v, want %#v", gotArgs, tc.wantArgs)
+			if !slices.Equal(gotArgs, prependClientProtocolArgs(tc.wantArgs)) {
+				t.Fatalf("forwarded args = %#v, want %#v", gotArgs, prependClientProtocolArgs(tc.wantArgs))
 			}
 
 			if !slices.Contains(tc.cliArgs, "--json") {
