@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- Default the built-in `restricted` profile to `isolation = "private"` (still overridable via `--isolation worktree`), isolate `~/.codex` and `~/.gemini/antigravity-cli` into the disposable session home with zero host bind mounts in `restricted` and `review` profiles, mount discovered host package caches read-only in `review` profiles (with writable per-session `XDG_CACHE_HOME` and `GOCACHE`), and skip host-home cache discovery in `restricted` profiles in favor of `<state.root>/cache` or `state.cache_root`.
+- Default built-in `pnpm` auto-hydration to `--ignore-scripts --ignore-pnpmfile` and `uv` auto-hydration to `--no-install-project --no-install-workspace` (adding `--no-build` for untrusted repositories), and bump dependency cache keys to `deps-v2` hashing normalized target paths, `exclude_subdirs`, and a SHA-256 target path suffix.
+- Bind-mount host `~/.pi/agent/npm` and `~/.pi/agent/git` read-only into session homes instead of bulk-copying them, and pre-mount discovered child-repo Pi and Claude transcript directories on Apple `container` as well as Docker.
+
+### Fixed
+
+- Harden `work rm`, `work snapshot restore`, `work fork`, and `work fetch` against data loss: stop running containers before re-checking non-force `work rm` safety, check unattached Git repositories, local branches, detached `HEAD`, `refs/stash`, missing `control-files.json`, and `copied-ignored.json` baselines, preserve pre-existing branches on non-force `work rm --delete-branch`, guard `work snapshot restore` against branches checked out in other worktrees, reject linked `work fork --branch` mismatches, pin default `work fetch` to the recorded session branch, and resolve sessions by exact UUID, exact name, or unique >=4-character UUID prefix.
+- Harden remote SSH transport, concurrency, and Linux SSH relays: forward `--remote-json-errors` and `--watchdog-stdin` on remote `work exec` so `--status-fd` accurately distinguishes pre-exec CLI errors (`kind: "work_error"`) from command exits (`kind: "command"`) and SSH drops trigger lease and process-group cleanup, buffer remote stderr and map SSH exit `255` to exit `5` (`transport_error`) with a single JSON error envelope, keep Linux SSH relay socket paths under 100 bytes while dynamically toggling `commit.gpgsign`/`tag.gpgsign` per exec via `GIT_CONFIG_PARAMETERS`, and serialize `work prune` and `work rm` with non-blocking `.session.lock` and `removing` state markers.
+- Refresh control watcher `.alive` markers periodically and ignore stale markers in `/run/work/work-attach`, validate mounts on stopped containers for `work attach --no-restart` while completing deferred `PendingPrep` hooks and dependency hydration on next start, run workspace and branch rollbacks under a bounded `context.WithoutCancel` timeout, make `--plan` CoW detection zero-write while inspecting `--base` config via `git show` and validating `--if-exists reuse` compatibility, forward explicit `--offline=false` to remote hosts, and restrict control-file diff path normalization to Git headers and `--stat` lines.
+
+### Security
+
+- Enforce symlink containment and FD-pinned `os.Root` isolation across container-writable host operations: validate canonical roots for `copy_ignored` (gating `.env` / `.env.*` behind `--copy-env`) and relative repo paths, reject symlink components across `copy_ignored` destinations, dependency cache capture/apply, 2-level workspace attach/remove, control-spool I/O, session-home repopulation, tree syncs, and Linux SSH relay sockets, and harden CoW and copy primitives with `CLONE_NOFOLLOW` / `O_NOFOLLOW`.
+- Validate session `.git` and `.git/index` boundaries before host Git and index operations (requiring a real `.git` directory in `private` sessions, a `.git` file strictly under `<commonGitDir>/worktrees` in `worktree` sessions, and a non-symlink direct `.git/index` child), and apply read-only `.git` overlays (`hooks`, `config`, `config.worktree`, `worktrees/*/config.worktree`, and bounded `modules/**/{config,config.worktree,hooks}`) on both Docker and Apple `container` runtimes.
+- Harden host-side Git config overrides via NUL-delimited `GIT_CONFIG_COUNT`/`KEY`/`VALUE` enumeration (including symlink-safe `<commonGitDir>/modules/**/config`, `core.askPass=false`, and `core.gitProxy=false`, failing closed on parse errors), restrict `~/.config/git` copies to the allowlist (`config`, `ignore`, `attributes`, `allowed_signers`), and require `work trust` (returning exit `7` / `untrusted_config`) when `work.toml` sets `container.image`, `container.shell`, `container.runtime`, or `container.ssh = true` (never allowing `work.toml` to enable SSH when global `container.ssh` is `false`).
+
 ## [0.5.1] - 2026-12-14
 
 ### Added
