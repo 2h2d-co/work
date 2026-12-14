@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -333,29 +334,30 @@ func (a *App) newOnCommand() *cobra.Command {
 			)
 			if isRemoteHost(rHost) {
 				remoteArgs := buildOnRemoteArgs(onRemoteArgsSpec{
-					Name:          rName,
-					WorkspacePath: rWS,
-					WorkspaceRoot: rWSRoot,
-					Repos:         rRepos,
-					Branch:        branch,
-					BaseRef:       baseRef,
-					MountPath:     mountPath,
-					RuntimeFlag:   rRuntime,
-					IsolationFlag: strings.TrimSpace(isolationFlag),
-					CopyEnv:       copyEnv,
-					NoDeps:        effectiveNoDeps,
-					IfExists:      ifExists,
-					Owner:         owner,
-					Labels:        labelFlags,
-					Ports:         portFlags,
-					Pitchfork:     pitchforkProxy,
-					Profile:       profile,
-					Offline:       offline,
-					Detach:        detach,
-					Plan:          plan,
-					Progress:      resolvedProgress,
-					JSONOutput:    jsonOutput,
-					TrailingCmd:   trailingCmd,
+					Name:            rName,
+					WorkspacePath:   rWS,
+					WorkspaceRoot:   rWSRoot,
+					Repos:           rRepos,
+					Branch:          branch,
+					BaseRef:         baseRef,
+					MountPath:       mountPath,
+					RuntimeFlag:     rRuntime,
+					IsolationFlag:   strings.TrimSpace(isolationFlag),
+					CopyEnv:         copyEnv,
+					NoDeps:          effectiveNoDeps,
+					IfExists:        ifExists,
+					Owner:           owner,
+					Labels:          labelFlags,
+					Ports:           portFlags,
+					Pitchfork:       pitchforkProxy,
+					Profile:         profile,
+					Offline:         offline,
+					OfflineExplicit: cmd.Flags().Changed("offline"),
+					Detach:          detach,
+					Plan:            plan,
+					Progress:        resolvedProgress,
+					JSONOutput:      jsonOutput,
+					TrailingCmd:     trailingCmd,
 				})
 				if jsonOutput {
 					return a.dispatchRemoteJSONWithOptions(cmd.Context(), rHost, rHost, forwardAgent, remoteArgs)
@@ -429,29 +431,30 @@ func (a *App) newOnCommand() *cobra.Command {
 }
 
 type onRemoteArgsSpec struct {
-	Name          string
-	WorkspacePath string
-	WorkspaceRoot bool
-	Repos         []string
-	Branch        string
-	BaseRef       string
-	MountPath     string
-	RuntimeFlag   string
-	IsolationFlag string
-	CopyEnv       bool
-	NoDeps        bool
-	IfExists      string
-	Owner         string
-	Labels        []string
-	Ports         []string
-	Pitchfork     bool
-	Profile       string
-	Offline       bool
-	Detach        bool
-	Plan          bool
-	Progress      string
-	JSONOutput    bool
-	TrailingCmd   []string
+	Name            string
+	WorkspacePath   string
+	WorkspaceRoot   bool
+	Repos           []string
+	Branch          string
+	BaseRef         string
+	MountPath       string
+	RuntimeFlag     string
+	IsolationFlag   string
+	CopyEnv         bool
+	NoDeps          bool
+	IfExists        string
+	Owner           string
+	Labels          []string
+	Ports           []string
+	Pitchfork       bool
+	Profile         string
+	Offline         bool
+	OfflineExplicit bool
+	Detach          bool
+	Plan            bool
+	Progress        string
+	JSONOutput      bool
+	TrailingCmd     []string
 }
 
 func buildOnRemoteArgs(spec onRemoteArgsSpec) []string {
@@ -506,6 +509,8 @@ func buildOnRemoteArgs(spec onRemoteArgsSpec) []string {
 	}
 	if spec.Offline {
 		args = append(args, "--offline")
+	} else if spec.OfflineExplicit {
+		args = append(args, "--offline=false")
 	}
 	if spec.Detach {
 		args = append(args, "--detach")
@@ -675,11 +680,13 @@ func hasOnAttachHooksForRepos(repos []attachedRepo) bool {
 func validateReuseCompatibility(ctx context.Context, opts sessionCreateOptions, session sessionRecord) error {
 	var mismatches []string
 
+	var detectedMode string
 	if strings.TrimSpace(opts.WorkspacePath) != "" || opts.WorkspaceExplicit {
 		target, err := detectWorkspaceTarget(ctx, opts.WorkspacePath, opts.ForceWorkspaceRoot)
 		if err != nil {
 			return classifyWorkspaceTargetError(err)
 		}
+		detectedMode = target.Mode
 		existingSource := strings.TrimSpace(session.SourcePath)
 		if existingSource != "" {
 			if canonicalExisting, evalErr := evalSymlinksOrAbs(existingSource); evalErr == nil {
@@ -688,6 +695,32 @@ func validateReuseCompatibility(ctx context.Context, opts sessionCreateOptions, 
 			if target.SourcePath != existingSource {
 				mismatches = append(mismatches, fmt.Sprintf("workspace (existing %q, requested %q)", existingSource, target.SourcePath))
 			}
+		}
+	} else if opts.ForceWorkspaceRoot {
+		detectedMode = workspaceModeWorkspace
+	}
+	if detectedMode != "" {
+		existingMode := strings.TrimSpace(session.WorkspaceMode)
+		if existingMode != "" && detectedMode != existingMode {
+			mismatches = append(mismatches, fmt.Sprintf("workspace mode (existing %q, requested %q)", existingMode, detectedMode))
+		}
+	}
+
+	if reqMountPath := strings.TrimSpace(opts.MountPath); reqMountPath != "" {
+		if err := validateContainerAbsPath("--mount-path", reqMountPath); err != nil {
+			return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+		}
+		cleanReq := path.Clean(reqMountPath)
+		existingMount := strings.TrimSpace(session.ContainerProjectPath)
+		if existingMount != "" && cleanReq != path.Clean(existingMount) {
+			mismatches = append(mismatches, fmt.Sprintf("mount-path (existing %q, requested %q)", path.Clean(existingMount), cleanReq))
+		}
+	}
+
+	if reqBranch := strings.TrimSpace(opts.Branch); reqBranch != "" {
+		existingBranch := strings.TrimSpace(session.Branch)
+		if existingBranch != "" && reqBranch != existingBranch {
+			mismatches = append(mismatches, fmt.Sprintf("branch (existing %q, requested %q)", existingBranch, reqBranch))
 		}
 	}
 
@@ -1191,24 +1224,52 @@ func (a *App) newAttachCommand() *cobra.Command {
 			// Strict transactional --no-restart: refuse BEFORE creating any worktrees
 			// or mutating SQLite if attaching requires restarting a running or stopped
 			// container, or if the runtime is unavailable to verify mounts.
-			if noRestart && len(toAttach) > 0 && !isPrivateIsolationSession(session) {
+			willRecreate := false
+			if len(toAttach) > 0 && !isPrivateIsolationSession(session) {
 				if attachRT == nil {
-					if attachRTErr != nil {
-						return attachRTErr
+					if noRestart {
+						if attachRTErr != nil {
+							return attachRTErr
+						}
+						return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, "container runtime unavailable to verify mounts for --no-restart", nil)
 					}
-					return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, "container runtime unavailable to verify mounts for --no-restart", nil)
+				} else {
+					needsRestart, state, blockingRepo, missingMount, checkErr := checkAttachReposNeedRestart(attachCtx, attachRT, session, toAttach)
+					if checkErr != nil {
+						return checkErr
+					}
+					if noRestart && (state == containerStateRunning || state == containerStateStopped) && needsRestart {
+						return newCLIError(
+							ExitPolicyRefused,
+							ErrCodeRestartRequired,
+							fmt.Sprintf("attaching %q to %s session %q requires restarting container %s to mount %s; omit --no-restart to allow container restart", blockingRepo, state, session.Name, session.ContainerName, missingMount),
+							nil,
+						)
+					}
+					willRecreate = !noRestart && state != containerStateMissing && needsRestart
 				}
-				needsRestart, state, blockingRepo, missingMount, checkErr := checkAttachReposNeedRestart(attachCtx, attachRT, session, toAttach)
-				if checkErr != nil {
-					return checkErr
+			}
+
+			// Pre-check work.toml trust for every newly requested repository (and
+			// workspace root if the container will be recreated) before creating
+			// worktrees or recreating a live running container.
+			for _, relRepo := range toAttach {
+				sourceRepo := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
+				repoCfg, repoRaw, _, cfgErr := loadProjectConfigWithRaw(sourceRepo)
+				if cfgErr != nil {
+					return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
 				}
-				if (state == containerStateRunning || state == containerStateStopped) && needsRestart {
-					return newCLIError(
-						ExitPolicyRefused,
-						ErrCodeRestartRequired,
-						fmt.Sprintf("attaching %q to %s session %q requires restarting container %s to mount %s; omit --no-restart to allow container restart", blockingRepo, state, session.Name, session.ContainerName, missingMount),
-						nil,
-					)
+				if err := enforceProjectConfigTrustIfNeeded(attachCtx, store, cfg, sourceRepo, repoCfg, repoRaw); err != nil {
+					return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
+				}
+			}
+			if willRecreate && strings.TrimSpace(session.SourcePath) != "" {
+				wsCfg, wsRaw, _, cfgErr := loadProjectConfigWithRaw(session.SourcePath)
+				if cfgErr != nil {
+					return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
+				}
+				if err := enforceProjectConfigTrustIfNeeded(attachCtx, store, cfg, session.SourcePath, wsCfg, wsRaw); err != nil {
+					return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 				}
 			}
 
@@ -1245,7 +1306,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 					progress.Emit(progressPhaseDepsHost, progressStatusSkipped, "disabled")
 				} else {
 					progress.Emit(progressPhaseDepsHost, progressStatusStarted, fmt.Sprintf("%d repo(s)", len(newlyAttached)))
-					pendingDeps, err = a.prepareHostDepsForAttachedReposWithStore(attachCtx, cfg, store, attachRT, session, newlyAttached, effectiveNoDeps)
+					pendingDeps, err = a.prepareHostDepsForAttachedReposWithRecreate(attachCtx, cfg, store, attachRT, session, newlyAttached, effectiveNoDeps, willRecreate)
 					if err != nil {
 						rollbackNewlyAttached(false)
 						progress.Emit(progressPhaseDepsHost, progressStatusError, err.Error())

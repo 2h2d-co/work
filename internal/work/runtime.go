@@ -79,6 +79,7 @@ type containerRuntime interface {
 	Available(ctx context.Context) error
 	ImageExists(ctx context.Context, image string) (bool, error)
 	ImageID(ctx context.Context, image string) (string, error)
+	ContainerImageID(ctx context.Context, name string) (string, error)
 	BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error
 	StartContainer(ctx context.Context, spec containerStartSpec) error
 	StopContainer(ctx context.Context, name string) error
@@ -225,6 +226,18 @@ func (d *dockerRuntime) ImageID(ctx context.Context, image string) (string, erro
 			return "", nil
 		}
 		return "", fmt.Errorf("inspect docker image ID %s: %w: %s", image, err, stderr)
+	}
+	return strings.TrimSpace(stdout), nil
+}
+
+func (d *dockerRuntime) ContainerImageID(ctx context.Context, name string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{.Image}}", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect docker container image ID %s: %w: %s", name, err, stderr)
 	}
 	return strings.TrimSpace(stdout), nil
 }
@@ -504,6 +517,88 @@ func (a *appleRuntime) ImageID(ctx context.Context, image string) (string, error
 		return "", fmt.Errorf("inspect Apple container image ID %s: %w: %s", image, err, stderr)
 	}
 	return parseAppleImageInspectID(stdout), nil
+}
+
+func (a *appleRuntime) ContainerImageID(ctx context.Context, name string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect Apple container image ID %s: %w: %s", name, err, stderr)
+	}
+	id, ref := parseAppleContainerImageInspect(stdout)
+	if id != "" {
+		return id, nil
+	}
+	if ref != "" {
+		return a.ImageID(ctx, ref)
+	}
+	return "", nil
+}
+
+type appleContainerImageInfo struct {
+	ID         string                      `json:"id"`
+	Digest     string                      `json:"digest"`
+	Reference  string                      `json:"reference"`
+	Descriptor appleImageInspectDescriptor `json:"descriptor"`
+	Index      appleImageInspectDescriptor `json:"index"`
+}
+
+func (img appleContainerImageInfo) imageID() string {
+	for _, candidate := range []string{
+		img.Descriptor.Digest,
+		img.Index.Digest,
+		img.Digest,
+		img.ID,
+	} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type appleContainerInspectEntry struct {
+	Image         appleContainerImageInfo `json:"image"`
+	Configuration struct {
+		Image appleContainerImageInfo `json:"image"`
+	} `json:"configuration"`
+}
+
+func (e appleContainerInspectEntry) imageIDAndRef() (string, string) {
+	if id := e.Configuration.Image.imageID(); id != "" {
+		return id, strings.TrimSpace(e.Configuration.Image.Reference)
+	}
+	if id := e.Image.imageID(); id != "" {
+		return id, strings.TrimSpace(e.Image.Reference)
+	}
+	if ref := strings.TrimSpace(e.Configuration.Image.Reference); ref != "" {
+		return "", ref
+	}
+	return "", strings.TrimSpace(e.Image.Reference)
+}
+
+func parseAppleContainerImageInspect(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return "", ""
+	}
+	var entries []appleContainerInspectEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+		for _, entry := range entries {
+			if id, ref := entry.imageIDAndRef(); id != "" || ref != "" {
+				return id, ref
+			}
+		}
+		return "", ""
+	}
+	var single appleContainerInspectEntry
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		return single.imageIDAndRef()
+	}
+	return "", ""
 }
 
 type appleImageInspectDescriptor struct {

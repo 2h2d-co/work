@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1144,6 +1146,12 @@ func projectKeyForPath(path string) string {
 	}
 	replacer := strings.NewReplacer("/", "-", `\`, "-", ":", "-")
 	return "--" + replacer.Replace(cleaned) + "--"
+}
+
+func uniquePathKey(p string) string {
+	cleaned := filepath.Clean(p)
+	sum := sha256.Sum256([]byte(cleaned))
+	return projectKeyForPath(cleaned) + "-" + hex.EncodeToString(sum[:4])
 }
 
 func slugifyName(name string) string {

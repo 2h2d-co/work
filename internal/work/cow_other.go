@@ -18,3 +18,7 @@ func cloneDirNative(_ string, _ string) error {
 func cloneOpenFileToRootNative(_ *os.File, _ *os.Root, _ string, _ os.FileMode) error {
 	return syscall.EOPNOTSUPP
 }
+
+func supportsCoWStatfs(_ string) bool {
+	return false
+}

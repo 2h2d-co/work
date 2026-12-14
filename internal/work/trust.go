@@ -164,7 +164,12 @@ func requireTrustedProjectConfig(ctx context.Context, store *stateStore, cfg *Co
 	if pathErr != nil {
 		workTOMLPath = filepath.Clean(filepath.Join(root, "work.toml"))
 	}
-	return fmt.Errorf("untrusted work.toml at %s; run 'work trust %s' to allow", workTOMLPath, filepath.Dir(workTOMLPath))
+	return newCLIError(
+		ExitPolicyRefused,
+		ErrCodeUntrustedConfig,
+		fmt.Sprintf("untrusted work.toml at %s; run 'work trust %s' to allow", workTOMLPath, filepath.Dir(workTOMLPath)),
+		nil,
+	)
 }
 
 func enforceProjectConfigTrustIfNeeded(ctx context.Context, store *stateStore, cfg *Config, root string, projectCfg ProjectConfig, rawBytes []byte) error {

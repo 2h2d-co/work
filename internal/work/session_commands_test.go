@@ -15,32 +15,34 @@ import (
 )
 
 type fakeRuntime struct {
-	name            string
-	availableErr    error
-	imageID         string
-	imageMissing    bool
-	states          map[string]containerState
-	mounts          map[string][]mountSpec
-	ports           map[string][]publishedPort
-	nextHostPort    int
-	startedSpecs    []containerStartSpec
-	stopped         []string
-	execSpecs       []containerExecSpec
-	execHandler     func(spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error
-	removed         []string
-	ensureStartedOf []string
-	builtTags       []string
-	builtOpts       []buildImageOptions
+	name              string
+	availableErr      error
+	imageID           string
+	imageMissing      bool
+	states            map[string]containerState
+	containerImageIDs map[string]string
+	mounts            map[string][]mountSpec
+	ports             map[string][]publishedPort
+	nextHostPort      int
+	startedSpecs      []containerStartSpec
+	stopped           []string
+	execSpecs         []containerExecSpec
+	execHandler       func(spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error
+	removed           []string
+	ensureStartedOf   []string
+	builtTags         []string
+	builtOpts         []buildImageOptions
 }
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
-		name:         runtimeDocker,
-		imageID:      "sha256:abcdef0123456789deadbeef",
-		states:       make(map[string]containerState),
-		mounts:       make(map[string][]mountSpec),
-		ports:        make(map[string][]publishedPort),
-		nextHostPort: 49152,
+		name:              runtimeDocker,
+		imageID:           "sha256:abcdef0123456789deadbeef",
+		states:            make(map[string]containerState),
+		containerImageIDs: make(map[string]string),
+		mounts:            make(map[string][]mountSpec),
+		ports:             make(map[string][]publishedPort),
+		nextHostPort:      49152,
 	}
 }
 
@@ -55,6 +57,15 @@ func (f *fakeRuntime) ImageExists(_ context.Context, _ string) (bool, error) {
 func (f *fakeRuntime) ImageID(_ context.Context, _ string) (string, error) {
 	return f.imageID, nil
 }
+func (f *fakeRuntime) ContainerImageID(_ context.Context, name string) (string, error) {
+	if id, ok := f.containerImageIDs[name]; ok && strings.TrimSpace(id) != "" {
+		return id, nil
+	}
+	if state, ok := f.states[name]; ok && state != containerStateMissing {
+		return f.imageID, nil
+	}
+	return "", nil
+}
 func (f *fakeRuntime) BuildImage(_ context.Context, opts buildImageOptions, out, _ io.Writer) error {
 	f.builtTags = append(f.builtTags, opts.Tag)
 	f.builtOpts = append(f.builtOpts, opts)
@@ -67,6 +78,10 @@ func (f *fakeRuntime) BuildImage(_ context.Context, opts buildImageOptions, out,
 func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec) error {
 	f.startedSpecs = append(f.startedSpecs, spec)
 	f.states[spec.Name] = containerStateRunning
+	if f.containerImageIDs == nil {
+		f.containerImageIDs = make(map[string]string)
+	}
+	f.containerImageIDs[spec.Name] = f.imageID
 	f.mounts[spec.Name] = slices.Clone(spec.Mounts)
 	if len(spec.Ports) > 0 {
 		published := make([]publishedPort, 0, len(spec.Ports))
@@ -138,6 +153,7 @@ func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, stdin io.R
 func (f *fakeRuntime) Remove(_ context.Context, name string) error {
 	f.removed = append(f.removed, name)
 	delete(f.states, name)
+	delete(f.containerImageIDs, name)
 	delete(f.mounts, name)
 	delete(f.ports, name)
 	return nil

@@ -886,6 +886,19 @@ func prepareSessionHomeAndMounts(
 			if err := copyAllowedEntriesInRoot(hostPiAgent, destPiAgentRoot, piAllowedEntries); err != nil {
 				return nil, nil, fmt.Errorf("copy Pi agent config: %w", err)
 			}
+			for _, roSubdir := range []string{"npm", "git"} {
+				hostSubdir := filepath.Join(hostPiAgent, roSubdir)
+				if subInfo, subErr := os.Stat(hostSubdir); subErr == nil && subInfo.IsDir() {
+					if err := ensureSessionHomeDir(destPiAgentRoot, roSubdir); err != nil {
+						return nil, nil, err
+					}
+					mounts = append(mounts, mountSpec{
+						Source:   hostSubdir,
+						Target:   path.Join(containerHome, ".pi", "agent", roSubdir),
+						ReadOnly: true,
+					})
+				}
+			}
 			hostNotesRoot := filepath.Join(hostPiAgent, "notes-telemetry")
 			notesInfo, notesErr := os.Stat(hostNotesRoot)
 			hasNotesRoot := notesErr == nil && notesInfo.IsDir()
@@ -1368,7 +1381,7 @@ func collectWorkspaceGitDirs(ctx context.Context, session sessionRecord, rtName 
 	return gitDirs, safeDirs
 }
 
-func collectSessionChildRepoNames(session sessionRecord, rtName string) []string {
+func collectSessionChildRepoNames(session sessionRecord) []string {
 	if session.WorkspaceMode != workspaceModeWorkspace {
 		return nil
 	}
@@ -1388,7 +1401,7 @@ func collectSessionChildRepoNames(session sessionRecord, rtName string) []string
 	for _, repo := range session.AttachedRepos {
 		add(repo.Name)
 	}
-	if rtName == runtimeDocker && strings.TrimSpace(session.SourcePath) != "" {
+	if strings.TrimSpace(session.SourcePath) != "" {
 		if discovered, err := discoverChildGitRepos(session.SourcePath); err == nil {
 			for _, relRepo := range discovered {
 				add(relRepo)
@@ -1466,7 +1479,7 @@ func buildContainerStartSpec(
 		}
 	}
 
-	childRepoNames := collectSessionChildRepoNames(session, rtName)
+	childRepoNames := collectSessionChildRepoNames(session)
 	homeMounts, gitOverrides, err := prepareSessionHomeAndMounts(
 		profile.Tools,
 		session.HomePath,

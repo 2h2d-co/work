@@ -136,6 +136,7 @@ func (a *App) runInit(
 	if err := store.close(); err != nil {
 		return err
 	}
+	_ = supportsCoW(stateRoot)
 	_, _ = fmt.Fprintf(a.out, "Initialized %s\n", path)
 	_, _ = fmt.Fprintf(a.out, "State root: %s\n", stateRoot)
 	return nil

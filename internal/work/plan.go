@@ -237,13 +237,19 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 		defer func() { _ = store.close() }()
 		if existing, found, findErr := store.findSessionByName(ctx, opts.Name); findErr != nil {
 			return findErr
-		} else if found && opts.IfExists != ifExistsReuse {
-			return newCLIError(
-				ExitConflict,
-				ErrCodeConflict,
-				fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name),
-				nil,
-			)
+		} else if found {
+			if opts.IfExists != ifExistsReuse {
+				return newCLIError(
+					ExitConflict,
+					ErrCodeConflict,
+					fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name),
+					nil,
+				)
+			}
+			if err := validateReuseCompatibility(ctx, opts, existing); err != nil {
+				return err
+			}
+			return a.runOnPlanReuseLocal(ctx, cfg, store, stateRoot, existing, opts, jsonOutput)
 		}
 	}
 
@@ -283,6 +289,7 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 	isolationMode := resolveEffectiveIsolationModeWithProfile(cfg, resolvedProf, projectCfg, opts.IsolationOverride)
 	offline := opts.Offline || resolvedProf.Network == networkNone
 
+	baseRef := strings.TrimSpace(opts.BaseRef)
 	reposToAttach := make([]string, 0)
 	var plannedRepos []plannedDepRepo
 	switch target.Mode {
@@ -292,6 +299,7 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 			Name:             target.Name,
 			SourcePath:       target.SourcePath,
 			ContainerWorkdir: canonicalPath,
+			BaseRef:          baseRef,
 		})
 	case workspaceModeWorkspace:
 		selected, selErr := selectInitialWorkspaceRepos(target.SourcePath, opts.Repos)
@@ -305,6 +313,7 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 				Name:             relRepo,
 				SourcePath:       sourceRepo,
 				ContainerWorkdir: path.Join(canonicalPath, relRepo),
+				BaseRef:          baseRef,
 			})
 		}
 	default:
@@ -422,6 +431,98 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 	return nil
 }
 
+func (a *App) runOnPlanReuseLocal(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	stateRoot string,
+	existing sessionRecord,
+	opts sessionCreateOptions,
+	jsonOutput bool,
+) error {
+	var projectCfg ProjectConfig
+	var rawProjectCfg []byte
+	if strings.TrimSpace(existing.SourcePath) != "" {
+		var cfgErr error
+		projectCfg, rawProjectCfg, _, cfgErr = loadProjectConfigWithRaw(existing.SourcePath)
+		if cfgErr != nil {
+			return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
+		}
+	}
+
+	effectiveRuntime := strings.TrimSpace(existing.Runtime)
+	var liveRT containerRuntime
+	if resolvedRT, rtErr := a.resolveSessionRuntime(ctx, cfg, existing, opts.RuntimeOverride); rtErr == nil {
+		if effectiveRuntime == "" {
+			effectiveRuntime = resolvedRT.Name()
+		}
+		if resolvedRT.Available(ctx) == nil {
+			liveRT = resolvedRT
+		}
+	}
+
+	willBuildImage := false
+	if liveRT != nil {
+		if state, stateErr := liveRT.InspectState(ctx, existing.ContainerName); stateErr == nil && state == containerStateMissing {
+			var buildErr error
+			willBuildImage, _, buildErr = checkImageBuildNeeded(ctx, liveRT, existing.Image, existing.SourcePath, projectCfg)
+			if buildErr != nil {
+				return buildErr
+			}
+		}
+	}
+
+	ports := []portSpec{}
+	if strings.TrimSpace(stateRoot) != "" && strings.TrimSpace(existing.ProjectKey) != "" && strings.TrimSpace(existing.ID) != "" {
+		if loadedPorts, loadErr := loadSessionPorts(sessionDirForRecord(stateRoot, existing)); loadErr == nil && len(loadedPorts) > 0 {
+			ports = loadedPorts
+		}
+	}
+
+	hooksConfigured := projectCfg.hasConfiguredHooks()
+	trustRequired := projectConfigRequiresTrust(projectCfg)
+	trusted := false
+	if len(rawProjectCfg) > 0 && strings.TrimSpace(existing.SourcePath) != "" {
+		ok, trustErr := isProjectConfigTrusted(ctx, store, cfg, existing.SourcePath, rawProjectCfg)
+		if trustErr != nil {
+			return trustErr
+		}
+		trusted = ok
+	}
+
+	profileName := strings.TrimSpace(existing.Profile)
+	if profileName == "" {
+		profileName = profileTrusted
+	}
+
+	plan := onPlanOutput{
+		Host:            "local",
+		Action:          planActionOn,
+		Name:            existing.Name,
+		WorkspaceMode:   existing.WorkspaceMode,
+		SourcePath:      existing.SourcePath,
+		CanonicalPath:   existing.ContainerProjectPath,
+		Runtime:         effectiveRuntime,
+		Image:           existing.Image,
+		WillBuildImage:  willBuildImage,
+		IsolationMode:   effectiveSessionIsolationMode(existing),
+		Profile:         profileName,
+		Offline:         existing.Offline,
+		ReposToAttach:   []string{},
+		DepsPlan:        []depPlanItem{},
+		Ports:           ports,
+		HooksConfigured: hooksConfigured,
+		TrustRequired:   trustRequired,
+		Trusted:         trusted,
+	}
+
+	if jsonOutput {
+		return json.NewEncoder(a.out).Encode(plan)
+	}
+	a.printOnPlan(plan)
+	return nil
+}
+
 func (a *App) printOnPlan(plan onPlanOutput) {
 	_, _ = fmt.Fprintf(a.out, "Plan: work on %s (%s)\n", plan.Name, plan.WorkspaceMode)
 	_, _ = fmt.Fprintf(a.out, "  Source:          %s\n", plan.SourcePath)
@@ -510,7 +611,8 @@ func (a *App) runAttachPlanLocal(
 			ContainerWorkdir: path.Join(session.ContainerProjectPath, relRepo),
 		})
 	}
-	imageKey := resolveImageKeyForDeps(ctx, liveRT, session.Image)
+	willRestart := needsRestart && !noRestart
+	imageKey := resolveSessionImageKeyForDeps(ctx, liveRT, session, willRestart || liveState == containerStateMissing)
 	depsPlan, err := planDepsForRepos(ctx, cfg, store, stateRoot, imageKey, plannedRepos, noDeps)
 	if err != nil {
 		return err
@@ -524,7 +626,7 @@ func (a *App) runAttachPlanLocal(
 		ReposToAttach:        toAttach,
 		AlreadyAttached:      alreadyAttached,
 		DepsPlan:             depsPlan,
-		WillRestartContainer: needsRestart && !noRestart,
+		WillRestartContainer: willRestart,
 		ContainerState:       containerStateStr,
 	}
 

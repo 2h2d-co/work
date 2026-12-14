@@ -47,6 +47,12 @@ func (s *syncTestRuntime) ImageID(ctx context.Context, image string) (string, er
 	return s.inner.ImageID(ctx, image)
 }
 
+func (s *syncTestRuntime) ContainerImageID(ctx context.Context, name string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ContainerImageID(ctx, name)
+}
+
 func (s *syncTestRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out, errOut io.Writer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

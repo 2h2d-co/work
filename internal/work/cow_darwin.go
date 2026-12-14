@@ -40,3 +40,11 @@ func cloneOpenFileToRootNative(src *os.File, dstRoot *os.Root, tmpName string, m
 	}
 	return nil
 }
+
+func supportsCoWStatfs(dir string) bool {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(dir, &stat); err != nil {
+		return false
+	}
+	return unix.ByteSliceToString(stat.Fstypename[:]) == "apfs"
+}

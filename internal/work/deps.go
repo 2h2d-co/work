@@ -122,10 +122,124 @@ func inferBuiltinByLockfile(lockfile string) (builtinDepManager, bool) {
 	return builtinDepManager{}, false
 }
 
+type depFileSource interface {
+	hasDir(relSlash string) bool
+	hasRegularFile(relSlash string) bool
+	readRegularFile(relSlash string) ([]byte, bool, error)
+}
+
+type fsDepFileSource struct {
+	root string
+}
+
+func (s fsDepFileSource) hasDir(relSlash string) bool {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		info, err := os.Stat(s.root)
+		return err == nil && info.IsDir()
+	}
+	info, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(cleaned)))
+	return err == nil && info.IsDir()
+}
+
+func (s fsDepFileSource) hasRegularFile(relSlash string) bool {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(cleaned)))
+	return err == nil && info.Mode().IsRegular()
+}
+
+func (s fsDepFileSource) readRegularFile(relSlash string) ([]byte, bool, error) {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return nil, false, nil
+	}
+	fullPath := filepath.Join(s.root, filepath.FromSlash(cleaned))
+	if info, sErr := os.Stat(fullPath); sErr == nil && info.Mode().IsRegular() {
+		data, err := os.ReadFile(filepath.Clean(fullPath))
+		if err != nil {
+			return nil, false, err
+		}
+		return data, true, nil
+	}
+	return nil, false, nil
+}
+
+type gitRefDepFileSource struct {
+	ctx      context.Context
+	repoRoot string
+	commit   string
+}
+
+func gitTreeEntryAtCommit(ctx context.Context, repoRoot string, commit string, relSlash string, dirOnly bool) (string, string, bool) {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", "", false
+	}
+	args := []string{"ls-tree"}
+	if dirOnly {
+		args = append(args, "-d")
+	}
+	args = append(args, commit, "--", cleaned)
+	out, _, err := runGitCapture(ctx, repoRoot, args...)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "", "", false
+	}
+	line, _, _ := strings.Cut(out, "\n")
+	meta, _, hasTab := strings.Cut(line, "\t")
+	if !hasTab {
+		return "", "", false
+	}
+	fields := strings.Fields(meta)
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	return fields[0], fields[1], true
+}
+
+func (s gitRefDepFileSource) hasDir(relSlash string) bool {
+	if cleanTargetRelDir(relSlash) == "." {
+		return true
+	}
+	_, objType, ok := gitTreeEntryAtCommit(s.ctx, s.repoRoot, s.commit, relSlash, true)
+	return ok && objType == "tree"
+}
+
+func (s gitRefDepFileSource) hasRegularFile(relSlash string) bool {
+	mode, objType, ok := gitTreeEntryAtCommit(s.ctx, s.repoRoot, s.commit, relSlash, false)
+	return ok && objType == "blob" && mode != "120000"
+}
+
+func (s gitRefDepFileSource) readRegularFile(relSlash string) ([]byte, bool, error) {
+	if !s.hasRegularFile(relSlash) {
+		return nil, false, nil
+	}
+	cleaned := cleanTargetRelDir(relSlash)
+	raw, err := runGitRaw(s.ctx, s.repoRoot, "show", s.commit+":"+cleaned)
+	if err != nil {
+		return nil, false, err
+	}
+	return []byte(raw), true, nil
+}
+
+func depRelPath(dir string, rel string) string {
+	cleanedRel := cleanTargetRelDir(rel)
+	cleanedDir := cleanTargetRelDir(dir)
+	if cleanedRel == "." {
+		return cleanedDir
+	}
+	if cleanedDir == "." {
+		return cleanedRel
+	}
+	return path.Join(cleanedDir, cleanedRel)
+}
+
 // resolveRepoDepTargets resolves all dependency caching targets for an attached
 // repository using untrusted safe defaults (e.g. `uv sync ... --no-build`).
 func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTargetSpec, error) {
-	return resolveRepoDepTargetsForTrust(repoRoot, projectCfg, false)
+	return resolveRepoDepTargetsFromSourceForTrust(repoRoot, fsDepFileSource{root: repoRoot}, projectCfg, false)
 }
 
 // resolveRepoDepTargetsForTrust resolves all dependency caching targets for an
@@ -134,6 +248,10 @@ func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTarg
 // untrusted repositories, built-in `uv` targets append `--no-build` so sdist
 // build backends cannot execute arbitrary code during auto-hydration.
 func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, repoTrusted bool) ([]depTargetSpec, error) {
+	return resolveRepoDepTargetsFromSourceForTrust(repoRoot, fsDepFileSource{root: repoRoot}, projectCfg, repoTrusted)
+}
+
+func resolveRepoDepTargetsFromSourceForTrust(repoRoot string, src depFileSource, projectCfg ProjectConfig, repoTrusted bool) ([]depTargetSpec, error) {
 	if projectCfg.Deps.Enabled != nil && !*projectCfg.Deps.Enabled {
 		return nil, nil
 	}
@@ -166,9 +284,7 @@ func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, re
 			}
 		}
 
-		lockPath := filepath.Join(repoRoot, filepath.FromSlash(lockfile))
-		info, err := os.Stat(lockPath)
-		if err != nil || !info.Mode().IsRegular() {
+		if !src.hasRegularFile(lockfile) {
 			continue
 		}
 		specs = append(specs, depTargetSpec{
@@ -200,9 +316,7 @@ func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, re
 				return nil, err
 			}
 		}
-		targetRoot := depTargetRootDir(repoRoot, relDir)
-		dirInfo, err := os.Stat(targetRoot)
-		if err != nil || !dirInfo.IsDir() {
+		if !src.hasDir(relDir) {
 			continue
 		}
 
@@ -213,8 +327,7 @@ func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, re
 			// Auto-detect all matching lockfiles inside the subproject directory.
 			var detected []depTargetSpec
 			for _, mgr := range builtinDepManagers {
-				lockPath := filepath.Join(targetRoot, mgr.lockfile)
-				if info, sErr := os.Stat(lockPath); sErr == nil && info.Mode().IsRegular() {
+				if src.hasRegularFile(depRelPath(relDir, mgr.lockfile)) {
 					paths := append([]string(nil), mgr.paths...)
 					if len(tcfg.Paths) > 0 {
 						paths = append([]string(nil), tcfg.Paths...)
@@ -253,8 +366,7 @@ func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, re
 			continue
 		}
 		cleanLock := filepath.ToSlash(filepath.Clean(filepath.FromSlash(lockfile)))
-		lockPath := filepath.Join(targetRoot, filepath.FromSlash(cleanLock))
-		if info, sErr := os.Stat(lockPath); sErr != nil || !info.Mode().IsRegular() {
+		if !src.hasRegularFile(depRelPath(relDir, cleanLock)) {
 			continue
 		}
 		mgrName := "custom"
@@ -326,16 +438,44 @@ func isNpmCleanInstallCommand(command string) bool {
 	return false
 }
 
+func normalizeDepHashList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		cleaned := cleanTargetRelDir(raw)
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // computeDepCacheHash hashes every input that affects installed dependency
 // artifacts: lockfile contents, relative target dir, canonical container
 // workdir (important for Python .venv shebangs/.pth), image ID or image name,
-// install command, and sibling toolchain/manifest files when present.
+// install command, target paths, excluded subdirs, and sibling
+// toolchain/manifest files when present.
 func computeDepCacheHash(repoRoot string, spec depTargetSpec, containerWorkdir string, imageKey string) (string, error) {
-	targetRoot := depTargetRootDir(repoRoot, spec.Dir)
-	lockPath := filepath.Join(targetRoot, filepath.FromSlash(spec.Lockfile))
-	lockData, err := os.ReadFile(filepath.Clean(lockPath))
+	return computeDepCacheHashFromSource(fsDepFileSource{root: repoRoot}, spec, containerWorkdir, imageKey)
+}
+
+func computeDepCacheHashFromSource(src depFileSource, spec depTargetSpec, containerWorkdir string, imageKey string) (string, error) {
+	lockRel := depRelPath(spec.Dir, spec.Lockfile)
+	lockData, found, err := src.readRegularFile(lockRel)
 	if err != nil {
 		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("read lockfile %s: %w", lockRel, os.ErrNotExist)
 	}
 
 	h := sha256.New()
@@ -345,33 +485,34 @@ func computeDepCacheHash(repoRoot string, spec depTargetSpec, containerWorkdir s
 		_, _ = h.Write([]byte{'\n'})
 	}
 
-	writeKV("version", []byte("deps-v1"))
+	writeKV("version", []byte("deps-v2"))
 	writeKV("dir", []byte(spec.Dir))
 	writeKV("workdir", []byte(containerWorkdir))
 	writeKV("image", []byte(strings.TrimSpace(imageKey)))
 	writeKV("command", []byte(strings.TrimSpace(spec.Command)))
+	writeKV("paths", []byte(strings.Join(normalizeDepHashList(spec.Paths), "\x00")))
+	writeKV("exclude_subdirs", []byte(strings.Join(normalizeDepHashList(spec.ExcludeSubdirs), "\x00")))
 	writeKV("lockfile_path", []byte(spec.Lockfile))
 	writeKV("lockfile", lockData)
 
 	for _, name := range depHashSiblingFiles {
-		p := filepath.Join(targetRoot, name)
-		if info, sErr := os.Stat(p); sErr == nil && info.Mode().IsRegular() {
-			data, rErr := os.ReadFile(filepath.Clean(p))
-			if rErr != nil {
-				return "", fmt.Errorf("read sibling file %s: %w", p, rErr)
-			}
+		sibRel := depRelPath(spec.Dir, name)
+		data, ok, rErr := src.readRegularFile(sibRel)
+		if rErr != nil {
+			return "", fmt.Errorf("read sibling file %s: %w", sibRel, rErr)
+		}
+		if ok {
 			writeKV("sibling:"+name, data)
 		}
 	}
 
 	if spec.Dir != "." {
 		for _, name := range depHashRootToolchainFiles {
-			p := filepath.Join(repoRoot, name)
-			if info, sErr := os.Stat(p); sErr == nil && info.Mode().IsRegular() {
-				data, rErr := os.ReadFile(filepath.Clean(p))
-				if rErr != nil {
-					return "", fmt.Errorf("read root toolchain file %s: %w", p, rErr)
-				}
+			data, ok, rErr := src.readRegularFile(name)
+			if rErr != nil {
+				return "", fmt.Errorf("read root toolchain file %s: %w", name, rErr)
+			}
+			if ok {
 				writeKV("root:"+name, data)
 			}
 		}
@@ -382,7 +523,7 @@ func computeDepCacheHash(repoRoot string, spec depTargetSpec, containerWorkdir s
 }
 
 func depsTargetCacheDir(stateRoot string, linuxPlatform string, sourceRepoPath string, targetID string) string {
-	return filepath.Join(stateRoot, "deps", linuxPlatform, projectKeyForPath(sourceRepoPath), targetID)
+	return filepath.Join(stateRoot, "deps", linuxPlatform, uniquePathKey(sourceRepoPath), targetID)
 }
 
 func readDepManifest(entryDir string) (depManifest, error) {
@@ -757,6 +898,19 @@ func (a *App) prepareHostDepsForAttachedReposWithStore(
 	repos []attachedRepo,
 	noDeps bool,
 ) ([]pendingDepTarget, error) {
+	return a.prepareHostDepsForAttachedReposWithRecreate(ctx, cfg, store, rt, session, repos, noDeps, false)
+}
+
+func (a *App) prepareHostDepsForAttachedReposWithRecreate(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	session sessionRecord,
+	repos []attachedRepo,
+	noDeps bool,
+	willRecreate bool,
+) ([]pendingDepTarget, error) {
 	if noDeps || !cfg.DepsAutoEnabled() || len(repos) == 0 {
 		return nil, nil
 	}
@@ -769,12 +923,7 @@ func (a *App) prepareHostDepsForAttachedReposWithStore(
 		return nil, nil
 	}
 
-	imageKey := session.Image
-	if rt != nil {
-		if id, idErr := rt.ImageID(ctx, session.Image); idErr == nil && strings.TrimSpace(id) != "" {
-			imageKey = strings.TrimSpace(id)
-		}
-	}
+	imageKey := resolveSessionImageKeyForDeps(ctx, rt, session, willRecreate)
 
 	var openedStore *stateStore
 	defer func() {
@@ -1047,6 +1196,7 @@ type plannedDepRepo struct {
 	Name             string
 	SourcePath       string
 	ContainerWorkdir string
+	BaseRef          string
 }
 
 func currentTargetLinuxPlatform() string {
@@ -1063,38 +1213,13 @@ func resolveImageKeyForDeps(ctx context.Context, rt containerRuntime, image stri
 	return imageKey
 }
 
-// supportsCoWReadOnly probes copy-on-write support for dir's filesystem by
-// walking up to the nearest existing ancestor directory without creating dir.
-func supportsCoWReadOnly(dir string) bool {
-	probeDir := filepath.Clean(dir)
-	for {
-		info, err := os.Stat(probeDir)
-		if err == nil && info.IsDir() {
-			break
+func resolveSessionImageKeyForDeps(ctx context.Context, rt containerRuntime, session sessionRecord, willRecreate bool) string {
+	if rt != nil && !willRecreate && strings.TrimSpace(session.ContainerName) != "" {
+		if id, err := rt.ContainerImageID(ctx, session.ContainerName); err == nil && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
 		}
-		parent := filepath.Dir(probeDir)
-		if parent == probeDir {
-			return false
-		}
-		probeDir = parent
 	}
-	src, err := os.CreateTemp(probeDir, ".work-cow-probe-src-*")
-	if err != nil {
-		return false
-	}
-	srcPath := src.Name()
-	defer func() { _ = os.Remove(srcPath) }()
-
-	if _, err := src.WriteString("cow-probe"); err != nil {
-		_ = src.Close()
-		return false
-	}
-	if err := src.Close(); err != nil {
-		return false
-	}
-	dstPath := srcPath + ".dst"
-	defer func() { _ = os.Remove(dstPath) }()
-	return cloneFileNative(srcPath, dstPath, 0o600) == nil
+	return resolveImageKeyForDeps(ctx, rt, session.Image)
 }
 
 // planDepsForRepos inspects each planned repository's dependency targets and
@@ -1120,9 +1245,33 @@ func planDepsForRepos(
 	linuxPlatform := currentTargetLinuxPlatform()
 
 	for _, repo := range repos {
-		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(repo.SourcePath)
-		if err != nil {
-			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		var src depFileSource = fsDepFileSource{root: repo.SourcePath}
+		var repoProjectCfg ProjectConfig
+		var rawBytes []byte
+		if baseRef := strings.TrimSpace(repo.BaseRef); baseRef != "" {
+			commit, refErr := gitResolveCommit(ctx, repo.SourcePath, baseRef)
+			if refErr != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, refErr)
+			}
+			gitSrc := gitRefDepFileSource{ctx: ctx, repoRoot: repo.SourcePath, commit: commit}
+			src = gitSrc
+			if rawTOML, foundTOML, readErr := gitSrc.readRegularFile("work.toml"); readErr != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, readErr)
+			} else if foundTOML {
+				parsedCfg, parseErr := parseProjectConfigBytes(repo.SourcePath, baseRef+":work.toml", rawTOML)
+				if parseErr != nil {
+					return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, parseErr)
+				}
+				repoProjectCfg = parsedCfg
+				rawBytes = rawTOML
+			}
+		} else {
+			loadedCfg, loadedRaw, _, err := loadProjectConfigWithRaw(repo.SourcePath)
+			if err != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+			}
+			repoProjectCfg = loadedCfg
+			rawBytes = loadedRaw
 		}
 		repoTrusted, err := isRepoTrustedForDeps(ctx, store, cfg, repo.SourcePath, rawBytes)
 		if err != nil {
@@ -1133,7 +1282,7 @@ func planDepsForRepos(
 		if repoDisabled {
 			inspectCfg.Deps.Enabled = nil
 		}
-		specs, err := resolveRepoDepTargetsForTrust(repo.SourcePath, inspectCfg, repoTrusted)
+		specs, err := resolveRepoDepTargetsFromSourceForTrust(repo.SourcePath, src, inspectCfg, repoTrusted)
 		if err != nil {
 			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err))
 		}
@@ -1149,7 +1298,7 @@ func planDepsForRepos(
 				if spec.Dir != "" && spec.Dir != "." {
 					targetWorkdir = path.Join(targetWorkdir, spec.Dir)
 				}
-				cacheHash, hashErr := computeDepCacheHash(repo.SourcePath, spec, targetWorkdir, imageKey)
+				cacheHash, hashErr := computeDepCacheHashFromSource(src, spec, targetWorkdir, imageKey)
 				if hashErr != nil {
 					return nil, fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, hashErr)
 				}

@@ -418,37 +418,45 @@ func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) 
 	if err != nil {
 		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", path, err)
 	}
+	cfg, err := parseProjectConfigBytes(root, path, data)
+	if err != nil {
+		return ProjectConfig{}, nil, false, err
+	}
+	return cfg, data, true, nil
+}
+
+func parseProjectConfigBytes(root string, label string, data []byte) (ProjectConfig, error) {
 	var cfg ProjectConfig
 	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("parse project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("parse project config %s: %w", label, err)
 	}
 	if err := validateRuntimeName(cfg.Container.Runtime, true); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if err := validateIsolationMode("container.isolation", cfg.Container.Isolation, true); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if err := validateContainerAbsPath("container.canonical_root", cfg.Container.CanonicalRoot); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if err := validateContainerAbsPath("container.home", cfg.Container.Home); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if cfg.Container.CPUs < 0 {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: container.cpus must be >= 0", path)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: container.cpus must be >= 0", label)
 	}
 	if strings.TrimSpace(cfg.Container.Containerfile) != "" {
 		if _, err := validatePathInsideRoot(root, cfg.Container.Containerfile, "container.containerfile"); err != nil {
-			return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+			return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 		}
 	}
 	if err := validateProjectDepsConfig(root, cfg.Deps); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if _, err := cfg.effectivePorts(); err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("validate project config %s: %w", path, err)
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
-	return cfg, data, true, nil
+	return cfg, nil
 }
 
 func resolveConfigPath(path string) (string, error) {

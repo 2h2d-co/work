@@ -60,3 +60,16 @@ func cloneOpenFileToRootNative(src *os.File, dstRoot *os.Root, tmpName string, m
 	}
 	return out.Close()
 }
+
+const (
+	linuxXFSSuperMagic   int64 = 0x58465342
+	linuxBtrfsSuperMagic int64 = 0x9123683e
+)
+
+func supportsCoWStatfs(dir string) bool {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(dir, &stat); err != nil {
+		return false
+	}
+	return stat.Type == linuxXFSSuperMagic || stat.Type == linuxBtrfsSuperMagic
+}

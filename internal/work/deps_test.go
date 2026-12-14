@@ -15,10 +15,11 @@ import (
 )
 
 type depsFakeRuntime struct {
-	state       containerState
-	imageID     string
-	execCalls   []containerExecSpec
-	execHandler func(spec containerExecSpec) error
+	state            containerState
+	imageID          string
+	containerImageID string
+	execCalls        []containerExecSpec
+	execHandler      func(spec containerExecSpec) error
 }
 
 func (f *depsFakeRuntime) Name() string                                          { return runtimeDocker }
@@ -30,6 +31,15 @@ func (f *depsFakeRuntime) ImageID(_ context.Context, _ string) (string, error) {
 		return f.imageID, nil
 	}
 	return "sha256:abcdef123456", nil
+}
+func (f *depsFakeRuntime) ContainerImageID(ctx context.Context, _ string) (string, error) {
+	if f.containerImageID != "" {
+		return f.containerImageID, nil
+	}
+	if f.state == containerStateMissing {
+		return "", nil
+	}
+	return f.ImageID(ctx, "")
 }
 func (f *depsFakeRuntime) BuildImage(_ context.Context, _ buildImageOptions, _, _ io.Writer) error {
 	return nil

@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+const cowCapableMarkerName = ".cow-capable"
 
 func isCoWUnsupportedErr(err error) bool {
 	if err == nil {
@@ -52,7 +55,60 @@ func supportsCoW(dir string) bool {
 	dstPath := srcPath + ".dst"
 	defer func() { _ = os.Remove(dstPath) }()
 
-	return cloneFileNative(srcPath, dstPath, 0o600) == nil
+	supported := cloneFileNative(srcPath, dstPath, 0o600) == nil
+	writeCoWCapableMarker(cleaned, supported)
+	return supported
+}
+
+func cowCapableMarkerPath(dir string) string {
+	return filepath.Join(filepath.Clean(dir), cowCapableMarkerName)
+}
+
+func readCoWCapableMarker(dir string) (bool, bool) {
+	data, err := os.ReadFile(cowCapableMarkerPath(dir))
+	if err != nil {
+		return false, false
+	}
+	switch strings.TrimSpace(string(data)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func writeCoWCapableMarker(dir string, capable bool) {
+	val := "false\n"
+	if capable {
+		val = "true\n"
+	}
+	_ = atomicWritePrivateFile(cowCapableMarkerPath(dir), []byte(val))
+}
+
+// supportsCoWReadOnly determines copy-on-write support for dir's filesystem
+// without creating or modifying any files on disk. It first consults a cached
+// <dir>/.cow-capable marker written by prior mutating operations, then falls
+// back to a read-only OS statfs check on the nearest existing ancestor.
+func supportsCoWReadOnly(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	if capable, ok := readCoWCapableMarker(cleaned); ok {
+		return capable
+	}
+	probeDir := cleaned
+	for {
+		info, err := os.Stat(probeDir)
+		if err == nil && info.IsDir() {
+			break
+		}
+		parent := filepath.Dir(probeDir)
+		if parent == probeDir {
+			return false
+		}
+		probeDir = parent
+	}
+	return supportsCoWStatfs(probeDir)
 }
 
 // cloneFileCoW copies a regular file using filesystem copy-on-write when

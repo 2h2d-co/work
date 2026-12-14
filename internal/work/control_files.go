@@ -320,19 +320,67 @@ func normalizeControlFileDiffPaths(raw string, rel string, oldPath string, newPa
 	if raw == "" {
 		return ""
 	}
-	out := raw
+	var targets []string
 	for _, p := range []string{oldPath, newPath} {
 		if p == "" || p == os.DevNull {
 			continue
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
-		out = strings.ReplaceAll(out, cleaned, rel)
-		trimmed := strings.TrimPrefix(cleaned, "/")
-		if trimmed != "" && trimmed != cleaned {
-			out = strings.ReplaceAll(out, trimmed, rel)
+		if cleaned != "" {
+			targets = append(targets, cleaned)
 		}
 	}
-	return out
+
+	replacePrefixed := func(line string) string {
+		out := line
+		for _, cleaned := range targets {
+			if strings.HasPrefix(cleaned, "/") {
+				out = strings.ReplaceAll(out, "a"+cleaned, "a/"+rel)
+				out = strings.ReplaceAll(out, "b"+cleaned, "b/"+rel)
+			} else {
+				out = strings.ReplaceAll(out, "a/"+cleaned, "a/"+rel)
+				out = strings.ReplaceAll(out, "b/"+cleaned, "b/"+rel)
+			}
+		}
+		return out
+	}
+
+	replaceBare := func(line string) string {
+		out := line
+		for _, cleaned := range targets {
+			out = strings.ReplaceAll(out, cleaned, rel)
+			trimmed := strings.TrimPrefix(cleaned, "/")
+			if trimmed != "" && trimmed != cleaned {
+				out = strings.ReplaceAll(out, trimmed, rel)
+			}
+		}
+		return out
+	}
+
+	lines := strings.Split(raw, "\n")
+	inHunk := false
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+			lines[i] = replacePrefixed(line)
+		case strings.HasPrefix(line, "@@ "):
+			inHunk = true
+		case inHunk:
+			// Never rewrite diff hunk body lines (+, -, context, or no-newline marker).
+		case strings.HasPrefix(line, "--- "), strings.HasPrefix(line, "+++ "):
+			lines[i] = replacePrefixed(line)
+		case strings.HasPrefix(line, "rename from "), strings.HasPrefix(line, "rename to "):
+			lines[i] = replaceBare(line)
+		case strings.HasPrefix(line, "Binary files "):
+			lines[i] = replaceBare(replacePrefixed(line))
+		case strings.HasPrefix(line, " "):
+			if _, right, ok := strings.Cut(line, " | "); ok {
+				lines[i] = " " + rel + " | " + right
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func computeWorkspaceControlFilesDiff(
