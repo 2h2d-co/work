@@ -363,7 +363,7 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 	if err := runCLI("on", "cold-sess", "--workspace", repo, "--detach", "--json"); err != nil {
 		t.Fatalf("cold work on failed: %v", err)
 	}
-	wantColdEvents := []string{"start", "exec:npm ci --ignore-scripts", "exec:uv sync --frozen"}
+	wantColdEvents := []string{"start", "exec:npm ci --ignore-scripts", "exec:uv sync --frozen --no-install-project --no-install-workspace --no-build"}
 	if got := mockRT.snapshotEvents(); !slices.Equal(got, wantColdEvents) {
 		t.Fatalf("cold session events = %v, want %v", got, wantColdEvents)
 	}

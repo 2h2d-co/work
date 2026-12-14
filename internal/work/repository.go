@@ -38,6 +38,8 @@ var safeGitStaticOverrides = []gitConfigOverride{
 	{Key: "core.hooksPath", Value: "/dev/null"},
 	{Key: "core.fsmonitor", Value: "false"},
 	{Key: "core.sshCommand", Value: "false"},
+	{Key: "core.askPass", Value: "false"},
+	{Key: "core.gitProxy", Value: "false"},
 	{Key: "core.pager", Value: "cat"},
 	{Key: "core.editor", Value: "false"},
 	{Key: "diff.external", Value: "false"},
@@ -45,6 +47,16 @@ var safeGitStaticOverrides = []gitConfigOverride{
 	{Key: "core.alternateRefsCommand", Value: ""},
 	{Key: "credential.helper", Value: ""},
 	{Key: "protocol.ext.allow", Value: "never"},
+}
+
+var submoduleGitInternalDirs = map[string]struct{}{
+	"objects":   {},
+	"refs":      {},
+	"logs":      {},
+	"hooks":     {},
+	"info":      {},
+	"branches":  {},
+	"worktrees": {},
 }
 
 func gitArgsNoHooks(args ...string) []string {
@@ -57,15 +69,24 @@ func gitArgsNoHooks(args ...string) []string {
 }
 
 func safeGitEnv() []string {
+	return safeGitEnvWithOverrides(nil)
+}
+
+func safeGitEnvWithOverrides(extra []gitConfigOverride) []string {
 	base := os.Environ()
-	env := make([]string, 0, len(base)+4+1+len(safeGitStaticOverrides)*2)
+	overrides := make([]gitConfigOverride, 0, len(safeGitStaticOverrides)+len(extra))
+	overrides = append(overrides, safeGitStaticOverrides...)
+	overrides = append(overrides, extra...)
+
+	env := make([]string, 0, len(base)+4+1+len(overrides)*2)
 	for _, kv := range base {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
 		switch {
-		case key == "GIT_CONFIG_NOSYSTEM",
+		case key == "GIT_CONFIG",
+			key == "GIT_CONFIG_NOSYSTEM",
 			key == "GIT_CONFIG_GLOBAL",
 			key == "GIT_CONFIG_SYSTEM",
 			key == "GIT_ATTR_NOSYSTEM",
@@ -75,6 +96,9 @@ func safeGitEnv() []string {
 			key == "GIT_PAGER",
 			key == "GIT_SSH",
 			key == "GIT_SSH_COMMAND",
+			key == "GIT_ASKPASS",
+			key == "SSH_ASKPASS",
+			key == "GIT_PROXY_COMMAND",
 			key == "GIT_EDITOR",
 			key == "GIT_SEQUENCE_EDITOR",
 			key == "GIT_TERMINAL_PROMPT",
@@ -90,7 +114,7 @@ func safeGitEnv() []string {
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	env = append(env, formatGitConfigEnv(safeGitStaticOverrides)...)
+	env = append(env, formatGitConfigEnv(overrides)...)
 	return env
 }
 
@@ -109,26 +133,129 @@ func gitSubcommandIndex(args []string) (int, string) {
 	return -1, ""
 }
 
-// repoUnsafeConfigOverrides inspects a repository's effective local config keys
-// (following [include]/[includeIf]) and returns -c overrides that neutralize any
-// attacker-controlled filter, diff driver, or merge driver commands.
-func repoUnsafeConfigOverrides(ctx context.Context, dir string) []string {
-	if strings.TrimSpace(dir) == "" {
+func parseNullSeparatedGitConfigKeys(raw string) []string {
+	if raw == "" {
 		return nil
 	}
+	parts := strings.Split(raw, "\x00")
+	keys := make([]string, 0, len(parts))
+	for _, key := range parts {
+		if key == "" {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func listGitConfigKeys(ctx context.Context, dir string, configFile string) ([]string, error) {
+	var args []string
+	runDir := dir
+	if configFile != "" {
+		args = gitArgsNoHooks("config", "--file", configFile, "--includes", "--list", "--name-only", "-z")
+		runDir = filepath.Dir(configFile)
+	} else {
+		args = gitArgsNoHooks("config", "--includes", "--list", "--name-only", "-z")
+	}
 	var stdout bytes.Buffer
-	err := runProcess(ctx, "git", gitArgsNoHooks("config", "--includes", "--list", "--name-only"), processOptions{
+	var stderr bytes.Buffer
+	err := runProcess(ctx, "git", args, processOptions{
+		Dir:    runDir,
+		Env:    safeGitEnv(),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText != "" {
+			return nil, fmt.Errorf("enumerate git config keys: %w: %s", err, errText)
+		}
+		return nil, fmt.Errorf("enumerate git config keys: %w", err)
+	}
+	return parseNullSeparatedGitConfigKeys(stdout.String()), nil
+}
+
+func discoverSubmoduleConfigFiles(ctx context.Context, dir string) ([]string, error) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	err := runProcess(ctx, "git", gitArgsNoHooks("rev-parse", "--path-format=absolute", "--git-common-dir"), processOptions{
 		Dir:    dir,
 		Env:    safeGitEnv(),
 		Stdout: &stdout,
+		Stderr: &stderr,
 	})
 	if err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if strings.Contains(strings.ToLower(errText), "not a git repository") {
+			return nil, nil
+		}
+		if errText != "" {
+			return nil, fmt.Errorf("resolve git common dir for submodule hardening: %w: %s", err, errText)
+		}
+		return nil, fmt.Errorf("resolve git common dir for submodule hardening: %w", err)
+	}
+	commonDir := strings.TrimSpace(stdout.String())
+	if commonDir == "" {
+		return nil, nil
+	}
+	return walkSubmoduleConfigFiles(filepath.Join(commonDir, "modules"))
+}
+
+// walkSubmoduleConfigFiles finds all regular `config` files under
+// `<gitCommonDir>/modules/**` without following any symlinks.
+func walkSubmoduleConfigFiles(modulesDir string) ([]string, error) {
+	info, err := os.Lstat(modulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect submodule modules directory %s: %w", modulesDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, nil
+	}
+
+	var configs []string
+	var walk func(cur string) error
+	walk = func(cur string) error {
+		entries, readErr := os.ReadDir(cur)
+		if readErr != nil {
+			return fmt.Errorf("read submodule modules directory %s: %w", cur, readErr)
+		}
+		hasConfig := false
+		for _, entry := range entries {
+			if entry.Name() == "config" && entry.Type()&os.ModeSymlink == 0 && entry.Type().IsRegular() {
+				configs = append(configs, filepath.Join(cur, "config"))
+				hasConfig = true
+				break
+			}
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				continue
+			}
+			if hasConfig {
+				if _, skip := submoduleGitInternalDirs[entry.Name()]; skip {
+					continue
+				}
+			}
+			if err := walk(filepath.Join(cur, entry.Name())); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var keys []string
-	for _, raw := range strings.Split(stdout.String(), "\n") {
-		key := strings.TrimSpace(raw)
+	if err := walk(modulesDir); err != nil {
+		return nil, err
+	}
+	sort.Strings(configs)
+	return configs, nil
+}
+
+func collectUnsafeGitConfigOverrides(allKeys []string) []gitConfigOverride {
+	seen := make(map[string]struct{}, len(allKeys))
+	keys := make([]string, 0, len(allKeys))
+	for _, key := range allKeys {
 		if key == "" {
 			continue
 		}
@@ -140,41 +267,68 @@ func repoUnsafeConfigOverrides(ctx context.Context, dir string) []string {
 	}
 	sort.Strings(keys)
 
-	var overrides []string
+	var overrides []gitConfigOverride
 	for _, key := range keys {
-		lower := strings.ToLower(key)
-		switch {
-		case strings.HasPrefix(lower, "filter."):
-			switch {
-			case strings.HasSuffix(lower, ".clean"),
-				strings.HasSuffix(lower, ".smudge"),
-				strings.HasSuffix(lower, ".process"):
-				overrides = append(overrides, "-c", key+"=")
-			case strings.HasSuffix(lower, ".required"):
-				overrides = append(overrides, "-c", key+"=false")
+		firstDot := strings.IndexByte(key, '.')
+		lastDot := strings.LastIndexByte(key, '.')
+		if firstDot <= 0 || lastDot <= firstDot {
+			continue
+		}
+		section := strings.ToLower(key[:firstDot])
+		varName := strings.ToLower(key[lastDot+1:])
+		switch section {
+		case "filter":
+			switch varName {
+			case "clean", "smudge", "process":
+				overrides = append(overrides, gitConfigOverride{Key: key, Value: ""})
+			case "required":
+				overrides = append(overrides, gitConfigOverride{Key: key, Value: "false"})
 			}
-		case strings.HasPrefix(lower, "diff."):
-			if strings.HasSuffix(lower, ".command") || strings.HasSuffix(lower, ".textconv") {
-				overrides = append(overrides, "-c", key+"=false")
+		case "diff":
+			if varName == "command" || varName == "textconv" {
+				overrides = append(overrides, gitConfigOverride{Key: key, Value: "false"})
 			}
-		case strings.HasPrefix(lower, "merge.") && strings.HasSuffix(lower, ".driver"):
-			overrides = append(overrides, "-c", key+"=false")
+		case "merge":
+			if varName == "driver" {
+				overrides = append(overrides, gitConfigOverride{Key: key, Value: "false"})
+			}
 		}
 	}
 	return overrides
 }
 
-func safeGitArgs(ctx context.Context, dir string, args ...string) []string {
-	subIdx, sub := gitSubcommandIndex(args)
-	var extra []string
-	if dir != "" && sub != "config" && sub != "init" {
-		extra = repoUnsafeConfigOverrides(ctx, dir)
+// repoUnsafeConfigOverrides inspects a repository's effective local config keys
+// (following [include]/[includeIf]) and any submodule configs under
+// `<gitCommonDir>/modules/**/config`, returning GIT_CONFIG_* overrides that
+// neutralize attacker-controlled filter, diff driver, or merge driver commands.
+// Fails closed if any repository or submodule config cannot be parsed.
+func repoUnsafeConfigOverrides(ctx context.Context, dir string) ([]gitConfigOverride, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, nil
 	}
-	out := make([]string, 0, len(safeGitStaticOverrides)*2+len(extra)+len(args)+2)
+	allKeys, err := listGitConfigKeys(ctx, dir, "")
+	if err != nil {
+		return nil, err
+	}
+	subConfigs, err := discoverSubmoduleConfigFiles(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, subCfg := range subConfigs {
+		subKeys, subErr := listGitConfigKeys(ctx, "", subCfg)
+		if subErr != nil {
+			return nil, fmt.Errorf("submodule config %s: %w", subCfg, subErr)
+		}
+		allKeys = append(allKeys, subKeys...)
+	}
+	return collectUnsafeGitConfigOverrides(allKeys), nil
+}
+
+func safeGitArgs(subIdx int, sub string, args ...string) []string {
+	out := make([]string, 0, len(safeGitStaticOverrides)*2+len(args)+2)
 	for _, ov := range safeGitStaticOverrides {
 		out = append(out, "-c", ov.Key+"="+ov.Value)
 	}
-	out = append(out, extra...)
 	if sub == "diff" && subIdx >= 0 {
 		out = append(out, args[:subIdx+1]...)
 		out = append(out, "--no-ext-diff", "--no-textconv")
@@ -185,12 +339,29 @@ func safeGitArgs(ctx context.Context, dir string, args ...string) []string {
 	return out
 }
 
+func prepareSafeGitCommand(ctx context.Context, dir string, args ...string) ([]string, []string, error) {
+	subIdx, sub := gitSubcommandIndex(args)
+	var extra []gitConfigOverride
+	if strings.TrimSpace(dir) != "" && sub != "config" && sub != "init" && sub != "clone" {
+		var err error
+		extra, err = repoUnsafeConfigOverrides(ctx, dir)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return safeGitArgs(subIdx, sub, args...), safeGitEnvWithOverrides(extra), nil
+}
+
 func runGitCapture(ctx context.Context, dir string, args ...string) (string, string, error) {
+	cmdArgs, cmdEnv, err := prepareSafeGitCommand(ctx, dir, args...)
+	if err != nil {
+		return "", "", err
+	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	err := runProcess(ctx, "git", safeGitArgs(ctx, dir, args...), processOptions{
+	err = runProcess(ctx, "git", cmdArgs, processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    cmdEnv,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -212,11 +383,15 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 // and returns stdout untouched (preserving leading whitespace and NUL bytes
 // needed by porcelain/diff parsers).
 func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	cmdArgs, cmdEnv, err := prepareSafeGitCommand(ctx, dir, args...)
+	if err != nil {
+		return "", fmt.Errorf("git command failed: %w", err)
+	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	err := runProcess(ctx, "git", safeGitArgs(ctx, dir, args...), processOptions{
+	err = runProcess(ctx, "git", cmdArgs, processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    cmdEnv,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})

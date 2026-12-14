@@ -312,7 +312,7 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 	}
 
 	imageKey := resolveImageKeyForDeps(ctx, liveRT, image)
-	depsPlan, err := planDepsForRepos(cfg, stateRoot, imageKey, plannedRepos, opts.NoDeps)
+	depsPlan, err := planDepsForRepos(ctx, cfg, store, stateRoot, imageKey, plannedRepos, opts.NoDeps)
 	if err != nil {
 		return err
 	}
@@ -511,7 +511,7 @@ func (a *App) runAttachPlanLocal(
 		})
 	}
 	imageKey := resolveImageKeyForDeps(ctx, liveRT, session.Image)
-	depsPlan, err := planDepsForRepos(cfg, stateRoot, imageKey, plannedRepos, noDeps)
+	depsPlan, err := planDepsForRepos(ctx, cfg, store, stateRoot, imageKey, plannedRepos, noDeps)
 	if err != nil {
 		return err
 	}

@@ -53,13 +53,19 @@ func projectConfigHasCustomDepCommands(cfg ProjectConfig) bool {
 
 // projectConfigRequiresTrust reports whether a project's work.toml defines
 // executable or privileged behavior (lifecycle hooks/init commands, custom
-// [deps] commands, or a custom container.containerfile) that requires explicit
-// user trust.
+// [deps] commands, custom container image/containerfile/shell/runtime, or
+// enabling SSH) that requires explicit user trust.
 func projectConfigRequiresTrust(cfg ProjectConfig) bool {
 	if cfg.hasConfiguredHooks() {
 		return true
 	}
-	if strings.TrimSpace(cfg.Container.Containerfile) != "" {
+	if strings.TrimSpace(cfg.Container.Containerfile) != "" ||
+		strings.TrimSpace(cfg.Container.Image) != "" ||
+		strings.TrimSpace(cfg.Container.Shell) != "" ||
+		strings.TrimSpace(cfg.Container.Runtime) != "" {
+		return true
+	}
+	if cfg.Container.SSH != nil && *cfg.Container.SSH {
 		return true
 	}
 	return projectConfigHasCustomDepCommands(cfg)
@@ -119,6 +125,26 @@ func isProjectConfigTrusted(ctx context.Context, store *stateStore, cfg *Config,
 		return false, nil
 	}
 	return rec.SHA256 == sha256Hex(rawBytes), nil
+}
+
+// isRepoTrustedForDeps reports whether repoSourcePath is trusted for automatic
+// dependency hydration (either via global [trust] paths or via a matching
+// trusted work.toml SHA-256 entry in SQLite).
+func isRepoTrustedForDeps(ctx context.Context, store *stateStore, cfg *Config, repoSourcePath string, rawBytes []byte) (bool, error) {
+	if strings.TrimSpace(repoSourcePath) == "" {
+		return false, nil
+	}
+	canonicalRoot, err := evalSymlinksOrAbs(repoSourcePath)
+	if err != nil {
+		return false, err
+	}
+	if isPathInTrustedRoots(cfg, canonicalRoot) {
+		return true, nil
+	}
+	if len(rawBytes) == 0 {
+		return false, nil
+	}
+	return isProjectConfigTrusted(ctx, store, cfg, canonicalRoot, rawBytes)
 }
 
 // requireTrustedProjectConfig verifies that the work.toml at root is trusted
@@ -199,7 +225,7 @@ func (a *App) newTrustCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "trust [PATH]",
 		Short:   "Trust a repository's work.toml configuration or list trusted configs",
-		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, custom dependency commands, or custom Containerfile. Defaults to the current directory.",
+		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, custom dependency commands, or custom container image, shell, runtime, SSH, or Containerfile. Defaults to the current directory.",
 		Example: "  work trust\n  work trust ~/dev/my-repo\n  work trust --list --json",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -82,7 +82,7 @@ func seedFakeDepCacheEntry(t *testing.T, stateRoot string, sourceRepo string, ta
 		TargetID:  targetID,
 		Dir:       ".",
 		Lockfile:  "pnpm-lock.yaml",
-		Command:   "pnpm install --frozen-lockfile",
+		Command:   "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
 		Hash:      cacheHash,
 		Paths:     relPaths,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -457,7 +457,7 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 			Manager:  "pnpm",
 			Dir:      ".",
 			Lockfile: "pnpm-lock.yaml",
-			Command:  "pnpm install --frozen-lockfile",
+			Command:  "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
 		}
 		exactHash, hashErr := computeDepCacheHash(repoDir, spec, "/dev/"+filepath.Base(repoDir), fakeDocker.imageID)
 		if hashErr != nil {
@@ -536,7 +536,7 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 
 	if cowSupported {
 		// Exact hit for repo-b/auto-pnpm
-		pnpmSpec := depTargetSpec{ID: "auto-pnpm", Manager: "pnpm", Dir: ".", Lockfile: "pnpm-lock.yaml", Command: "pnpm install --frozen-lockfile"}
+		pnpmSpec := depTargetSpec{ID: "auto-pnpm", Manager: "pnpm", Dir: ".", Lockfile: "pnpm-lock.yaml", Command: "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile"}
 		pnpmHash, err := computeDepCacheHash(repoB, pnpmSpec, wsSess.ContainerPath+"/repo-b", fakeDocker.imageID)
 		if err != nil {
 			t.Fatal(err)

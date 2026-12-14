@@ -53,14 +53,21 @@ var builtinDepManagers = []builtinDepManager{
 	{
 		name:     "pnpm",
 		lockfile: "pnpm-lock.yaml",
-		command:  "pnpm install --frozen-lockfile",
+		command:  "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
 	},
 	{
 		name:     "uv",
 		lockfile: "uv.lock",
-		command:  "uv sync --frozen",
+		command:  "uv sync --frozen --no-install-project --no-install-workspace",
 		paths:    []string{".venv"},
 	},
+}
+
+func builtinDepCommand(mgr builtinDepManager, repoTrusted bool) string {
+	if mgr.name == "uv" && !repoTrusted {
+		return mgr.command + " --no-build"
+	}
+	return mgr.command
 }
 
 var depHashSiblingFiles = []string{
@@ -116,9 +123,17 @@ func inferBuiltinByLockfile(lockfile string) (builtinDepManager, bool) {
 }
 
 // resolveRepoDepTargets resolves all dependency caching targets for an attached
-// repository, supporting polyglot root lockfiles (pnpm, npm, uv) and custom or
-// auto-detected subproject targets from work.toml [deps].
+// repository using untrusted safe defaults (e.g. `uv sync ... --no-build`).
 func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTargetSpec, error) {
+	return resolveRepoDepTargetsForTrust(repoRoot, projectCfg, false)
+}
+
+// resolveRepoDepTargetsForTrust resolves all dependency caching targets for an
+// attached repository, supporting polyglot root lockfiles (pnpm, npm, uv) and
+// custom or auto-detected subproject targets from work.toml [deps]. For
+// untrusted repositories, built-in `uv` targets append `--no-build` so sdist
+// build backends cannot execute arbitrary code during auto-hydration.
+func resolveRepoDepTargetsForTrust(repoRoot string, projectCfg ProjectConfig, repoTrusted bool) ([]depTargetSpec, error) {
 	if projectCfg.Deps.Enabled != nil && !*projectCfg.Deps.Enabled {
 		return nil, nil
 	}
@@ -133,7 +148,7 @@ func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTarg
 		}
 
 		lockfile := mgr.lockfile
-		command := mgr.command
+		command := builtinDepCommand(mgr, repoTrusted)
 		paths := append([]string(nil), mgr.paths...)
 		explicit := false
 
@@ -209,7 +224,7 @@ func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTarg
 						Manager:  mgr.name,
 						Dir:      relDir,
 						Lockfile: mgr.lockfile,
-						Command:  mgr.command,
+						Command:  builtinDepCommand(mgr, repoTrusted),
 						Paths:    paths,
 						Explicit: true,
 					})
@@ -229,7 +244,7 @@ func resolveRepoDepTargets(repoRoot string, projectCfg ProjectConfig) ([]depTarg
 			if !known {
 				continue
 			}
-			command = mgr.command
+			command = builtinDepCommand(mgr, repoTrusted)
 			if len(tcfg.Paths) == 0 && len(mgr.paths) > 0 {
 				tcfg.Paths = append([]string(nil), mgr.paths...)
 			}
@@ -775,22 +790,26 @@ func (a *App) prepareHostDepsForAttachedReposWithStore(
 		if err != nil {
 			return nil, err
 		}
-		if projectConfigHasCustomDepCommands(repoProjectCfg) {
-			activeStore := store
-			if activeStore == nil {
-				if openedStore == nil {
-					openedStore, err = openStateStore(stateRoot)
-					if err != nil {
-						return nil, err
-					}
+		activeStore := store
+		if activeStore == nil && len(rawBytes) > 0 {
+			if openedStore == nil {
+				openedStore, err = openStateStore(stateRoot)
+				if err != nil {
+					return nil, err
 				}
-				activeStore = openedStore
 			}
+			activeStore = openedStore
+		}
+		if projectConfigHasCustomDepCommands(repoProjectCfg) {
 			if err := requireTrustedProjectConfig(ctx, activeStore, cfg, repo.SourcePath, rawBytes); err != nil {
 				return nil, wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
 		}
-		specs, err := resolveRepoDepTargets(repo.WorktreePath, repoProjectCfg)
+		repoTrusted, err := isRepoTrustedForDeps(ctx, activeStore, cfg, repo.SourcePath, rawBytes)
+		if err != nil {
+			return nil, err
+		}
+		specs, err := resolveRepoDepTargetsForTrust(repo.WorktreePath, repoProjectCfg, repoTrusted)
 		if err != nil {
 			return nil, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err)
 		}
@@ -1076,7 +1095,9 @@ func supportsCoWReadOnly(dir string) bool {
 // planDepsForRepos inspects each planned repository's dependency targets and
 // classifies cache state without creating directories, lockfiles, or worktrees.
 func planDepsForRepos(
+	ctx context.Context,
 	cfg *Config,
+	store *stateStore,
 	stateRoot string,
 	imageKey string,
 	repos []plannedDepRepo,
@@ -1094,16 +1115,20 @@ func planDepsForRepos(
 	linuxPlatform := currentTargetLinuxPlatform()
 
 	for _, repo := range repos {
-		repoProjectCfg, _, err := loadProjectConfig(repo.SourcePath)
+		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(repo.SourcePath)
 		if err != nil {
 			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		}
+		repoTrusted, err := isRepoTrustedForDeps(ctx, store, cfg, repo.SourcePath, rawBytes)
+		if err != nil {
+			return nil, err
 		}
 		repoDisabled := globalDisabled || (repoProjectCfg.Deps.Enabled != nil && !*repoProjectCfg.Deps.Enabled)
 		inspectCfg := repoProjectCfg
 		if repoDisabled {
 			inspectCfg.Deps.Enabled = nil
 		}
-		specs, err := resolveRepoDepTargets(repo.SourcePath, inspectCfg)
+		specs, err := resolveRepoDepTargetsForTrust(repo.SourcePath, inspectCfg, repoTrusted)
 		if err != nil {
 			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err))
 		}

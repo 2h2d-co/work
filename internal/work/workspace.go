@@ -166,8 +166,8 @@ func resolveEffectiveSSH(cfg *Config, projectCfg ProjectConfig, profile resolved
 		return true
 	}
 	sshEnabled := cfg != nil && cfg.Container.SSH
-	if projectCfg.Container.SSH != nil {
-		sshEnabled = *projectCfg.Container.SSH
+	if projectCfg.Container.SSH != nil && !*projectCfg.Container.SSH {
+		sshEnabled = false
 	}
 	return sshEnabled
 }

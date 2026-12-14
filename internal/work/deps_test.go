@@ -189,7 +189,7 @@ dir = "box"
 		if specs[1].ID != "auto-uv" || specs[1].Dir != "." || !reflect.DeepEqual(specs[1].Paths, []string{".venv"}) {
 			t.Fatalf("specs[1] = %+v", specs[1])
 		}
-		if specs[2].ID != "target-box" || specs[2].Dir != "box" || specs[2].Lockfile != "pnpm-lock.yaml" || specs[2].Command != "pnpm install --frozen-lockfile" {
+		if specs[2].ID != "target-box" || specs[2].Dir != "box" || specs[2].Lockfile != "pnpm-lock.yaml" || specs[2].Command != "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile" {
 			t.Fatalf("specs[2] = %+v", specs[2])
 		}
 	})

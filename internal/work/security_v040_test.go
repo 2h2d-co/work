@@ -177,8 +177,8 @@ func TestTrustUntrustAndHashInvalidation(t *testing.T) {
 		t.Fatalf("expected untrusted custom deps command error, got %v", err)
 	}
 
-	// 7. Non-executable work.toml (e.g. shell/copy_ignored only) does NOT require trust.
-	safeTOML := "copy_ignored = [\".env.example\"]\n[container]\nshell = \"/bin/sh\"\n"
+	// 7. Non-executable work.toml (e.g. copy_ignored / cpus / ssh=false only) does NOT require trust.
+	safeTOML := "copy_ignored = [\".env.example\"]\n[container]\ncpus = 2\nssh = false\n"
 	if err := os.WriteFile(workTOMLPath, []byte(safeTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
