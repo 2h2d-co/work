@@ -62,6 +62,15 @@ func sanitizeGitConfig(raw string, hostHome string, containerHome string) (strin
 // prepareGitAndSSHConfig copies SSH public keys + known_hosts (never private keys)
 // and sanitized host git configuration into the session home directory.
 func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome string, safeDirectories []string) ([]gitConfigOverride, error) {
+	homeRoot, err := openSessionHomeRoot(sessionHome)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = homeRoot.Close() }()
+	return prepareGitAndSSHConfigInRoot(homeRoot, containerHome, hostHome, safeDirectories)
+}
+
+func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostHome string, safeDirectories []string) ([]gitConfigOverride, error) {
 	overrides := make([]gitConfigOverride, 0, len(safeDirectories)+1)
 	for _, dir := range safeDirectories {
 		trimmed := strings.TrimSpace(dir)
@@ -81,8 +90,12 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 		if readErr != nil {
 			return nil, fmt.Errorf("read host .ssh directory: %w", readErr)
 		}
-		destSSHDir := filepath.Join(sessionHome, ".ssh")
-		createdDir := false
+		var destSSHRoot *os.Root
+		defer func() {
+			if destSSHRoot != nil {
+				_ = destSSHRoot.Close()
+			}
+		}()
 		for _, entry := range entries {
 			name := entry.Name()
 			isPub := strings.HasSuffix(name, ".pub")
@@ -95,17 +108,18 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 			if lerr != nil || !linfo.Mode().IsRegular() {
 				continue
 			}
-			if !createdDir {
-				if err := os.MkdirAll(destSSHDir, 0o700); err != nil {
-					return nil, fmt.Errorf("create session .ssh directory: %w", err)
+			if destSSHRoot == nil {
+				sshRoot, mkErr := ensureDirInRoot(homeRoot, ".ssh")
+				if mkErr != nil {
+					return nil, fmt.Errorf("create session .ssh directory: %w", mkErr)
 				}
-				createdDir = true
+				destSSHRoot = sshRoot
 			}
 			mode := os.FileMode(0o600)
 			if isPub {
 				mode = 0o644
 			}
-			if err := copyFile(srcPath, filepath.Join(destSSHDir, name), mode); err != nil {
+			if err := copyFileToRoot(srcPath, destSSHRoot, name, mode); err != nil {
 				return nil, fmt.Errorf("copy ssh file %s: %w", name, err)
 			}
 		}
@@ -124,7 +138,7 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 		if sshOverride {
 			needsSSHOverride = true
 		}
-		if err := atomicWritePrivateFile(filepath.Join(sessionHome, ".gitconfig"), []byte(sanitized)); err != nil {
+		if err := atomicWritePrivateFileInRoot(homeRoot, ".gitconfig", []byte(sanitized)); err != nil {
 			return nil, fmt.Errorf("write session .gitconfig: %w", err)
 		}
 	}
@@ -133,17 +147,18 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 	// Never copy credentials or other non-allowlisted files into the session home.
 	hostGitConfigDir := filepath.Join(hostHome, ".config", "git")
 	if info, err := os.Stat(hostGitConfigDir); err == nil && info.IsDir() {
-		destGitDir := filepath.Join(sessionHome, ".config", "git")
-		if err := os.MkdirAll(destGitDir, 0o700); err != nil {
-			return nil, fmt.Errorf("create session .config/git: %w", err)
+		destGitRoot, mkErr := ensureDirInRoot(homeRoot, ".config/git")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create session .config/git: %w", mkErr)
 		}
+		defer func() { _ = destGitRoot.Close() }()
+
 		for _, name := range allowedGitConfigFiles {
 			srcPath := filepath.Join(hostGitConfigDir, name)
 			linfo, lerr := os.Lstat(srcPath)
 			if lerr != nil || !linfo.Mode().IsRegular() {
 				continue
 			}
-			dstPath := filepath.Join(destGitDir, name)
 			if name == "config" {
 				data, rErr := os.ReadFile(filepath.Clean(srcPath))
 				if rErr != nil {
@@ -153,12 +168,12 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 				if sshOverride {
 					needsSSHOverride = true
 				}
-				if err := atomicWritePrivateFile(dstPath, []byte(sanitized)); err != nil {
+				if err := atomicWritePrivateFileInRoot(destGitRoot, "config", []byte(sanitized)); err != nil {
 					return nil, fmt.Errorf("write session git config: %w", err)
 				}
 				continue
 			}
-			if err := copyFile(srcPath, dstPath, 0o600); err != nil {
+			if err := copyFileToRoot(srcPath, destGitRoot, name, 0o600); err != nil {
 				return nil, fmt.Errorf("copy git config file %s: %w", name, err)
 			}
 		}

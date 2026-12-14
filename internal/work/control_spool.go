@@ -220,18 +220,6 @@ func sessionControlDir(stateRoot string, session sessionRecord) string {
 	return filepath.Join(sessionDirForRecord(stateRoot, session), controlDirName)
 }
 
-func sessionControlRequestsDir(stateRoot string, session sessionRecord) string {
-	return filepath.Join(sessionControlDir(stateRoot, session), controlRequestsDirName)
-}
-
-func sessionControlResponsesDir(stateRoot string, session sessionRecord) string {
-	return filepath.Join(sessionControlDir(stateRoot, session), controlResponsesDirName)
-}
-
-func sessionControlWatchersDir(stateRoot string, session sessionRecord) string {
-	return filepath.Join(sessionControlDir(stateRoot, session), controlWatchersDirName)
-}
-
 // prepareSessionControlDir creates <sessionDir>/control/{requests,responses,watchers}
 // with host-private 0700 permissions (writable by the container UID under Linux
 // Docker --user uid:gid and macOS VirtioFS UID mapping) and returns the
@@ -245,23 +233,38 @@ func prepareSessionControlDir(stateRoot string, session sessionRecord) (string, 
 	}
 
 	controlDir := sessionControlDir(stateRoot, session)
-	requestsDir := sessionControlRequestsDir(stateRoot, session)
-	responsesDir := sessionControlResponsesDir(stateRoot, session)
-	watchersDir := sessionControlWatchersDir(stateRoot, session)
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		return "", fmt.Errorf("create session control directory %s: %w", controlDir, err)
+	}
+	if err := ensurePrivateDir(controlDir, "session control directory"); err != nil {
+		return "", err
+	}
+
+	controlRoot, err := openRealDirRoot(controlDir, "session control directory")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = controlRoot.Close() }()
 
 	for _, item := range []struct {
-		dir   string
+		name  string
 		label string
 	}{
-		{dir: controlDir, label: "session control directory"},
-		{dir: requestsDir, label: "session control requests directory"},
-		{dir: responsesDir, label: "session control responses directory"},
-		{dir: watchersDir, label: "session control watchers directory"},
+		{name: controlRequestsDirName, label: "session control requests directory"},
+		{name: controlResponsesDirName, label: "session control responses directory"},
+		{name: controlWatchersDirName, label: "session control watchers directory"},
 	} {
-		if err := os.MkdirAll(item.dir, 0o700); err != nil {
-			return "", fmt.Errorf("create %s %s: %w", item.label, item.dir, err)
+		info, lstatErr := controlRoot.Lstat(item.name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			if mkErr := controlRoot.Mkdir(item.name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return "", fmt.Errorf("create %s %s: %w", item.label, filepath.Join(controlDir, item.name), mkErr)
+			}
+			info, lstatErr = controlRoot.Lstat(item.name)
 		}
-		if err := ensurePrivateDir(item.dir, item.label); err != nil {
+		if lstatErr != nil {
+			return "", fmt.Errorf("stat %s %s: %w", item.label, filepath.Join(controlDir, item.name), lstatErr)
+		}
+		if err := ensurePrivateInfo(filepath.Join(controlDir, item.name), item.label, info, true, 0o700); err != nil {
 			return "", err
 		}
 	}
@@ -311,9 +314,9 @@ type controlSpoolWatcher struct {
 	session           sessionRecord
 	stateRoot         string
 	controlDir        string
-	requestsDir       string
-	responsesDir      string
-	watchersDir       string
+	controlRoot       *os.Root
+	watchersRoot      *os.Root
+	watcherMarkerName string
 	watcherMarkerPath string
 	pollInterval      time.Duration
 	cancel            context.CancelFunc
@@ -350,18 +353,27 @@ func startControlSpoolWatcher(
 		return nil, err
 	}
 
-	watchersDir := filepath.Join(controlDir, controlWatchersDirName)
-	if err := ensureControlSubdirSafe(controlDir, watchersDir, controlWatchersDirName); err != nil {
-		return nil, fmt.Errorf("verify control watchers directory %s: %w", watchersDir, err)
-	}
-	watcherID, err := newUUIDv4()
+	controlRoot, err := openRealDirRoot(controlDir, "session control directory")
 	if err != nil {
 		return nil, err
 	}
-	markerPath := filepath.Join(watchersDir, watcherID+".alive")
+	watchersRoot, err := openRealSubdirRoot(controlRoot, controlWatchersDirName, "session control watchers directory")
+	if err != nil {
+		_ = controlRoot.Close()
+		return nil, err
+	}
+	watcherID, err := newUUIDv4()
+	if err != nil {
+		_ = watchersRoot.Close()
+		_ = controlRoot.Close()
+		return nil, err
+	}
+	markerName := watcherID + ".alive"
 	markerMode := os.FileMode(0o644)
-	if err := atomicWriteFileWithMode(markerPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), markerMode); err != nil {
-		return nil, fmt.Errorf("create control watcher marker %s: %w", markerPath, err)
+	if err := atomicWriteFileInRoot(watchersRoot, markerName, []byte(fmt.Sprintf("%d\n", os.Getpid())), markerMode); err != nil {
+		_ = watchersRoot.Close()
+		_ = controlRoot.Close()
+		return nil, fmt.Errorf("create control watcher marker %s: %w", markerName, err)
 	}
 
 	var watcherApp *App
@@ -386,10 +398,10 @@ func startControlSpoolWatcher(
 		session:           session,
 		stateRoot:         stateRoot,
 		controlDir:        controlDir,
-		requestsDir:       filepath.Join(controlDir, controlRequestsDirName),
-		responsesDir:      filepath.Join(controlDir, controlResponsesDirName),
-		watchersDir:       watchersDir,
-		watcherMarkerPath: markerPath,
+		controlRoot:       controlRoot,
+		watchersRoot:      watchersRoot,
+		watcherMarkerName: markerName,
+		watcherMarkerPath: filepath.Join(controlDir, controlWatchersDirName, markerName),
 		pollInterval:      controlSpoolPollInterval,
 		cancel:            cancel,
 		done:              make(chan struct{}),
@@ -399,10 +411,24 @@ func startControlSpoolWatcher(
 }
 
 func (w *controlSpoolWatcher) removeWatcherMarker() {
-	if w == nil || strings.TrimSpace(w.watcherMarkerPath) == "" {
+	if w == nil || w.watchersRoot == nil || strings.TrimSpace(w.watcherMarkerName) == "" {
 		return
 	}
-	_ = os.Remove(w.watcherMarkerPath)
+	_ = w.watchersRoot.Remove(w.watcherMarkerName)
+}
+
+func (w *controlSpoolWatcher) closeRoots() {
+	if w == nil {
+		return
+	}
+	if w.watchersRoot != nil {
+		_ = w.watchersRoot.Close()
+		w.watchersRoot = nil
+	}
+	if w.controlRoot != nil {
+		_ = w.controlRoot.Close()
+		w.controlRoot = nil
+	}
 }
 
 // Stop cancels the watcher goroutine, waits for any in-flight request to finish,
@@ -414,7 +440,6 @@ func (w *controlSpoolWatcher) Stop() {
 	w.stopOnce.Do(func() {
 		w.cancel()
 		<-w.done
-		w.removeWatcherMarker()
 	})
 }
 
@@ -439,6 +464,7 @@ func (a *App) maybeStartControlSpoolWatcher(
 func (w *controlSpoolWatcher) loop(ctx context.Context) {
 	defer func() {
 		w.removeWatcherMarker()
+		w.closeRoots()
 		close(w.done)
 	}()
 
@@ -457,13 +483,16 @@ func (w *controlSpoolWatcher) loop(ctx context.Context) {
 }
 
 func (w *controlSpoolWatcher) pollOnce(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || w.controlRoot == nil {
 		return
 	}
-	if err := ensureControlSubdirSafe(w.controlDir, w.requestsDir, controlRequestsDirName); err != nil {
+	requestsRoot, err := openRealSubdirRoot(w.controlRoot, controlRequestsDirName, "session control requests directory")
+	if err != nil {
 		return
 	}
-	entries, err := os.ReadDir(w.requestsDir)
+	defer func() { _ = requestsRoot.Close() }()
+
+	entries, err := readDirInRoot(requestsRoot)
 	if err != nil {
 		return
 	}
@@ -475,25 +504,27 @@ func (w *controlSpoolWatcher) pollOnce(ctx context.Context) {
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		w.processRequestFile(ctx, name)
+		w.processRequestFile(ctx, requestsRoot, name)
 	}
 }
 
-func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, name string) {
+func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, requestsRoot *os.Root, name string) {
+	if err := validateRootEntryName(name); err != nil {
+		return
+	}
 	unlockSession, err := acquireSessionLockIfDirExists(w.stateRoot, w.session)
 	if err != nil {
 		return
 	}
 	defer unlockSession()
 
-	if err := ensureControlSubdirSafe(w.controlDir, w.requestsDir, controlRequestsDirName); err != nil {
+	if info, lstatErr := w.controlRoot.Lstat(controlRequestsDirName); lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
 	}
 
-	reqPath := filepath.Join(w.requestsDir, name)
 	filenameID := strings.TrimSuffix(name, ".json")
 
-	info, err := os.Lstat(reqPath)
+	info, err := requestsRoot.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
@@ -501,20 +532,20 @@ func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, name strin
 		return
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(reqPath)
+		_ = requestsRoot.Remove(name)
 		w.writeControlErrorIfValidID(filenameID, errControlRequestSymlink.Error())
 		return
 	}
 	if !info.Mode().IsRegular() {
 		if !info.IsDir() {
-			_ = os.Remove(reqPath)
+			_ = requestsRoot.Remove(name)
 		}
 		w.writeControlErrorIfValidID(filenameID, errControlRequestNotFile.Error())
 		return
 	}
 
 	defer func() {
-		_ = os.Remove(reqPath)
+		_ = requestsRoot.Remove(name)
 	}()
 
 	if info.Size() > maxControlRequestBytes {
@@ -522,7 +553,7 @@ func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, name strin
 		return
 	}
 
-	raw, err := readBoundedControlRequestFile(reqPath, maxControlRequestBytes)
+	raw, err := readBoundedControlRequestFileInRoot(requestsRoot, name, maxControlRequestBytes)
 	if err != nil {
 		w.writeControlErrorIfValidID(filenameID, err.Error())
 		return
@@ -757,15 +788,17 @@ func (w *controlSpoolWatcher) writeControlErrorIfValidID(id string, errMsg strin
 }
 
 func (w *controlSpoolWatcher) writeControlResponseBytes(id string, data []byte) {
-	if !isValidControlRequestID(id) {
+	if !isValidControlRequestID(id) || w.controlRoot == nil {
 		return
 	}
-	if err := ensureControlSubdirSafe(w.controlDir, w.responsesDir, controlResponsesDirName); err != nil {
+	responsesRoot, err := openRealSubdirRoot(w.controlRoot, controlResponsesDirName, "session control responses directory")
+	if err != nil {
 		return
 	}
-	respPath := filepath.Join(w.responsesDir, id+".json")
+	defer func() { _ = responsesRoot.Close() }()
+
 	respMode := os.FileMode(0o644)
-	_ = atomicWriteFileWithMode(respPath, data, respMode)
+	_ = atomicWriteFileInRoot(responsesRoot, id+".json", data, respMode)
 }
 
 // ensureControlSubdirSafe verifies that neither controlDir nor its expected
@@ -799,8 +832,11 @@ func ensureControlSubdirSafe(controlDir string, subdir string, expectedName stri
 	return nil
 }
 
-func readBoundedControlRequestFile(reqPath string, limit int64) ([]byte, error) {
-	file, err := os.OpenFile(filepath.Clean(reqPath), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func readBoundedControlRequestFileInRoot(requestsRoot *os.Root, name string, limit int64) ([]byte, error) {
+	if err := validateRootEntryName(name); err != nil {
+		return nil, err
+	}
+	file, err := requestsRoot.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, errControlRequestSymlink

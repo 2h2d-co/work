@@ -1,9 +1,13 @@
 package work
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -334,6 +338,256 @@ func rejectSymlinkPathOrParent(targetPath string) error {
 	}
 	if info, err := os.Lstat(cleaned); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("path %s must not be a symlink", cleaned)
+	}
+	return nil
+}
+
+func randomTempSuffix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate temp suffix: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func validateRootEntryName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`+"\x00") {
+		return fmt.Errorf("invalid root entry name %q", name)
+	}
+	return nil
+}
+
+func openRealDirRoot(dir string, label string) (*os.Root, error) {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return nil, fmt.Errorf("%s path is required", label)
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return nil, fmt.Errorf("stat %s %s: %w", label, clean, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%s %s must be a real directory", label, clean)
+	}
+	root, err := os.OpenRoot(clean)
+	if err != nil {
+		return nil, fmt.Errorf("open %s root %s: %w", label, clean, err)
+	}
+	return root, nil
+}
+
+func openRealSubdirRoot(parent *os.Root, name string, label string) (*os.Root, error) {
+	if err := validateRootEntryName(name); err != nil {
+		return nil, err
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, fmt.Errorf("stat %s %q: %w", label, name, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%s %q must be a real directory", label, name)
+	}
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, fmt.Errorf("open %s %q: %w", label, name, err)
+	}
+	return sub, nil
+}
+
+// ensureDirInRoot creates (if missing) and opens a nested subdirectory under root
+// with mode 0700, verifying every component is a real directory and never
+// following a symlink. The caller must close the returned *os.Root.
+func ensureDirInRoot(root *os.Root, relDir string) (*os.Root, error) {
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
+	if cleaned == "" || cleaned == "." {
+		return root.OpenRoot(".")
+	}
+	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return nil, fmt.Errorf("invalid relative directory %q", relDir)
+	}
+
+	cur := root
+	ownsCur := false
+	closeCur := func() {
+		if ownsCur && cur != nil {
+			_ = cur.Close()
+		}
+	}
+	for _, comp := range strings.Split(cleaned, "/") {
+		if err := validateRootEntryName(comp); err != nil {
+			closeCur()
+			return nil, err
+		}
+		info, err := cur.Lstat(comp)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if mkErr := cur.Mkdir(comp, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				closeCur()
+				return nil, fmt.Errorf("create directory %q: %w", comp, mkErr)
+			}
+		case err != nil:
+			closeCur()
+			return nil, fmt.Errorf("stat directory %q: %w", comp, err)
+		case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
+			closeCur()
+			return nil, fmt.Errorf("directory component %q must be a real directory, not a symlink", comp)
+		}
+		next, err := cur.OpenRoot(comp)
+		closeCur()
+		if err != nil {
+			return nil, fmt.Errorf("open directory %q: %w", comp, err)
+		}
+		cur = next
+		ownsCur = true
+	}
+	return cur, nil
+}
+
+func readDirInRoot(root *os.Root) ([]os.DirEntry, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.ReadDir(-1)
+}
+
+func readRegularFileInRoot(root *os.Root, name string) ([]byte, error) {
+	if err := validateRootEntryName(name); err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", name)
+	}
+	return io.ReadAll(f)
+}
+
+func atomicWriteFileInRoot(root *os.Root, name string, data []byte, mode os.FileMode) (err error) {
+	if err := validateRootEntryName(name); err != nil {
+		return err
+	}
+	if info, lstatErr := root.Lstat(name); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("destination %q must not be a symlink", name)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("destination %q is a directory", name)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
+	}
+
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return err
+	}
+	if mode == 0 {
+		mode = 0o600
+	}
+	tmpName := "." + name + "." + suffix + ".tmp"
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return fmt.Errorf("create temp file %q: %w", tmpName, err)
+	}
+	defer func() {
+		if removeErr := root.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+
+	if err := tmp.Chmod(mode); err != nil {
+		return errors.Join(err, tmp.Close())
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return errors.Join(err, tmp.Close())
+	}
+	if err := tmp.Sync(); err != nil {
+		return errors.Join(err, tmp.Close())
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpName, name); err != nil {
+		return fmt.Errorf("replace %q: %w", name, err)
+	}
+	return nil
+}
+
+func atomicWritePrivateFileInRoot(root *os.Root, name string, data []byte) error {
+	return atomicWriteFileInRoot(root, name, data, 0o600)
+}
+
+func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
+	if err := validateRootEntryName(dstName); err != nil {
+		return err
+	}
+	if info, lstatErr := dstRoot.Lstat(dstName); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("destination %q must not be a symlink", dstName)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("destination %q is a directory", dstName)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
+	}
+
+	in, err := os.Open(filepath.Clean(srcPath))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	inInfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !inInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %s is not a regular file", srcPath)
+	}
+
+	mode := perm
+	if mode == 0 {
+		mode = 0o600
+	}
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return err
+	}
+	tmpName := "." + dstName + "." + suffix + ".tmp"
+	out, err := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if removeErr := dstRoot.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+
+	if err := out.Chmod(mode); err != nil {
+		return errors.Join(err, out.Close())
+	}
+	if _, copyErr := io.Copy(out, in); copyErr != nil {
+		return errors.Join(copyErr, out.Close())
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := dstRoot.Rename(tmpName, dstName); err != nil {
+		return fmt.Errorf("replace %q: %w", dstName, err)
 	}
 	return nil
 }

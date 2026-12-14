@@ -1999,6 +1999,7 @@ func checkSessionSafeToRemove(ctx context.Context, session sessionRecord) error 
 }
 
 func checkSessionSafeToRemoveInDir(ctx context.Context, sessionDir string, session sessionRecord) error {
+	isolationMode := effectiveSessionIsolationMode(session)
 	var reasons []string
 	for _, repo := range session.AttachedRepos {
 		if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
@@ -2010,7 +2011,7 @@ func checkSessionSafeToRemoveInDir(ctx context.Context, sessionDir string, sessi
 		if _, err := os.Stat(repo.WorktreePath); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		st, err := inspectRepoGitStatus(ctx, repo, session.BaseCommit)
+		st, err := inspectRepoGitStatus(ctx, isolationMode, repo, session.BaseCommit)
 		if err != nil {
 			reasons = append(reasons, fmt.Sprintf("%s: unable to inspect git status (%v)", repo.Name, err))
 			continue

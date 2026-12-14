@@ -433,6 +433,185 @@ func gitCommonDir(ctx context.Context, repoPath string) (string, error) {
 	return evalSymlinksOrAbs(strings.TrimSpace(out))
 }
 
+func expectedCommonGitDirForRepo(ctx context.Context, isolation string, repo attachedRepo) string {
+	if strings.TrimSpace(isolation) == isolationPrivate {
+		return ""
+	}
+	if gd := strings.TrimSpace(repo.GitDir); gd != "" {
+		return gd
+	}
+	if src := strings.TrimSpace(repo.SourcePath); src != "" {
+		if common, err := gitCommonDir(ctx, src); err == nil {
+			return common
+		}
+	}
+	return ""
+}
+
+func validateSessionRepoGitBoundary(ctx context.Context, session sessionRecord, repo attachedRepo) error {
+	_, err := resolveValidatedSessionRepoGitDir(ctx, session, repo)
+	return err
+}
+
+func resolveValidatedSessionRepoGitDir(ctx context.Context, session sessionRecord, repo attachedRepo) (string, error) {
+	iso := effectiveSessionIsolationMode(session)
+	expectedCommon := expectedCommonGitDirForRepo(ctx, iso, repo)
+	return resolveValidatedWorktreeGitDir(ctx, iso, repo.WorktreePath, expectedCommon)
+}
+
+func validateWorktreeGitBoundary(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) error {
+	_, err := resolveValidatedWorktreeGitDir(ctx, isolation, worktreePath, expectedCommonGitDir)
+	return err
+}
+
+// resolveValidatedWorktreeGitDir verifies that worktreePath's .git metadata has
+// not been tampered with to redirect host-side Git operations to an unrelated
+// repository (e.g. replacing a private .git directory with a gitdir: file or
+// symlink, pointing a worktree .git file outside <expectedCommonGitDir>/worktrees,
+// or smuggling an external commondir). It returns the canonical resolved git dir.
+func resolveValidatedWorktreeGitDir(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) (string, error) {
+	cleanWT := filepath.Clean(strings.TrimSpace(worktreePath))
+	if cleanWT == "" || cleanWT == "." {
+		return "", errors.New("worktree path is required")
+	}
+	wtInfo, err := os.Lstat(cleanWT)
+	if err != nil {
+		return "", fmt.Errorf("stat worktree %s: %w", cleanWT, err)
+	}
+	if wtInfo.Mode()&os.ModeSymlink != 0 || !wtInfo.IsDir() {
+		return "", fmt.Errorf("worktree %s must be a real directory", cleanWT)
+	}
+	canonicalWT, err := filepath.EvalSymlinks(cleanWT)
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical worktree %s: %w", cleanWT, err)
+	}
+
+	gitEntry := filepath.Join(cleanWT, ".git")
+	gitInfo, err := os.Lstat(gitEntry)
+	if err != nil {
+		return "", fmt.Errorf("stat git entry %s: %w", gitEntry, err)
+	}
+	if gitInfo.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("git entry %s must not be a symlink", gitEntry)
+	}
+
+	iso := strings.TrimSpace(isolation)
+	if iso == "" {
+		iso = isolationWorktree
+	}
+
+	if iso == isolationPrivate {
+		if !gitInfo.IsDir() {
+			return "", fmt.Errorf("private repo %s .git entry must be a directory", cleanWT)
+		}
+		rawOut, err := runGit(ctx, cleanWT, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+		if err != nil {
+			return "", fmt.Errorf("resolve git dir for private repo %s: %w", cleanWT, err)
+		}
+		lines := strings.Split(strings.TrimSpace(rawOut), "\n")
+		if len(lines) != 2 {
+			return "", fmt.Errorf("unexpected git rev-parse output for private repo %s", cleanWT)
+		}
+		canonicalGitDir, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[0])))
+		if err != nil {
+			return "", fmt.Errorf("resolve canonical git dir for private repo %s: %w", cleanWT, err)
+		}
+		canonicalCommonDir, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[1])))
+		if err != nil {
+			return "", fmt.Errorf("resolve canonical git common dir for private repo %s: %w", cleanWT, err)
+		}
+		expectedGitDir := filepath.Join(canonicalWT, ".git")
+		if canonicalGitDir != expectedGitDir || canonicalCommonDir != expectedGitDir {
+			return "", fmt.Errorf("private repo %s git dir (%s / %s) escapes expected %s", cleanWT, canonicalGitDir, canonicalCommonDir, expectedGitDir)
+		}
+		return canonicalGitDir, nil
+	}
+
+	if !gitInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("worktree %s .git entry must be a regular file", cleanWT)
+	}
+	rawOut, err := runGit(ctx, cleanWT, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("resolve git dir for worktree %s: %w", cleanWT, err)
+	}
+	lines := strings.Split(strings.TrimSpace(rawOut), "\n")
+	if len(lines) != 2 {
+		return "", fmt.Errorf("unexpected git rev-parse output for worktree %s", cleanWT)
+	}
+	resolvedGitDir := filepath.Clean(strings.TrimSpace(lines[0]))
+	gitDirInfo, err := os.Lstat(resolvedGitDir)
+	if err != nil {
+		return "", fmt.Errorf("stat resolved git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
+	}
+	if gitDirInfo.Mode()&os.ModeSymlink != 0 || !gitDirInfo.IsDir() {
+		return "", fmt.Errorf("resolved git dir %s for worktree %s must be a real directory", resolvedGitDir, cleanWT)
+	}
+	canonicalGitDir, err := filepath.EvalSymlinks(resolvedGitDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
+	}
+	canonicalActualCommon, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[1])))
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical git common dir for worktree %s: %w", cleanWT, err)
+	}
+	if strings.TrimSpace(expectedCommonGitDir) != "" {
+		canonicalExpectedCommon, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(expectedCommonGitDir)))
+		if err != nil {
+			return "", fmt.Errorf("resolve expected common git dir %s: %w", expectedCommonGitDir, err)
+		}
+		if canonicalActualCommon != canonicalExpectedCommon {
+			return "", fmt.Errorf("worktree %s git common dir %s does not match expected %s", cleanWT, canonicalActualCommon, canonicalExpectedCommon)
+		}
+		worktreesDir := filepath.Join(canonicalExpectedCommon, "worktrees")
+		rel, err := filepath.Rel(worktreesDir, canonicalGitDir)
+		if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("worktree %s git dir %s is outside expected worktrees directory %s", cleanWT, canonicalGitDir, worktreesDir)
+		}
+	}
+	return canonicalGitDir, nil
+}
+
+// openValidatedGitIndexRoot verifies that worktreePath's Git index path is the
+// direct child "index" of validatedGitDir, opens validatedGitDir as an *os.Root,
+// and rejects any non-regular or symlinked "index" entry.
+func openValidatedGitIndexRoot(ctx context.Context, worktreePath string, validatedGitDir string) (*os.Root, bool, error) {
+	idxPath, err := gitIndexPath(ctx, worktreePath)
+	if err != nil {
+		return nil, false, err
+	}
+	if filepath.Base(idxPath) != "index" {
+		return nil, false, fmt.Errorf("git index path %s for %s is not named index", idxPath, worktreePath)
+	}
+	canonicalIdxParent, err := filepath.EvalSymlinks(filepath.Dir(idxPath))
+	if err != nil {
+		return nil, false, fmt.Errorf("resolve git index parent for %s: %w", worktreePath, err)
+	}
+	if canonicalIdxParent != validatedGitDir {
+		return nil, false, fmt.Errorf("git index path %s escapes validated git dir %s", idxPath, validatedGitDir)
+	}
+	gitRoot, err := openRealDirRoot(validatedGitDir, "git directory")
+	if err != nil {
+		return nil, false, err
+	}
+	info, lstatErr := gitRoot.Lstat("index")
+	if errors.Is(lstatErr, os.ErrNotExist) {
+		return gitRoot, false, nil
+	}
+	if lstatErr != nil {
+		_ = gitRoot.Close()
+		return nil, false, fmt.Errorf("lstat git index in %s: %w", validatedGitDir, lstatErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		_ = gitRoot.Close()
+		return nil, false, fmt.Errorf("git index %s must not be a symlink", idxPath)
+	}
+	if !info.Mode().IsRegular() {
+		_ = gitRoot.Close()
+		return nil, false, fmt.Errorf("git index %s must be a regular file", idxPath)
+	}
+	return gitRoot, true, nil
+}
+
 func gitBranchExists(ctx context.Context, repoPath string, branch string) bool {
 	_, _, err := runGitCapture(ctx, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	return err == nil
@@ -588,7 +767,7 @@ type repoGitStatus struct {
 	InspectionError string   `json:"inspection_error,omitempty"`
 }
 
-func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase string) (repoGitStatus, error) {
+func inspectRepoGitStatus(ctx context.Context, isolationMode string, repo attachedRepo, fallbackBase string) (repoGitStatus, error) {
 	status := repoGitStatus{
 		Name:         repo.Name,
 		Branch:       repo.Branch,
@@ -600,6 +779,10 @@ func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase s
 		status.BaseCommit = fallbackBase
 	}
 	if _, err := os.Stat(repo.WorktreePath); err != nil {
+		status.InspectionError = err.Error()
+		return status, err
+	}
+	if err := validateWorktreeGitBoundary(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo)); err != nil {
 		status.InspectionError = err.Error()
 		return status, err
 	}
@@ -718,13 +901,16 @@ type repoDiffOutput struct {
 	ChangedControlFiles []string `json:"changed_control_files,omitempty"`
 }
 
-func computeRepoGitDiff(ctx context.Context, repo attachedRepo, fallbackBase string, statOnly bool) (repoDiffOutput, error) {
+func computeRepoGitDiff(ctx context.Context, isolationMode string, repo attachedRepo, fallbackBase string, statOnly bool) (repoDiffOutput, error) {
 	out := repoDiffOutput{
 		Branch:     repo.Branch,
 		BaseCommit: repo.BaseCommit,
 	}
 	if out.BaseCommit == "" {
 		out.BaseCommit = fallbackBase
+	}
+	if err := validateWorktreeGitBoundary(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo)); err != nil {
+		return out, fmt.Errorf("validate git boundary for %s: %w", repo.Name, err)
 	}
 	if branchOut, err := runGit(ctx, repo.WorktreePath, "branch", "--show-current"); err == nil && branchOut != "" {
 		out.Branch = branchOut

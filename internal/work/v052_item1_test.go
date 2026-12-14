@@ -526,18 +526,22 @@ func TestCoWAndCopyFileNoFollowGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := copyFile(srcLink, dstLink, 0o600); err != nil {
-			t.Fatalf("copyFile failed: %v", err)
+		if err := copyFile(srcLink, dstLink, 0o600); err == nil {
+			t.Fatal("expected copyFile to refuse symlink destination")
 		}
 		gotVictim, err := os.ReadFile(filepath.Clean(victimFile))
 		if err != nil || string(gotVictim) != "untouched\n" {
 			t.Fatalf("victim file was modified through destination symlink: content=%q err=%v", string(gotVictim), err)
 		}
-		info, err := os.Lstat(dstLink)
-		if err != nil || !info.Mode().IsRegular() {
-			t.Fatalf("expected dst to be replaced by regular file, info=%v err=%v", info, err)
+		dstRegular := filepath.Join(root, "dst-regular.json")
+		if err := copyFile(srcLink, dstRegular, 0o600); err != nil {
+			t.Fatalf("copyFile failed for host dotfile source symlink: %v", err)
 		}
-		gotDst, err := os.ReadFile(filepath.Clean(dstLink))
+		info, err := os.Lstat(dstRegular)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("expected dst to be a regular file, info=%v err=%v", info, err)
+		}
+		gotDst, err := os.ReadFile(filepath.Clean(dstRegular))
 		if err != nil || string(gotDst) != `{"theme":"dark"}` {
 			t.Fatalf("dst content = %q, err=%v", string(gotDst), err)
 		}

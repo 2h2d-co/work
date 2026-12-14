@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path"
@@ -12,7 +11,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -794,6 +792,27 @@ func collectTranscriptContainerPaths(containerProjectPath string, childRepoNames
 	return paths
 }
 
+func openSessionHomeRoot(sessionHome string) (*os.Root, error) {
+	clean := filepath.Clean(strings.TrimSpace(sessionHome))
+	if clean == "" || clean == "." {
+		return nil, errors.New("session home path is required")
+	}
+	if _, err := os.Lstat(clean); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(clean, 0o700); mkErr != nil {
+			return nil, fmt.Errorf("create session home %s: %w", clean, mkErr)
+		}
+	}
+	return openRealDirRoot(clean, "session home")
+}
+
+func ensureSessionHomeDir(root *os.Root, relDir string) error {
+	sub, err := ensureDirInRoot(root, relDir)
+	if err != nil {
+		return err
+	}
+	return sub.Close()
+}
+
 func prepareSessionHomeAndMounts(
 	tools ToolsConfig,
 	sessionHome string,
@@ -806,7 +825,13 @@ func prepareSessionHomeAndMounts(
 ) ([]mountSpec, []gitConfigOverride, error) {
 	var mounts []mountSpec
 
-	gitOverrides, err := prepareGitAndSSHConfig(sessionHome, containerHome, hostHome, safeDirectories)
+	homeRoot, err := openSessionHomeRoot(sessionHome)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = homeRoot.Close() }()
+
+	gitOverrides, err := prepareGitAndSSHConfigInRoot(homeRoot, containerHome, hostHome, safeDirectories)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -823,8 +848,13 @@ func prepareSessionHomeAndMounts(
 	if tools.PiEnabled() {
 		hostPiAgent := filepath.Join(hostHome, ".pi", "agent")
 		if info, err := os.Stat(hostPiAgent); err == nil && info.IsDir() {
-			destPiAgent := filepath.Join(sessionHome, ".pi", "agent")
-			if err := copyAllowedEntries(hostPiAgent, destPiAgent, piAllowedEntries); err != nil {
+			destPiAgentRoot, err := ensureDirInRoot(homeRoot, ".pi/agent")
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare Pi agent config dir: %w", err)
+			}
+			defer func() { _ = destPiAgentRoot.Close() }()
+
+			if err := copyAllowedEntriesInRoot(hostPiAgent, destPiAgentRoot, piAllowedEntries); err != nil {
 				return nil, nil, fmt.Errorf("copy Pi agent config: %w", err)
 			}
 			hostNotesRoot := filepath.Join(hostPiAgent, "notes-telemetry")
@@ -843,8 +873,7 @@ func prepareSessionHomeAndMounts(
 				if err := os.MkdirAll(hostSessionsDir, 0o700); err != nil {
 					return nil, nil, fmt.Errorf("create host Pi sessions dir: %w", err)
 				}
-				destSessionsDir := filepath.Join(destPiAgent, "sessions", piKey)
-				if err := os.MkdirAll(destSessionsDir, 0o700); err != nil {
+				if err := ensureSessionHomeDir(destPiAgentRoot, path.Join("sessions", piKey)); err != nil {
 					return nil, nil, err
 				}
 				mounts = append(mounts, mountSpec{
@@ -857,8 +886,7 @@ func prepareSessionHomeAndMounts(
 					if err := os.MkdirAll(hostNotesDir, 0o700); err != nil {
 						return nil, nil, fmt.Errorf("create host Pi notes-telemetry dir: %w", err)
 					}
-					destNotesDir := filepath.Join(destPiAgent, "notes-telemetry", piKey)
-					if err := os.MkdirAll(destNotesDir, 0o700); err != nil {
+					if err := ensureSessionHomeDir(destPiAgentRoot, path.Join("notes-telemetry", piKey)); err != nil {
 						return nil, nil, err
 					}
 					mounts = append(mounts, mountSpec{
@@ -879,16 +907,23 @@ func prepareSessionHomeAndMounts(
 		hostGeminiDir := filepath.Join(hostHome, ".gemini")
 		hostAgyDir := filepath.Join(hostGeminiDir, "antigravity-cli")
 		if info, err := os.Stat(hostAgyDir); err == nil && info.IsDir() {
-			destGeminiDir := filepath.Join(sessionHome, ".gemini")
-			destAgyDir := filepath.Join(destGeminiDir, "antigravity-cli")
-			if err := os.MkdirAll(destAgyDir, 0o700); err != nil {
+			destGeminiRoot, err := ensureDirInRoot(homeRoot, ".gemini")
+			if err != nil {
 				return nil, nil, err
 			}
+			defer func() { _ = destGeminiRoot.Close() }()
+
+			destAgyRoot, err := ensureDirInRoot(destGeminiRoot, "antigravity-cli")
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() { _ = destAgyRoot.Close() }()
+
 			if isolateAgentState {
-				if err := copyAllowedRegularFiles(hostGeminiDir, destGeminiDir, agyIsolatedGeminiFiles); err != nil {
+				if err := copyAllowedRegularFilesInRoot(hostGeminiDir, destGeminiRoot, agyIsolatedGeminiFiles); err != nil {
 					return nil, nil, fmt.Errorf("copy Antigravity gemini config: %w", err)
 				}
-				if err := copyAllowedRegularFiles(hostAgyDir, destAgyDir, agyIsolatedCLIFiles); err != nil {
+				if err := copyAllowedRegularFilesInRoot(hostAgyDir, destAgyRoot, agyIsolatedCLIFiles); err != nil {
 					return nil, nil, fmt.Errorf("copy Antigravity CLI config: %w", err)
 				}
 			} else {
@@ -901,7 +936,7 @@ func prepareSessionHomeAndMounts(
 
 				hostOAuth := filepath.Join(hostGeminiDir, "oauth_creds.json")
 				if oInfo, oErr := os.Stat(hostOAuth); oErr == nil && oInfo.Mode().IsRegular() {
-					if err := copyFile(hostOAuth, filepath.Join(destGeminiDir, "oauth_creds.json"), 0o600); err != nil {
+					if err := copyFileToRoot(hostOAuth, destGeminiRoot, "oauth_creds.json", 0o600); err != nil {
 						return nil, nil, fmt.Errorf("copy Antigravity oauth_creds.json: %w", err)
 					}
 				}
@@ -922,7 +957,7 @@ func prepareSessionHomeAndMounts(
 						continue
 					}
 					if extra.isDir {
-						if err := os.MkdirAll(filepath.Join(destGeminiDir, extra.name), 0o700); err != nil {
+						if err := ensureSessionHomeDir(destGeminiRoot, extra.name); err != nil {
 							return nil, nil, err
 						}
 					}
@@ -943,15 +978,17 @@ func prepareSessionHomeAndMounts(
 	if tools.CodexEnabled() {
 		hostCodexDir := filepath.Join(hostHome, ".codex")
 		if info, err := os.Stat(hostCodexDir); err == nil && info.IsDir() {
-			destCodexDir := filepath.Join(sessionHome, ".codex")
+			destCodexRoot, err := ensureDirInRoot(homeRoot, ".codex")
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() { _ = destCodexRoot.Close() }()
+
 			if isolateAgentState {
-				if err := copyAllowedRegularFiles(hostCodexDir, destCodexDir, codexIsolatedFiles); err != nil {
+				if err := copyAllowedRegularFilesInRoot(hostCodexDir, destCodexRoot, codexIsolatedFiles); err != nil {
 					return nil, nil, fmt.Errorf("copy Codex config: %w", err)
 				}
 			} else {
-				if err := os.MkdirAll(destCodexDir, 0o700); err != nil {
-					return nil, nil, err
-				}
 				containerCodexDir := path.Join(containerHome, ".codex")
 				mounts = append(mounts, mountSpec{
 					Source: hostCodexDir,
@@ -968,8 +1005,13 @@ func prepareSessionHomeAndMounts(
 	if tools.ClaudeEnabled() {
 		hostClaudeDir := filepath.Join(hostHome, ".claude")
 		if info, err := os.Stat(hostClaudeDir); err == nil && info.IsDir() {
-			destClaudeDir := filepath.Join(sessionHome, ".claude")
-			if err := copyAllowedEntries(hostClaudeDir, destClaudeDir, claudeAllowedEntries); err != nil {
+			destClaudeRoot, err := ensureDirInRoot(homeRoot, ".claude")
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare Claude Code config dir: %w", err)
+			}
+			defer func() { _ = destClaudeRoot.Close() }()
+
+			if err := copyAllowedEntriesInRoot(hostClaudeDir, destClaudeRoot, claudeAllowedEntries); err != nil {
 				return nil, nil, fmt.Errorf("copy Claude Code config: %w", err)
 			}
 			seenClaudeKeys := make(map[string]struct{}, len(transcriptPaths))
@@ -984,8 +1026,7 @@ func prepareSessionHomeAndMounts(
 				if err := os.MkdirAll(hostProjectDir, 0o700); err != nil {
 					return nil, nil, fmt.Errorf("create host Claude project dir: %w", err)
 				}
-				destProjectDir := filepath.Join(destClaudeDir, "projects", claudeKey)
-				if err := os.MkdirAll(destProjectDir, 0o700); err != nil {
+				if err := ensureSessionHomeDir(destClaudeRoot, path.Join("projects", claudeKey)); err != nil {
 					return nil, nil, err
 				}
 				mounts = append(mounts, mountSpec{
@@ -996,7 +1037,7 @@ func prepareSessionHomeAndMounts(
 		}
 		hostClaudeJSON := filepath.Join(hostHome, ".claude.json")
 		if info, err := os.Stat(hostClaudeJSON); err == nil && info.Mode().IsRegular() {
-			if err := copyFile(hostClaudeJSON, filepath.Join(sessionHome, ".claude.json"), 0o600); err != nil {
+			if err := copyFileToRoot(hostClaudeJSON, homeRoot, ".claude.json", 0o600); err != nil {
 				return nil, nil, fmt.Errorf("copy .claude.json: %w", err)
 			}
 		}
@@ -1006,7 +1047,7 @@ func prepareSessionHomeAndMounts(
 	if tools.GHEnabled() {
 		hostGHDir := filepath.Join(hostHome, ".config", "gh")
 		if info, err := os.Stat(hostGHDir); err == nil && info.IsDir() {
-			if err := os.MkdirAll(filepath.Join(sessionHome, ".config", "gh"), 0o700); err != nil {
+			if err := ensureSessionHomeDir(homeRoot, ".config/gh"); err != nil {
 				return nil, nil, err
 			}
 			mounts = append(mounts, mountSpec{
@@ -1021,7 +1062,7 @@ func prepareSessionHomeAndMounts(
 	if tools.AzureEnabled() {
 		hostAzureDir := filepath.Join(hostHome, ".azure")
 		if info, err := os.Stat(hostAzureDir); err == nil && info.IsDir() {
-			if err := os.MkdirAll(filepath.Join(sessionHome, ".azure"), 0o700); err != nil {
+			if err := ensureSessionHomeDir(homeRoot, ".azure"); err != nil {
 				return nil, nil, err
 			}
 			mounts = append(mounts, mountSpec{
@@ -1035,7 +1076,7 @@ func prepareSessionHomeAndMounts(
 	if tools.CloudflareEnabled() {
 		hostWranglerConfig := filepath.Join(hostHome, ".config", ".wrangler")
 		if info, err := os.Stat(hostWranglerConfig); err == nil && info.IsDir() {
-			if err := os.MkdirAll(filepath.Join(sessionHome, ".config", ".wrangler"), 0o700); err != nil {
+			if err := ensureSessionHomeDir(homeRoot, ".config/.wrangler"); err != nil {
 				return nil, nil, err
 			}
 			mounts = append(mounts, mountSpec{
@@ -1045,7 +1086,7 @@ func prepareSessionHomeAndMounts(
 		}
 		hostWranglerHome := filepath.Join(hostHome, ".wrangler")
 		if info, err := os.Stat(hostWranglerHome); err == nil && info.IsDir() {
-			if err := os.MkdirAll(filepath.Join(sessionHome, ".wrangler"), 0o700); err != nil {
+			if err := ensureSessionHomeDir(homeRoot, ".wrangler"); err != nil {
 				return nil, nil, err
 			}
 			mounts = append(mounts, mountSpec{
@@ -1114,7 +1155,10 @@ func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
 		sessionCacheDir := path.Join(path.Clean(containerHome), ".cache")
 		sessionGoBuildDir := path.Join(sessionCacheDir, "go-build")
 		if strings.TrimSpace(opts.SessionHome) != "" {
-			_ = os.MkdirAll(filepath.Join(opts.SessionHome, ".cache", "go-build"), 0o700)
+			if homeRoot, err := openSessionHomeRoot(opts.SessionHome); err == nil {
+				_ = ensureSessionHomeDir(homeRoot, ".cache/go-build")
+				_ = homeRoot.Close()
+			}
 		}
 		addEnv("XDG_CACHE_HOME", sessionCacheDir)
 		addEnv("GOCACHE", sessionGoBuildDir)
@@ -1638,10 +1682,7 @@ func walkGitModulesForOverlays(dir string, depth int, visited *int, out *[]mount
 	}
 }
 
-func copyAllowedRegularFiles(srcDir string, dstDir string, allowed []string) error {
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
-		return err
-	}
+func copyAllowedRegularFilesInRoot(srcDir string, dstRoot *os.Root, allowed []string) error {
 	for _, name := range allowed {
 		srcPath := filepath.Join(srcDir, name)
 		info, err := os.Lstat(srcPath)
@@ -1654,17 +1695,14 @@ func copyAllowedRegularFiles(srcDir string, dstDir string, allowed []string) err
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		if err := copyFile(srcPath, filepath.Join(dstDir, name), 0o600); err != nil {
+		if err := copyFileToRoot(srcPath, dstRoot, name, 0o600); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func copyAllowedEntries(srcDir string, dstDir string, allowed []string) error {
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
-		return err
-	}
+func copyAllowedEntriesInRoot(srcDir string, dstRoot *os.Root, allowed []string) error {
 	for _, name := range allowed {
 		srcPath := filepath.Join(srcDir, name)
 		info, err := os.Lstat(srcPath)
@@ -1677,15 +1715,20 @@ func copyAllowedEntries(srcDir string, dstDir string, allowed []string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		dstPath := filepath.Join(dstDir, name)
 		if info.IsDir() {
-			if err := copyDirExcluding(srcPath, dstPath, nil); err != nil {
-				return err
+			childRoot, mkErr := ensureDirInRoot(dstRoot, name)
+			if mkErr != nil {
+				return mkErr
+			}
+			copyErr := copyDirExcludingInRoot(srcPath, childRoot, nil)
+			_ = childRoot.Close()
+			if copyErr != nil {
+				return copyErr
 			}
 			continue
 		}
 		if info.Mode().IsRegular() {
-			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := copyFileToRoot(srcPath, dstRoot, name, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
@@ -1694,9 +1737,21 @@ func copyAllowedEntries(srcDir string, dstDir string, allowed []string) error {
 }
 
 func copyDirExcluding(srcDir string, dstDir string, excludeTop map[string]struct{}) error {
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+	cleanDst := filepath.Clean(dstDir)
+	if _, err := os.Lstat(cleanDst); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(cleanDst, 0o700); mkErr != nil {
+			return mkErr
+		}
+	}
+	dstRoot, err := openRealDirRoot(cleanDst, "destination directory")
+	if err != nil {
 		return err
 	}
+	defer func() { _ = dstRoot.Close() }()
+	return copyDirExcludingInRoot(srcDir, dstRoot, excludeTop)
+}
+
+func copyDirExcludingInRoot(srcDir string, dstRoot *os.Root, excludeTop map[string]struct{}) error {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return err
@@ -1714,15 +1769,20 @@ func copyDirExcluding(srcDir string, dstDir string, excludeTop map[string]struct
 		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		dstPath := filepath.Join(dstDir, name)
 		if info.IsDir() {
-			if err := copyDirExcluding(srcPath, dstPath, nil); err != nil {
-				return err
+			childRoot, mkErr := ensureDirInRoot(dstRoot, name)
+			if mkErr != nil {
+				return mkErr
+			}
+			copyErr := copyDirExcludingInRoot(srcPath, childRoot, nil)
+			_ = childRoot.Close()
+			if copyErr != nil {
+				return copyErr
 			}
 			continue
 		}
 		if info.Mode().IsRegular() {
-			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := copyFileToRoot(srcPath, dstRoot, name, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
@@ -1730,40 +1790,12 @@ func copyDirExcluding(srcDir string, dstDir string, excludeTop map[string]struct
 	return nil
 }
 
-func copyFile(srcPath string, dstPath string, perm os.FileMode) (err error) {
-	in, err := os.Open(filepath.Clean(srcPath))
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := in.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	inInfo, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	if !inInfo.Mode().IsRegular() {
-		return fmt.Errorf("source %s is not a regular file", srcPath)
-	}
-
-	mode := perm
-	if mode == 0 {
-		mode = 0o600
-	}
+func copyFile(srcPath string, dstPath string, perm os.FileMode) error {
 	cleanDst := filepath.Clean(dstPath)
-	if rmErr := os.Remove(cleanDst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		return rmErr
-	}
-	out, err := os.OpenFile(cleanDst, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	parentRoot, err := openRealDirRoot(filepath.Dir(cleanDst), "destination directory")
 	if err != nil {
 		return err
 	}
-	if _, copyErr := io.Copy(out, in); copyErr != nil {
-		closeErr := out.Close()
-		_ = os.Remove(cleanDst)
-		return errors.Join(copyErr, closeErr)
-	}
-	return out.Close()
+	defer func() { _ = parentRoot.Close() }()
+	return copyFileToRoot(srcPath, parentRoot, filepath.Base(cleanDst), perm)
 }

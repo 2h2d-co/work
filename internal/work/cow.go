@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,6 +80,76 @@ func cloneFileCoW(srcPath string, dstPath string, perm os.FileMode) error {
 		_ = os.Remove(cleanDst)
 	}
 	return copyFile(cleanSrc, cleanDst, perm)
+}
+
+// cloneFileBetweenRoots copies a regular file from srcRoot/srcName into
+// dstRoot/dstName using FD-pinned descriptors (O_NOFOLLOW on source, atomic
+// temp-file + Rename inside dstRoot), preferring native CoW cloning when
+// supported.
+func cloneFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
+	if err := validateRootEntryName(srcName); err != nil {
+		return err
+	}
+	if err := validateRootEntryName(dstName); err != nil {
+		return err
+	}
+	in, err := srcRoot.OpenFile(srcName, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	inInfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !inInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", srcName)
+	}
+
+	mode := perm
+	if mode == 0 {
+		mode = inInfo.Mode().Perm()
+	}
+	if mode == 0 {
+		mode = 0o600
+	}
+
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return err
+	}
+	tmpName := "." + dstName + "." + suffix + ".tmp"
+	defer func() {
+		if removeErr := dstRoot.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+
+	if cloneErr := cloneOpenFileToRootNative(in, dstRoot, tmpName, mode); cloneErr != nil {
+		_ = dstRoot.Remove(tmpName)
+		out, openErr := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+		if openErr != nil {
+			return openErr
+		}
+		if chmodErr := out.Chmod(mode); chmodErr != nil {
+			return errors.Join(chmodErr, out.Close())
+		}
+		if _, copyErr := io.Copy(out, in); copyErr != nil {
+			return errors.Join(copyErr, out.Close())
+		}
+		if closeErr := out.Close(); closeErr != nil {
+			return closeErr
+		}
+	}
+
+	if err := dstRoot.Rename(tmpName, dstName); err != nil {
+		return fmt.Errorf("replace %q: %w", dstName, err)
+	}
+	return nil
 }
 
 // cloneTreeCoW clones an entire directory tree (preserving symlinks, regular

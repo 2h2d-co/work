@@ -168,6 +168,9 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 	if _, err := os.Stat(repo.WorktreePath); err != nil {
 		return fetchRepoResult{}, fmt.Errorf("private repository %q missing at %s: %w", repo.Name, repo.WorktreePath, err)
 	}
+	if err := validateWorktreeGitBoundary(ctx, isolationPrivate, repo.WorktreePath, ""); err != nil {
+		return fetchRepoResult{}, fmt.Errorf("validate private repository %q git boundary: %w", repo.Name, err)
+	}
 
 	sourceBranch := strings.TrimSpace(repo.Branch)
 	if sourceBranch == "" || !gitBranchExists(ctx, repo.WorktreePath, sourceBranch) {

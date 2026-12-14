@@ -3,7 +3,6 @@ package work
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -608,7 +607,7 @@ func populateForkedWorkspace(
 	}
 
 	if opts.Dirty {
-		if err := applyDirtyForkOverlay(ctx, canonicalSrcRoot, workspacePath, pairs); err != nil {
+		if err := applyDirtyForkOverlay(ctx, isolationMode, canonicalSrcRoot, workspacePath, pairs); err != nil {
 			return cleanupWorktrees(err)
 		}
 	}
@@ -635,6 +634,9 @@ func materializeForkedRepo(
 	destPath string,
 	branch string,
 ) (attachedRepo, error) {
+	if err := validateWorktreeGitBoundary(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo)); err != nil {
+		return attachedRepo{}, fmt.Errorf("validate git boundary for repo %q in %s: %w", srcRepo.Name, srcRepo.WorktreePath, err)
+	}
 	headSHA, err := gitResolveCommit(ctx, srcRepo.WorktreePath, "HEAD")
 	if err != nil {
 		return attachedRepo{}, fmt.Errorf("resolve HEAD for repo %q in %s: %w", srcRepo.Name, srcRepo.WorktreePath, err)
@@ -662,6 +664,7 @@ func materializeForkedRepo(
 
 func applyDirtyForkOverlay(
 	ctx context.Context,
+	isolationMode string,
 	srcWorkspaceRoot string,
 	dstWorkspaceRoot string,
 	pairs []forkedRepoPair,
@@ -669,7 +672,7 @@ func applyDirtyForkOverlay(
 	// Step 1: Copy each attached repo's Git index before syncing working-tree files
 	// so staged changes carry over while NEW keeps its own branch and HEAD ref.
 	for _, pair := range pairs {
-		if err := copyRepoGitIndex(ctx, pair.src.WorktreePath, pair.dst.WorktreePath); err != nil {
+		if err := copyRepoGitIndex(ctx, isolationMode, pair.src, pair.dst); err != nil {
 			return fmt.Errorf("copy git index for repo %q: %w", pair.src.Name, err)
 		}
 	}
@@ -688,31 +691,36 @@ func applyDirtyForkOverlay(
 	return nil
 }
 
-func copyRepoGitIndex(ctx context.Context, srcWorktree string, dstWorktree string) error {
-	srcIdx, err := gitIndexPath(ctx, srcWorktree)
+func copyRepoGitIndex(ctx context.Context, isolationMode string, srcRepo attachedRepo, dstRepo attachedRepo) error {
+	srcGitDir, err := resolveValidatedWorktreeGitDir(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo))
 	if err != nil {
-		return err
+		return fmt.Errorf("validate source git boundary for %s: %w", srcRepo.WorktreePath, err)
 	}
-	info, err := os.Lstat(srcIdx)
-	if errors.Is(err, os.ErrNotExist) {
+	dstGitDir, err := resolveValidatedWorktreeGitDir(ctx, isolationMode, dstRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, dstRepo))
+	if err != nil {
+		return fmt.Errorf("validate destination git boundary for %s: %w", dstRepo.WorktreePath, err)
+	}
+	srcGitRoot, hasIndex, err := openValidatedGitIndexRoot(ctx, srcRepo.WorktreePath, srcGitDir)
+	if err != nil {
+		return fmt.Errorf("validate source git index: %w", err)
+	}
+	defer func() { _ = srcGitRoot.Close() }()
+	if !hasIndex {
 		return nil
 	}
+
+	dstGitRoot, _, err := openValidatedGitIndexRoot(ctx, dstRepo.WorktreePath, dstGitDir)
 	if err != nil {
-		return fmt.Errorf("stat source git index %s: %w", srcIdx, err)
+		return fmt.Errorf("validate destination git index: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("source git index %s is not a regular file", srcIdx)
-	}
-	dstIdx, err := gitIndexPath(ctx, dstWorktree)
+	defer func() { _ = dstGitRoot.Close() }()
+
+	data, err := readRegularFileInRoot(srcGitRoot, "index")
 	if err != nil {
-		return err
+		return fmt.Errorf("read source git index: %w", err)
 	}
-	data, err := os.ReadFile(filepath.Clean(srcIdx))
-	if err != nil {
-		return fmt.Errorf("read source git index %s: %w", srcIdx, err)
-	}
-	if err := atomicWritePrivateFile(dstIdx, data); err != nil {
-		return fmt.Errorf("write forked git index %s: %w", dstIdx, err)
+	if err := atomicWritePrivateFileInRoot(dstGitRoot, "index", data); err != nil {
+		return fmt.Errorf("write forked git index: %w", err)
 	}
 	return nil
 }

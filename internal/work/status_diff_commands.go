@@ -96,9 +96,10 @@ func buildSessionStatusOutput(ctx context.Context, stateRoot string, session ses
 	if host == "" {
 		host = "local"
 	}
+	isolationMode := effectiveSessionIsolationMode(session)
 	repos := make([]repoGitStatus, 0, len(session.AttachedRepos))
 	for _, repo := range session.AttachedRepos {
-		st, err := inspectRepoGitStatus(ctx, repo, session.BaseCommit)
+		st, err := inspectRepoGitStatus(ctx, isolationMode, repo, session.BaseCommit)
 		if err != nil {
 			// Preserve repo metadata and surface inspection failures instead of reporting clean.
 			st = repoGitStatus{
@@ -344,10 +345,11 @@ func (a *App) newDiffCommand() *cobra.Command {
 				return err
 			}
 
+			isolationMode := effectiveSessionIsolationMode(session)
 			result := make(map[string]repoDiffOutput, len(selected)+1)
 			names := make([]string, 0, len(selected)+1)
 			for _, repo := range selected {
-				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), repo, session.BaseCommit, statOnly)
+				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), isolationMode, repo, session.BaseCommit, statOnly)
 				if diffErr != nil {
 					return diffErr
 				}

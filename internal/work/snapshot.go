@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -675,6 +676,11 @@ func saveSessionSnapshot(
 			return snapshotManifest{}, session, fmt.Errorf("attached repo %q worktree %s: %w", repo.Name, repo.WorktreePath, statErr)
 		}
 
+		gitDir, boundaryErr := resolveValidatedSessionRepoGitDir(ctx, session, repo)
+		if boundaryErr != nil {
+			return snapshotManifest{}, session, fmt.Errorf("validate git boundary for repo %q: %w", repo.Name, boundaryErr)
+		}
+
 		headSHA, headErr := gitResolveCommit(ctx, repo.WorktreePath, "HEAD")
 		if headErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("resolve HEAD for repo %q: %w", repo.Name, headErr)
@@ -682,23 +688,30 @@ func saveSessionSnapshot(
 		branchOut, _ := runGit(ctx, repo.WorktreePath, "branch", "--show-current")
 		branch := strings.TrimSpace(branchOut)
 
-		idxPath, idxErr := gitIndexPath(ctx, repo.WorktreePath)
+		gitRoot, hasIndex, idxErr := openValidatedGitIndexRoot(ctx, repo.WorktreePath, gitDir)
 		if idxErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("resolve git index for repo %q: %w", repo.Name, idxErr)
+			return snapshotManifest{}, session, fmt.Errorf("validate git index for repo %q: %w", repo.Name, idxErr)
 		}
 		indexSaved := false
-		if idxInfo, statErr := os.Stat(idxPath); statErr == nil && idxInfo.Mode().IsRegular() {
+		if hasIndex {
 			if mkErr := os.MkdirAll(indexDir, 0o700); mkErr != nil {
+				_ = gitRoot.Close()
 				return snapshotManifest{}, session, fmt.Errorf("create snapshot index directory: %w", mkErr)
 			}
-			dstIdx := filepath.Join(indexDir, snapshotRepoIndexFileName(repo.Name, worktreeRel))
-			if copyErr := cloneFileCoW(idxPath, dstIdx, 0o600); copyErr != nil {
+			idxDstRoot, rootErr := openRealDirRoot(indexDir, "snapshot index directory")
+			if rootErr != nil {
+				_ = gitRoot.Close()
+				return snapshotManifest{}, session, fmt.Errorf("open snapshot index directory: %w", rootErr)
+			}
+			copyErr := cloneFileBetweenRoots(gitRoot, "index", idxDstRoot, snapshotRepoIndexFileName(repo.Name, worktreeRel), 0o600)
+			_ = idxDstRoot.Close()
+			if copyErr != nil {
+				_ = gitRoot.Close()
 				return snapshotManifest{}, session, fmt.Errorf("snapshot git index for repo %q: %w", repo.Name, copyErr)
 			}
 			indexSaved = true
-		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return snapshotManifest{}, session, fmt.Errorf("stat git index for repo %q: %w", repo.Name, statErr)
 		}
+		_ = gitRoot.Close()
 
 		repoRecords = append(repoRecords, snapshotRepoRecord{
 			Name:        repo.Name,
@@ -934,11 +947,24 @@ func restoreSessionSnapshot(
 	}
 
 	// Pre-validate every recorded repo before mutating Git refs or workspace files.
+	isolationMode := effectiveSessionIsolationMode(session)
+	sessionRepos := sessionReposForSnapshot(session)
+	attachedByName := make(map[string]attachedRepo, len(sessionRepos))
+	attachedByWT := make(map[string]attachedRepo, len(sessionRepos))
+	for _, r := range sessionRepos {
+		if trimmed := strings.TrimSpace(r.Name); trimmed != "" {
+			attachedByName[trimmed] = r
+		}
+		if canonicalWT, evalErr := evalSymlinksOrAbs(r.WorktreePath); evalErr == nil {
+			attachedByWT[canonicalWT] = r
+		}
+	}
+
 	type preparedRepo struct {
 		record         snapshotRepoRecord
 		worktreePath   string
+		gitDir         string
 		savedIndexPath string
-		liveIndexPath  string
 	}
 	prepared := make([]preparedRepo, 0, len(manifest.Repos))
 	for _, repo := range manifest.Repos {
@@ -949,6 +975,25 @@ func restoreSessionSnapshot(
 		if !isGitRepoDir(wtPath) {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q worktree %s is missing a .git entry", repo.Name, wtPath)
 		}
+
+		var expectedCommon string
+		if attached, ok := attachedByName[strings.TrimSpace(repo.Name)]; ok {
+			expectedCommon = expectedCommonGitDirForRepo(ctx, isolationMode, attached)
+		} else if canonicalWT, evalErr := evalSymlinksOrAbs(wtPath); evalErr == nil {
+			if attached, ok := attachedByWT[canonicalWT]; ok {
+				expectedCommon = expectedCommonGitDirForRepo(ctx, isolationMode, attached)
+			}
+		}
+		gitDir, boundaryErr := resolveValidatedWorktreeGitDir(ctx, isolationMode, wtPath, expectedCommon)
+		if boundaryErr != nil {
+			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git boundary: %w", repo.Name, boundaryErr)
+		}
+		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, wtPath, gitDir)
+		if idxErr != nil {
+			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git index: %w", repo.Name, idxErr)
+		}
+		_ = gitRoot.Close()
+
 		if strings.TrimSpace(repo.HeadSHA) == "" {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot manifest is missing head_sha", repo.Name)
 		}
@@ -958,6 +1003,7 @@ func restoreSessionSnapshot(
 		item := preparedRepo{
 			record:       repo,
 			worktreePath: wtPath,
+			gitDir:       gitDir,
 		}
 		if repo.IndexSaved {
 			savedIdx := filepath.Clean(filepath.Join(snapDir, snapshotIndexDir, snapshotRepoIndexFileName(repo.Name, repo.WorktreeRel)))
@@ -965,12 +1011,7 @@ func restoreSessionSnapshot(
 			if idxStatErr != nil || idxInfo.Mode()&os.ModeSymlink != 0 || !idxInfo.Mode().IsRegular() {
 				return snapshotManifest{}, session, fmt.Errorf("repo %q saved git index %s is missing or invalid", repo.Name, savedIdx)
 			}
-			liveIdx, liveErr := gitIndexPath(ctx, wtPath)
-			if liveErr != nil {
-				return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, liveErr)
-			}
 			item.savedIndexPath = savedIdx
-			item.liveIndexPath = liveIdx
 		}
 		prepared = append(prepared, item)
 	}
@@ -979,7 +1020,7 @@ func restoreSessionSnapshot(
 	// BEFORE syncing tree/ in-place, so working-tree files end up byte-for-byte
 	// identical to the snapshot while HEAD and staged state match as well.
 	for _, item := range prepared {
-		if err := restoreRepoGitHeadAndIndex(ctx, item.worktreePath, item.record, item.savedIndexPath, item.liveIndexPath); err != nil {
+		if err := restoreRepoGitHeadAndIndex(ctx, item.worktreePath, item.gitDir, item.record, item.savedIndexPath); err != nil {
 			return snapshotManifest{}, session, fmt.Errorf("restore git state for repo %q: %w", item.record.Name, err)
 		}
 	}
@@ -1011,9 +1052,9 @@ func restoreSessionSnapshot(
 func restoreRepoGitHeadAndIndex(
 	ctx context.Context,
 	worktreePath string,
+	validatedGitDir string,
 	record snapshotRepoRecord,
 	savedIndexPath string,
-	liveIndexPath string,
 ) error {
 	curBranchOut, _ := runGit(ctx, worktreePath, "branch", "--show-current")
 	curBranch := strings.TrimSpace(curBranchOut)
@@ -1041,7 +1082,12 @@ func restoreRepoGitHeadAndIndex(
 		if err != nil {
 			return fmt.Errorf("read saved git index: %w", err)
 		}
-		if err := atomicWritePrivateFile(liveIndexPath, data); err != nil {
+		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, worktreePath, validatedGitDir)
+		if idxErr != nil {
+			return fmt.Errorf("validate live git index: %w", idxErr)
+		}
+		defer func() { _ = gitRoot.Close() }()
+		if err := atomicWritePrivateFileInRoot(gitRoot, "index", data); err != nil {
 			return fmt.Errorf("restore git index: %w", err)
 		}
 	}
@@ -1081,14 +1127,20 @@ func cloneSnapshotTree(srcDir string, dstDir string, repoRels []string) error {
 		return fmt.Errorf("create parent for %s: %w", cleanDst, err)
 	}
 	if err := cloneDirNative(cleanSrc, cleanDst); err == nil {
-		if err := pruneGitDirIfDirectory(filepath.Join(cleanDst, ".git")); err != nil {
+		dstRoot, rootErr := openRealDirRoot(cleanDst, "snapshot tree")
+		if rootErr != nil {
+			return rootErr
+		}
+		defer func() { _ = dstRoot.Close() }()
+
+		if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
 			return err
 		}
 		for _, rel := range repoRels {
 			if rel == "" || rel == "." {
 				continue
 			}
-			if err := pruneGitDirIfDirectory(filepath.Join(cleanDst, filepath.FromSlash(rel), ".git")); err != nil {
+			if err := pruneGitDirInRoot(dstRoot, rel); err != nil {
 				return err
 			}
 		}
@@ -1098,8 +1150,36 @@ func cloneSnapshotTree(srcDir string, dstDir string, repoRels []string) error {
 	return cloneSnapshotTreeWalk(cleanSrc, cleanDst)
 }
 
-func pruneGitDirIfDirectory(gitPath string) error {
-	info, err := os.Lstat(gitPath)
+func pruneGitDirInRoot(root *os.Root, relDir string) error {
+	targetRoot := root
+	ownsRoot := false
+	closeTarget := func() {
+		if ownsRoot && targetRoot != nil {
+			_ = targetRoot.Close()
+		}
+	}
+	defer closeTarget()
+
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
+	if cleaned != "" && cleaned != "." {
+		if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return fmt.Errorf("invalid relative path %q", relDir)
+		}
+		for _, comp := range strings.Split(cleaned, "/") {
+			next, err := openRealSubdirRoot(targetRoot, comp, "snapshot subdirectory")
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			closeTarget()
+			targetRoot = next
+			ownsRoot = true
+		}
+	}
+
+	info, err := targetRoot.Lstat(".git")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1107,13 +1187,51 @@ func pruneGitDirIfDirectory(gitPath string) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		return removeTreeForceWritable(gitPath)
+		return removeDirInRootForceWritable(targetRoot, ".git")
 	}
 	return nil
 }
 
+func removeDirInRootForceWritable(parent *os.Root, name string) error {
+	if err := parent.RemoveAll(name); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	makeDirsWritableInRoot(parent, name)
+	return parent.RemoveAll(name)
+}
+
+func makeDirsWritableInRoot(parent *os.Root, name string) {
+	info, err := parent.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	if info.Mode().Perm()&0o700 != 0o700 {
+		_ = parent.Chmod(name, info.Mode().Perm()|0o700)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return
+	}
+	defer func() { _ = child.Close() }()
+	entries, err := readDirInRoot(child)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		makeDirsWritableInRoot(child, entry.Name())
+	}
+}
+
 func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
-	srcInfo, err := os.Lstat(srcDir)
+	srcRoot, err := openRealDirRoot(srcDir, "snapshot source")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcRoot.Close() }()
+
+	srcInfo, err := srcRoot.Lstat(".")
 	if err != nil {
 		return err
 	}
@@ -1125,15 +1243,34 @@ func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
 	if err := os.MkdirAll(dstDir, workMode); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(srcDir)
+	dstRoot, err := openRealDirRoot(dstDir, "snapshot destination")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	if err := cloneSnapshotTreeWalkRoot(srcRoot, dstRoot); err != nil {
+		return err
+	}
+	if origMode != workMode {
+		if err := dstRoot.Chmod(".", origMode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root) error {
+	entries, err := readDirInRoot(srcRoot)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		srcPath := filepath.Join(srcDir, name)
-		dstPath := filepath.Join(dstDir, name)
-		info, lstatErr := os.Lstat(srcPath)
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		info, lstatErr := srcRoot.Lstat(name)
 		if lstatErr != nil {
 			return lstatErr
 		}
@@ -1142,26 +1279,44 @@ func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
 		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
-			target, linkErr := os.Readlink(srcPath)
+			target, linkErr := srcRoot.Readlink(name)
 			if linkErr != nil {
 				return linkErr
 			}
-			if symErr := os.Symlink(target, dstPath); symErr != nil {
+			if symErr := dstRoot.Symlink(target, name); symErr != nil {
 				return symErr
 			}
 		case info.IsDir():
-			if dirErr := cloneSnapshotTreeWalk(srcPath, dstPath); dirErr != nil {
-				return dirErr
+			origMode := info.Mode().Perm()
+			if origMode == 0 {
+				origMode = 0o700
+			}
+			workMode := origMode | 0o700
+			if err := dstRoot.Mkdir(name, workMode); err != nil {
+				return err
+			}
+			srcChild, err := openRealSubdirRoot(srcRoot, name, "snapshot source subdirectory")
+			if err != nil {
+				return err
+			}
+			dstChild, err := openRealSubdirRoot(dstRoot, name, "snapshot destination subdirectory")
+			if err != nil {
+				_ = srcChild.Close()
+				return err
+			}
+			walkErr := cloneSnapshotTreeWalkRoot(srcChild, dstChild)
+			if walkErr == nil && origMode != workMode {
+				walkErr = dstChild.Chmod(".", origMode)
+			}
+			_ = srcChild.Close()
+			_ = dstChild.Close()
+			if walkErr != nil {
+				return walkErr
 			}
 		case info.Mode().IsRegular():
-			if fileErr := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); fileErr != nil {
+			if fileErr := cloneFileBetweenRoots(srcRoot, name, dstRoot, name, info.Mode().Perm()); fileErr != nil {
 				return fileErr
 			}
-		}
-	}
-	if origMode != workMode {
-		if err := os.Chmod(dstDir, origMode); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -1221,21 +1376,66 @@ func syncTreeInPlace(srcDir string, dstDir string) error {
 }
 
 func syncTreeInPlacePreserving(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
-	return syncDirInPlace(filepath.Clean(srcDir), filepath.Clean(dstDir), preservePaths)
+	cleanSrc := filepath.Clean(srcDir)
+	cleanDst := filepath.Clean(dstDir)
+	srcRoot, err := openRealDirRoot(cleanSrc, "sync source")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcRoot.Close() }()
+
+	dstRoot, err := openRealDirRoot(cleanDst, "sync destination")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	preserveRels := buildPreservedRelSet(cleanDst, preservePaths)
+	return syncDirInPlaceRoot(srcRoot, dstRoot, "", preserveRels)
 }
 
-func isPreservedPath(path string, preservePaths map[string]struct{}) bool {
+func buildPreservedRelSet(dstDir string, preservePaths map[string]struct{}) map[string]struct{} {
 	if len(preservePaths) == 0 {
+		return nil
+	}
+	canonicalDst, _ := evalSymlinksOrAbs(dstDir)
+	rels := make(map[string]struct{}, len(preservePaths))
+	for raw := range preservePaths {
+		cleaned := filepath.Clean(raw)
+		if rel, err := filepath.Rel(dstDir, cleaned); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			rels[filepath.ToSlash(rel)] = struct{}{}
+			continue
+		}
+		if canonicalDst != "" {
+			if canonicalRaw, evalErr := evalSymlinksOrAbs(cleaned); evalErr == nil {
+				if rel, err := filepath.Rel(canonicalDst, canonicalRaw); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+					rels[filepath.ToSlash(rel)] = struct{}{}
+				}
+			}
+		}
+	}
+	return rels
+}
+
+func joinSyncRel(parent string, name string) string {
+	if parent == "" {
+		return name
+	}
+	return parent + "/" + name
+}
+
+func isPreservedRel(relPath string, preserveRels map[string]struct{}) bool {
+	if len(preserveRels) == 0 {
 		return false
 	}
-	_, ok := preservePaths[filepath.Clean(path)]
+	_, ok := preserveRels[relPath]
 	return ok
 }
 
-func syncDirInPlace(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
-	srcEntries, err := os.ReadDir(srcDir)
+func syncDirInPlaceRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, preserveRels map[string]struct{}) error {
+	srcEntries, err := readDirInRoot(srcRoot)
 	if err != nil {
-		return fmt.Errorf("read snapshot directory %s: %w", srcDir, err)
+		return fmt.Errorf("read source directory %q: %w", relDir, err)
 	}
 	srcByName := make(map[string]os.DirEntry, len(srcEntries))
 	for _, entry := range srcEntries {
@@ -1246,67 +1446,72 @@ func syncDirInPlace(srcDir string, dstDir string, preservePaths map[string]struc
 		srcByName[name] = entry
 	}
 
-	// Ensure dstDir is writable while syncing its entries.
-	dstInfo, err := os.Lstat(dstDir)
+	// Ensure dstRoot is writable while syncing its entries.
+	dstInfo, err := dstRoot.Lstat(".")
 	if err != nil {
-		return fmt.Errorf("stat destination directory %s: %w", dstDir, err)
+		return fmt.Errorf("stat destination directory %q: %w", relDir, err)
 	}
 	if dstInfo.Mode().Perm()&0o200 == 0 {
-		if chmodErr := os.Chmod(dstDir, dstInfo.Mode().Perm()|0o700); chmodErr != nil {
+		if chmodErr := dstRoot.Chmod(".", dstInfo.Mode().Perm()|0o700); chmodErr != nil {
 			return chmodErr
 		}
 	}
 
-	// 1. Delete entries in dstDir that do not exist in srcDir (preserving .git and preserved repo subtrees).
-	dstEntries, err := os.ReadDir(dstDir)
+	// 1. Delete entries in dstRoot that do not exist in srcRoot (preserving .git and preserved repo subtrees).
+	dstEntries, err := readDirInRoot(dstRoot)
 	if err != nil {
-		return fmt.Errorf("read destination directory %s: %w", dstDir, err)
+		return fmt.Errorf("read destination directory %q: %w", relDir, err)
 	}
 	for _, entry := range dstEntries {
 		name := entry.Name()
 		if name == ".git" {
 			continue
 		}
-		dstPath := filepath.Join(dstDir, name)
-		if isPreservedPath(dstPath, preservePaths) {
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		childRel := joinSyncRel(relDir, name)
+		if isPreservedRel(childRel, preserveRels) {
 			continue
 		}
 		if _, existsInSrc := srcByName[name]; existsInSrc {
 			continue
 		}
-		if _, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths); rmErr != nil {
+		if _, rmErr := removeEntryInRootPreserving(dstRoot, name, childRel, preserveRels); rmErr != nil {
 			return rmErr
 		}
 	}
 
-	// 2. Copy/clone entries from srcDir into dstDir (preserving .git and preserved repo subtrees).
+	// 2. Copy/clone entries from srcRoot into dstRoot (preserving .git and preserved repo subtrees).
 	for _, entry := range srcEntries {
 		name := entry.Name()
 		if name == ".git" {
 			continue
 		}
-		srcPath := filepath.Join(srcDir, name)
-		dstPath := filepath.Join(dstDir, name)
-		if isPreservedPath(dstPath, preservePaths) {
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		childRel := joinSyncRel(relDir, name)
+		if isPreservedRel(childRel, preserveRels) {
 			continue
 		}
 
-		srcItemInfo, lstatErr := os.Lstat(srcPath)
+		srcItemInfo, lstatErr := srcRoot.Lstat(name)
 		if lstatErr != nil {
 			return lstatErr
 		}
 
 		switch {
 		case srcItemInfo.Mode()&os.ModeSymlink != 0:
-			if err := syncSymlinkInPlace(srcPath, dstPath, preservePaths); err != nil {
+			if err := syncSymlinkInRoot(srcRoot, dstRoot, name, childRel, preserveRels); err != nil {
 				return err
 			}
 		case srcItemInfo.IsDir():
-			if err := syncSubdirInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm(), preservePaths); err != nil {
+			if err := syncSubdirInRoot(srcRoot, dstRoot, name, childRel, srcItemInfo.Mode().Perm(), preserveRels); err != nil {
 				return err
 			}
 		case srcItemInfo.Mode().IsRegular():
-			if err := syncRegularFileInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm(), preservePaths); err != nil {
+			if err := syncRegularFileInRoot(srcRoot, dstRoot, name, childRel, srcItemInfo.Mode().Perm(), preserveRels); err != nil {
 				return err
 			}
 		}
@@ -1315,89 +1520,107 @@ func syncDirInPlace(srcDir string, dstDir string, preservePaths map[string]struc
 	return nil
 }
 
-func syncSymlinkInPlace(srcPath string, dstPath string, preservePaths map[string]struct{}) error {
-	target, err := os.Readlink(srcPath)
+func syncSymlinkInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, preserveRels map[string]struct{}) error {
+	target, err := srcRoot.Readlink(name)
 	if err != nil {
 		return err
 	}
-	if existing, lstatErr := os.Lstat(dstPath); lstatErr == nil {
+	if existing, lstatErr := dstRoot.Lstat(name); lstatErr == nil {
 		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths)
+			kept, rmErr := removeEntryInRootPreserving(dstRoot, name, relPath, preserveRels)
 			if rmErr != nil {
 				return rmErr
 			}
 			if kept {
-				return fmt.Errorf("cannot replace protected directory %s with symlink", dstPath)
+				return fmt.Errorf("cannot replace protected directory %q with symlink", relPath)
 			}
-		} else if rmErr := os.Remove(dstPath); rmErr != nil {
+		} else if rmErr := dstRoot.Remove(name); rmErr != nil {
 			return rmErr
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {
 		return lstatErr
 	}
-	return os.Symlink(target, dstPath)
+	return dstRoot.Symlink(target, name)
 }
 
-func syncSubdirInPlace(srcPath string, dstPath string, mode os.FileMode, preservePaths map[string]struct{}) error {
+func syncSubdirInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, mode os.FileMode, preserveRels map[string]struct{}) error {
 	origMode := mode
 	if origMode == 0 {
 		origMode = 0o700
 	}
 	workMode := origMode | 0o700
 
-	existing, lstatErr := os.Lstat(dstPath)
+	existing, lstatErr := dstRoot.Lstat(name)
 	switch {
 	case errors.Is(lstatErr, os.ErrNotExist):
-		if err := os.Mkdir(dstPath, workMode); err != nil {
+		if err := dstRoot.Mkdir(name, workMode); err != nil {
 			return err
 		}
 	case lstatErr != nil:
 		return lstatErr
 	case existing.Mode()&os.ModeSymlink != 0 || !existing.IsDir():
-		if err := os.Remove(dstPath); err != nil {
+		if err := dstRoot.Remove(name); err != nil {
 			return err
 		}
-		if err := os.Mkdir(dstPath, workMode); err != nil {
+		if err := dstRoot.Mkdir(name, workMode); err != nil {
 			return err
+		}
+	default:
+		if existing.Mode().Perm()&0o500 != 0o500 {
+			if err := dstRoot.Chmod(name, existing.Mode().Perm()|0o700); err != nil {
+				return err
+			}
 		}
 	}
 
-	if err := syncDirInPlace(srcPath, dstPath, preservePaths); err != nil {
+	srcChild, err := openRealSubdirRoot(srcRoot, name, "sync source subdirectory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcChild.Close() }()
+
+	dstChild, err := openRealSubdirRoot(dstRoot, name, "sync destination subdirectory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstChild.Close() }()
+
+	if err := syncDirInPlaceRoot(srcChild, dstChild, relPath, preserveRels); err != nil {
 		return err
 	}
 	if origMode != workMode {
-		if err := os.Chmod(dstPath, origMode); err != nil {
+		if err := dstChild.Chmod(".", origMode); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func syncRegularFileInPlace(srcPath string, dstPath string, perm os.FileMode, preservePaths map[string]struct{}) error {
-	if existing, lstatErr := os.Lstat(dstPath); lstatErr == nil {
+func syncRegularFileInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, perm os.FileMode, preserveRels map[string]struct{}) error {
+	if existing, lstatErr := dstRoot.Lstat(name); lstatErr == nil {
 		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths)
+			kept, rmErr := removeEntryInRootPreserving(dstRoot, name, relPath, preserveRels)
 			if rmErr != nil {
 				return rmErr
 			}
 			if kept {
-				return fmt.Errorf("cannot replace protected directory %s with regular file", dstPath)
+				return fmt.Errorf("cannot replace protected directory %q with regular file", relPath)
 			}
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {
 		return lstatErr
 	}
-	return cloneFileCoW(srcPath, dstPath, perm)
+	return cloneFileBetweenRoots(srcRoot, name, dstRoot, name, perm)
 }
 
-// removePathPreservingGitAndPaths removes path recursively unless it is (or
-// contains) a .git entry or a preserved subtree path. Returns kept=true if
-// path was preserved.
-func removePathPreservingGitAndPaths(path string, preservePaths map[string]struct{}) (bool, error) {
-	if filepath.Base(path) == ".git" || isPreservedPath(path, preservePaths) {
+// removeEntryInRootPreserving removes name inside parentRoot recursively unless
+// it is (or contains) a .git entry or a preserved subtree path. Returns kept=true
+// if the entry was preserved.
+func removeEntryInRootPreserving(parentRoot *os.Root, name string, relPath string, preserveRels map[string]struct{}) (bool, error) {
+	if name == ".git" || isPreservedRel(relPath, preserveRels) {
 		return true, nil
 	}
-	info, err := os.Lstat(path)
+	info, err := parentRoot.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -1405,35 +1628,51 @@ func removePathPreservingGitAndPaths(path string, preservePaths map[string]struc
 		return false, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := parentRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
 		return false, nil
 	}
 
-	if info.Mode().Perm()&0o200 == 0 {
-		if chmodErr := os.Chmod(path, info.Mode().Perm()|0o700); chmodErr != nil {
+	if info.Mode().Perm()&0o500 != 0o500 {
+		if chmodErr := parentRoot.Chmod(name, info.Mode().Perm()|0o700); chmodErr != nil {
 			return false, chmodErr
 		}
 	}
-	entries, err := os.ReadDir(path)
+	childRoot, err := openRealSubdirRoot(parentRoot, name, "sync destination subdirectory")
 	if err != nil {
+		return false, err
+	}
+	if info.Mode().Perm()&0o200 == 0 {
+		if chmodErr := childRoot.Chmod(".", info.Mode().Perm()|0o700); chmodErr != nil {
+			_ = childRoot.Close()
+			return false, chmodErr
+		}
+	}
+	entries, err := readDirInRoot(childRoot)
+	if err != nil {
+		_ = childRoot.Close()
 		return false, err
 	}
 	anyKept := false
 	for _, entry := range entries {
-		childKept, childErr := removePathPreservingGitAndPaths(filepath.Join(path, entry.Name()), preservePaths)
+		childName := entry.Name()
+		childKept, childErr := removeEntryInRootPreserving(childRoot, childName, joinSyncRel(relPath, childName), preserveRels)
 		if childErr != nil {
+			_ = childRoot.Close()
 			return false, childErr
 		}
 		if childKept {
 			anyKept = true
 		}
 	}
+	if closeErr := childRoot.Close(); closeErr != nil {
+		return false, closeErr
+	}
 	if anyKept {
 		return true, nil
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := parentRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	return false, nil

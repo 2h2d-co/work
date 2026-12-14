@@ -42,3 +42,21 @@ func cloneDirNative(_ string, _ string) error {
 	// Linux FICLONE operates on regular files; fall back to recursive directory walk + FICLONE.
 	return syscall.EOPNOTSUPP
 }
+
+func cloneOpenFileToRootNative(src *os.File, dstRoot *os.Root, tmpName string, mode os.FileMode) error {
+	out, err := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	if cloneErr := unix.IoctlFileClone(int(out.Fd()), int(src.Fd())); cloneErr != nil {
+		_ = out.Close()
+		_ = dstRoot.Remove(tmpName)
+		return cloneErr
+	}
+	if chmodErr := out.Chmod(mode); chmodErr != nil {
+		_ = out.Close()
+		_ = dstRoot.Remove(tmpName)
+		return chmodErr
+	}
+	return out.Close()
+}

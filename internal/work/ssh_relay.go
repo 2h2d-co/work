@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -27,6 +28,37 @@ func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
 	return filepath.Join(sessionDirForRecord(stateRoot, session), "run")
 }
 
+func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create %s %s: %w", label, runDir, err)
+	}
+	runRoot, err := openRealDirRoot(runDir, label)
+	if err != nil {
+		return nil, err
+	}
+	info, err := runRoot.Lstat(".")
+	if err != nil {
+		_ = runRoot.Close()
+		return nil, fmt.Errorf("stat %s %s: %w", label, runDir, err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		_ = runRoot.Close()
+		return nil, fmt.Errorf("%s %s owner could not be determined", label, runDir)
+	}
+	if ownerUID, currentUID := int(stat.Uid), os.Getuid(); ownerUID != currentUID {
+		_ = runRoot.Close()
+		return nil, fmt.Errorf("%s %s is owned by uid %d, want uid %d", label, runDir, ownerUID, currentUID)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := runRoot.Chmod(".", 0o700); err != nil {
+			_ = runRoot.Close()
+			return nil, fmt.Errorf("chmod %s %s: %w", label, runDir, err)
+		}
+	}
+	return runRoot, nil
+}
+
 // prepareLinuxSSHRelayDir creates <sessionDir>/run (0700) on Linux Docker when
 // SSH agent forwarding is enabled so containers mount a stable directory at
 // /run/work-ssh rather than an ephemeral host SSH_AUTH_SOCK path.
@@ -35,9 +67,11 @@ func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, sessio
 		return "", nil
 	}
 	runDir := filepath.Join(sessionDir, "run")
-	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		return "", fmt.Errorf("create session ssh relay dir %s: %w", runDir, err)
+	runRoot, err := openPrivateSSHRelayRoot(runDir, "session ssh relay directory")
+	if err != nil {
+		return "", err
 	}
+	_ = runRoot.Close()
 	return runDir, nil
 }
 
@@ -141,7 +175,9 @@ func renderLinuxGroup(gid int) string {
 
 type sshAgentRelay struct {
 	sockPath          string
+	sockName          string
 	containerSockPath string
+	runRoot           *os.Root
 	listener          net.Listener
 	done              chan struct{}
 	wg                sync.WaitGroup
@@ -172,12 +208,14 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 	if !filepath.IsAbs(cleanUpstream) {
 		return nil, fmt.Errorf("host SSH_AUTH_SOCK %q must be an absolute path", upstream)
 	}
-	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create ssh relay directory %s: %w", runDir, err)
+	runRoot, err := openPrivateSSHRelayRoot(runDir, "ssh relay directory")
+	if err != nil {
+		return nil, err
 	}
 
 	sockName, err := newSSHRelaySocketName()
 	if err != nil {
+		_ = runRoot.Close()
 		return nil, err
 	}
 	sockPath := filepath.Join(runDir, sockName)
@@ -185,17 +223,35 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
+		_ = runRoot.Close()
 		return nil, fmt.Errorf("listen on ssh relay socket %s: %w", sockPath, err)
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+
+	cleanupOnErr := func(cause error) (*sshAgentRelay, error) {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		return nil, fmt.Errorf("chmod ssh relay socket %s: %w", sockPath, err)
+		_ = runRoot.Remove(sockName)
+		_ = runRoot.Close()
+		return nil, cause
+	}
+	sockInfo, lstatErr := runRoot.Lstat(sockName)
+	if lstatErr != nil {
+		return cleanupOnErr(fmt.Errorf("stat ssh relay socket %s: %w", sockPath, lstatErr))
+	}
+	if sockInfo.Mode()&os.ModeSymlink != 0 || sockInfo.Mode()&os.ModeSocket == 0 {
+		return cleanupOnErr(fmt.Errorf("ssh relay socket %s is not a unix socket", sockPath))
+	}
+	if err := runRoot.Chmod(sockName, 0o600); err != nil {
+		return cleanupOnErr(fmt.Errorf("chmod ssh relay socket %s: %w", sockPath, err))
 	}
 
 	relay := &sshAgentRelay{
 		sockPath:          sockPath,
+		sockName:          sockName,
 		containerSockPath: containerSockPath,
+		runRoot:           runRoot,
 		listener:          ln,
 		done:              make(chan struct{}),
 	}
@@ -279,7 +335,14 @@ func (r *sshAgentRelay) Stop() error {
 			stopErr = errors.Join(stopErr, err)
 		}
 		r.wg.Wait()
-		if err := os.Remove(r.sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if r.runRoot != nil {
+			if err := r.runRoot.Remove(r.sockName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				stopErr = errors.Join(stopErr, err)
+			}
+			if err := r.runRoot.Close(); err != nil {
+				stopErr = errors.Join(stopErr, err)
+			}
+		} else if err := os.Remove(r.sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			stopErr = errors.Join(stopErr, err)
 		}
 	})
