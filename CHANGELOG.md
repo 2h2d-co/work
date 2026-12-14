@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.5.1] - 2026-12-14
+
 ### Added
 
 - Add `--preserve-attached` to `work snapshot restore` (forwarded over `--host`) to preserve repositories attached after a snapshot instead of refusing or overwriting them.
