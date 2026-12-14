@@ -744,11 +744,11 @@ func TestV052Batch4_6c_SyncTreeAndForkDirtyPreserveWorkspaceSymlinksWithoutFollo
 	}
 
 	forkDst := t.TempDir()
-	if err := syncTreeInPlace(dirtySrc, forkDst); err != nil {
-		t.Fatalf("syncTreeInPlace (fork --dirty) failed: %v", err)
+	if err := syncTreeInPlacePreserving(dirtySrc, forkDst, nil); err != nil {
+		t.Fatalf("syncTreeInPlacePreserving (fork --dirty) failed: %v", err)
 	}
 	walkDst := filepath.Join(t.TempDir(), "walk-snap")
-	if err := cloneSnapshotTreeWalk(dirtySrc, walkDst); err != nil {
+	if err := cloneSnapshotTreeWalk(dirtySrc, walkDst, []string{"."}); err != nil {
 		t.Fatalf("cloneSnapshotTreeWalk failed: %v", err)
 	}
 

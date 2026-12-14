@@ -796,7 +796,7 @@ func TestSnapshotTreeWalkSkipsGitDirAndPreservesGitFileAndSyncKeepsAttachedGit(t
 
 	// Exercise the fallback walk used on Linux / non-APFS filesystems.
 	dst := filepath.Join(t.TempDir(), "snap-tree")
-	if err := cloneSnapshotTreeWalk(src, dst); err != nil {
+	if err := cloneSnapshotTreeWalk(src, dst, []string{".", "child-wt"}); err != nil {
 		t.Fatalf("cloneSnapshotTreeWalk failed: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(dst, ".git")); !os.IsNotExist(err) {
@@ -832,8 +832,12 @@ func TestSnapshotTreeWalkSkipsGitDirAndPreservesGitFileAndSyncKeepsAttachedGit(t
 	}
 
 	origIno := dirInode(t, live)
-	if err := syncTreeInPlace(dst, live); err != nil {
-		t.Fatalf("syncTreeInPlace failed: %v", err)
+	preserve := map[string]struct{}{
+		filepath.Join(live, "child-wt", ".git"): {},
+		filepath.Join(live, "newly-attached"):   {},
+	}
+	if err := syncTreeInPlacePreserving(dst, live, preserve); err != nil {
+		t.Fatalf("syncTreeInPlacePreserving failed: %v", err)
 	}
 	if gotIno := dirInode(t, live); gotIno != origIno {
 		t.Fatalf("live root inode changed: %d != %d", gotIno, origIno)

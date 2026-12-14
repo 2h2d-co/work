@@ -2023,6 +2023,9 @@ func checkSessionSafeToRemoveInDir(ctx context.Context, sessionDir string, sessi
 		if st.Ahead > 0 {
 			repoReasons = append(repoReasons, fmt.Sprintf("%d unpushed commit(s)", st.Ahead))
 		}
+		if isPrivateIsolationSession(session) {
+			repoReasons = append(repoReasons, inspectPrivateRepoUnsavedRefs(ctx, repo, session.BaseCommit, st)...)
+		}
 		if len(repoReasons) > 0 {
 			reasons = append(reasons, fmt.Sprintf("%s: %s", repo.Name, strings.Join(repoReasons, ", ")))
 		}
@@ -2043,6 +2046,21 @@ func checkSessionSafeToRemoveInDir(ctx context.Context, sessionDir string, sessi
 				parts = append(parts, fmt.Sprintf("deleted:%d", len(cfChanges.Deleted)))
 			}
 			reasons = append(reasons, fmt.Sprintf("workspace control files (%s: %s)", strings.Join(parts, " "), strings.Join(cfChanges.AllChanged(), ", ")))
+		}
+	}
+	if strings.TrimSpace(sessionDir) != "" {
+		ciChanges, ciErr := inspectCopiedIgnoredFileChanges(sessionDir, session)
+		if ciErr != nil {
+			reasons = append(reasons, fmt.Sprintf("copied ignored files: unable to inspect (%v)", ciErr))
+		} else if ciChanges.Dirty() {
+			var parts []string
+			if len(ciChanges.Modified) > 0 {
+				parts = append(parts, fmt.Sprintf("modified:%d", len(ciChanges.Modified)))
+			}
+			if len(ciChanges.Deleted) > 0 {
+				parts = append(parts, fmt.Sprintf("deleted:%d", len(ciChanges.Deleted)))
+			}
+			reasons = append(reasons, fmt.Sprintf("copied ignored files (%s: %s)", strings.Join(parts, " "), strings.Join(ciChanges.AllChanged(), ", ")))
 		}
 	}
 	if len(reasons) > 0 {
@@ -2120,14 +2138,32 @@ func (a *App) newRemoveCommand() *cobra.Command {
 				return formatSessionLookupError(args[0], err)
 			}
 
+			sessionDir := sessionDirForRecord(stateRoot, session)
 			if !force {
-				if err := checkSessionSafeToRemoveInDir(cmd.Context(), sessionDirForRecord(stateRoot, session), session); err != nil {
+				if err := checkSessionSafeToRemoveInDir(cmd.Context(), sessionDir, session); err != nil {
 					return err
 				}
-			}
-
-			if err := a.removeSessionContainer(cmd.Context(), cfg, session, runtimeFlag, force); err != nil {
-				return err
+				// Stop a running container before removing it, then re-verify the
+				// now-quiescent workspace so edits flushed during shutdown are never lost.
+				stopped, stopRT, stopErr := a.stopSessionContainerIfRunning(cmd.Context(), cfg, session, runtimeFlag)
+				if stopErr != nil {
+					return stopErr
+				}
+				if stopped {
+					if recheckErr := checkSessionSafeToRemoveInDir(cmd.Context(), sessionDir, session); recheckErr != nil {
+						_ = store.updateSessionStatus(cmd.Context(), session.ID, sessionStatusStopped, time.Now())
+						return recheckErr
+					}
+				}
+				if stopRT != nil {
+					if err := stopRT.Remove(cmd.Context(), session.ContainerName); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := a.removeSessionContainer(cmd.Context(), cfg, session, runtimeFlag, true); err != nil {
+					return err
+				}
 			}
 			a.unregisterSessionPitchfork(cmd.Context(), cfg, session)
 
@@ -2136,13 +2172,14 @@ func (a *App) newRemoveCommand() *cobra.Command {
 					return fmt.Errorf("remove worktree %s: %w", repo.WorktreePath, err)
 				}
 				if deleteBranch && !isPrivateIsolationSession(session) {
-					if err := deleteLocalGitBranch(cmd.Context(), repo.SourcePath, repo.Branch, force); err != nil && !force {
+					if !repo.BranchCreated && !force {
+						_, _ = fmt.Fprintf(a.errOut, "Skipping deletion of pre-existing branch %q in %s (not created by this session; pass --force to delete)\n", repo.Branch, repo.Name)
+					} else if err := deleteLocalGitBranch(cmd.Context(), repo.SourcePath, repo.Branch, force); err != nil && !force {
 						return fmt.Errorf("delete branch %s in %s: %w", repo.Branch, repo.SourcePath, err)
 					}
 				}
 			}
 
-			sessionDir := sessionDirForRecord(stateRoot, session)
 			// Release per-session lock file before removing the session directory
 			// and before acquiring global .sessions.lock for final row deletion.
 			releaseSessionLock()
@@ -2318,6 +2355,38 @@ func detectStaleSessionReason(session sessionRecord) string {
 		return "workspace directory missing"
 	}
 	return ""
+}
+
+func (a *App) stopSessionContainerIfRunning(
+	ctx context.Context,
+	cfg *Config,
+	session sessionRecord,
+	runtimeOverride string,
+) (bool, containerRuntime, error) {
+	if strings.TrimSpace(session.ContainerName) == "" {
+		return false, nil, nil
+	}
+	rt, err := a.resolveSessionRuntime(ctx, cfg, session, runtimeOverride)
+	if err != nil {
+		return false, nil, classifyRuntimeResolveError(err)
+	}
+	if availErr := rt.Available(ctx); availErr != nil {
+		if session.Runtime == "" {
+			return false, nil, nil
+		}
+		return false, nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, availErr)
+	}
+	state, err := rt.InspectState(ctx, session.ContainerName)
+	if err != nil {
+		return false, rt, err
+	}
+	if state == containerStateRunning {
+		if err := rt.StopContainer(ctx, session.ContainerName); err != nil {
+			return false, rt, err
+		}
+		return true, rt, nil
+	}
+	return false, rt, nil
 }
 
 func (a *App) removeSessionContainer(ctx context.Context, cfg *Config, session sessionRecord, runtimeOverride string, force bool) error {

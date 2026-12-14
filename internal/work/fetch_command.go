@@ -172,19 +172,34 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 		return fetchRepoResult{}, fmt.Errorf("validate private repository %q git boundary: %w", repo.Name, err)
 	}
 
-	sourceBranch := strings.TrimSpace(repo.Branch)
-	if sourceBranch == "" || !gitBranchExists(ctx, repo.WorktreePath, sourceBranch) {
+	pinnedBranch := strings.TrimSpace(repo.Branch)
+	targetBranch := strings.TrimSpace(targetBranchOverride)
+
+	var sourceBranch string
+	if pinnedBranch != "" && gitBranchExists(ctx, repo.WorktreePath, pinnedBranch) {
+		sourceBranch = pinnedBranch
+		if targetBranch == "" {
+			targetBranch = pinnedBranch
+		}
+	} else {
+		if targetBranch == "" {
+			return fetchRepoResult{}, newCLIError(
+				ExitPolicyRefused,
+				ErrCodePolicyRefused,
+				fmt.Sprintf(
+					"refusing to fetch %s: recorded session branch %q does not exist in private repo; pass --branch to specify an explicit destination branch on the host",
+					repo.Name,
+					pinnedBranch,
+				),
+				nil,
+			)
+		}
 		if current, err := runGit(ctx, repo.WorktreePath, "branch", "--show-current"); err == nil && strings.TrimSpace(current) != "" {
 			sourceBranch = strings.TrimSpace(current)
 		}
 	}
 	if err := validateFetchBranchName(ctx, repo.WorktreePath, sourceBranch); err != nil {
 		return fetchRepoResult{}, fmt.Errorf("resolve source branch for %s: %w", repo.Name, err)
-	}
-
-	targetBranch := strings.TrimSpace(targetBranchOverride)
-	if targetBranch == "" {
-		targetBranch = sourceBranch
 	}
 	if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
 		return fetchRepoResult{}, fmt.Errorf("validate target branch for %s: %w", repo.Name, err)

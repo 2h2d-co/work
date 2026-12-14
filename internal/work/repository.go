@@ -656,6 +656,7 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 
 	var baseCommit string
 	var args []string
+	var branchCreated bool
 	if gitBranchExists(ctx, canonicalSource, branch) {
 		if strings.TrimSpace(baseRef) != "" {
 			baseCommit, err = gitResolveCommit(ctx, canonicalSource, baseRef)
@@ -672,17 +673,19 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 			return attachedRepo{}, err
 		}
 		args = []string{"worktree", "add", "--lock", "--reason", "managed by work", "-b", branch, canonicalWorktree, baseCommit}
+		branchCreated = true
 	}
 	if _, err := runGit(ctx, canonicalSource, args...); err != nil {
 		return attachedRepo{}, fmt.Errorf("create git worktree for %s at %s: %w", canonicalSource, canonicalWorktree, err)
 	}
 	return attachedRepo{
-		Name:         repoName,
-		SourcePath:   canonicalSource,
-		WorktreePath: canonicalWorktree,
-		Branch:       branch,
-		BaseCommit:   baseCommit,
-		GitDir:       gitDir,
+		Name:          repoName,
+		SourcePath:    canonicalSource,
+		WorktreePath:  canonicalWorktree,
+		Branch:        branch,
+		BranchCreated: branchCreated,
+		BaseCommit:    baseCommit,
+		GitDir:        gitDir,
 	}, nil
 }
 
@@ -891,6 +894,93 @@ func gitAheadBehind(ctx context.Context, repoPath string, ref string) (behind in
 		return 0, 0, false
 	}
 	return b, a, true
+}
+
+func shortCommitSHA(sha string) string {
+	trimmed := strings.TrimSpace(sha)
+	if len(trimmed) > 12 {
+		return trimmed[:12]
+	}
+	return trimmed
+}
+
+func isPrivateCommitSaved(ctx context.Context, repo attachedRepo, baseCommit string, sha string) bool {
+	trimmedSHA := strings.TrimSpace(sha)
+	if trimmedSHA == "" {
+		return true
+	}
+	if strings.TrimSpace(repo.SourcePath) != "" {
+		if _, statErr := os.Stat(repo.SourcePath); statErr == nil {
+			_, _, err := runGitCapture(ctx, repo.SourcePath, "cat-file", "-e", trimmedSHA+"^{commit}")
+			return err == nil
+		}
+	}
+	trimmedBase := strings.TrimSpace(baseCommit)
+	if trimmedBase == "" {
+		return false
+	}
+	if trimmedSHA == trimmedBase {
+		return true
+	}
+	_, _, err := runGitCapture(ctx, repo.WorktreePath, "merge-base", "--is-ancestor", trimmedSHA, trimmedBase)
+	return err == nil
+}
+
+func inspectPrivateRepoUnsavedRefs(ctx context.Context, repo attachedRepo, fallbackBase string, st repoGitStatus) []string {
+	var reasons []string
+	baseCommit := strings.TrimSpace(repo.BaseCommit)
+	if baseCommit == "" {
+		baseCommit = strings.TrimSpace(fallbackBase)
+	}
+
+	if _, _, stashErr := runGitCapture(ctx, repo.WorktreePath, "rev-parse", "--verify", "-q", "refs/stash"); stashErr == nil {
+		reasons = append(reasons, "stashed changes present")
+	}
+
+	curBranchOut, curBranchErr := runGit(ctx, repo.WorktreePath, "branch", "--show-current")
+	curBranch := ""
+	if curBranchErr == nil {
+		curBranch = strings.TrimSpace(curBranchOut)
+	}
+
+	refsOut, refsErr := runGitRaw(ctx, repo.WorktreePath, "for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads/")
+	if refsErr != nil {
+		reasons = append(reasons, fmt.Sprintf("unable to inspect local branches (%v)", refsErr))
+	} else {
+		var unsavedBranches []string
+		for _, rawLine := range strings.Split(refsOut, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			branchName, commitSHA, ok := strings.Cut(line, "\t")
+			if !ok {
+				continue
+			}
+			branchName = strings.TrimSpace(branchName)
+			commitSHA = strings.TrimSpace(commitSHA)
+			if branchName == "" || commitSHA == "" {
+				continue
+			}
+			if branchName == curBranch && st.Ahead > 0 {
+				continue
+			}
+			if !isPrivateCommitSaved(ctx, repo, baseCommit, commitSHA) {
+				unsavedBranches = append(unsavedBranches, branchName)
+			}
+		}
+		if len(unsavedBranches) > 0 {
+			sort.Strings(unsavedBranches)
+			reasons = append(reasons, fmt.Sprintf("unsaved branch(es): %s", strings.Join(unsavedBranches, ", ")))
+		}
+	}
+
+	if curBranchErr == nil && curBranch == "" && strings.TrimSpace(st.HeadCommit) != "" {
+		if !isPrivateCommitSaved(ctx, repo, baseCommit, st.HeadCommit) {
+			reasons = append(reasons, fmt.Sprintf("detached HEAD at %s not in host repository", shortCommitSHA(st.HeadCommit)))
+		}
+	}
+	return reasons
 }
 
 type repoDiffOutput struct {

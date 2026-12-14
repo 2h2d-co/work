@@ -929,6 +929,11 @@ func restoreSessionSnapshot(
 		return snapshotManifest{}, session, fmt.Errorf("session workspace %s is not a directory", session.RepoPath)
 	}
 
+	canonicalRepoRoot, err := evalSymlinksOrAbs(session.RepoPath)
+	if err != nil {
+		return snapshotManifest{}, session, err
+	}
+
 	postSnapshotNames, preservePaths, err := detectPostSnapshotAttachedRepos(session, manifest)
 	if err != nil {
 		return snapshotManifest{}, session, err
@@ -944,6 +949,9 @@ func restoreSessionSnapshot(
 			),
 			nil,
 		)
+	}
+	if preservePaths == nil {
+		preservePaths = make(map[string]struct{}, len(manifest.Repos))
 	}
 
 	// Pre-validate every recorded repo before mutating Git refs or workspace files.
@@ -968,7 +976,7 @@ func restoreSessionSnapshot(
 	}
 	prepared := make([]preparedRepo, 0, len(manifest.Repos))
 	for _, repo := range manifest.Repos {
-		wtPath, relErr := resolveWorktreePathFromRel(session.RepoPath, repo.WorktreeRel)
+		wtPath, relErr := resolveWorktreePathFromRel(canonicalRepoRoot, repo.WorktreeRel)
 		if relErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, relErr)
 		}
@@ -1000,6 +1008,21 @@ func restoreSessionSnapshot(
 		if _, commitErr := gitResolveCommit(ctx, wtPath, repo.HeadSHA); commitErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot commit %s is unavailable: %w", repo.Name, repo.HeadSHA, commitErr)
 		}
+		if strings.TrimSpace(repo.Branch) != "" {
+			ownerPath, ownerErr := findBranchOwnerWorktree(ctx, wtPath, repo.Branch)
+			if ownerErr != nil {
+				return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, ownerErr)
+			}
+			if ownerPath != "" {
+				return snapshotManifest{}, session, newCLIError(
+					ExitConflict,
+					ErrCodeConflict,
+					fmt.Sprintf("refusing to restore snapshot %q: repo %q branch %q is checked out in another worktree %s", manifest.ID, repo.Name, repo.Branch, ownerPath),
+					nil,
+				)
+			}
+		}
+		preservePaths[filepath.Join(wtPath, ".git")] = struct{}{}
 		item := preparedRepo{
 			record:       repo,
 			worktreePath: wtPath,
@@ -1027,8 +1050,8 @@ func restoreSessionSnapshot(
 
 	// Step 3: Sync tree/ into session.RepoPath in-place without ever removing or
 	// renaming session.RepoPath itself (preserving bind-mount root inode) and
-	// preserving all .git entries and post-snapshot attached repo subtrees intact.
-	if err := syncTreeInPlacePreserving(treeSrc, session.RepoPath, preservePaths); err != nil {
+	// preserving known attached repo .git entries and post-snapshot attached repo subtrees intact.
+	if err := syncTreeInPlacePreserving(treeSrc, canonicalRepoRoot, preservePaths); err != nil {
 		return snapshotManifest{}, session, fmt.Errorf("sync snapshot tree into %s: %w", session.RepoPath, err)
 	}
 
@@ -1047,6 +1070,59 @@ func restoreSessionSnapshot(
 	}
 
 	return manifest, session, nil
+}
+
+func findBranchOwnerWorktree(ctx context.Context, wtPath string, branch string) (string, error) {
+	trimmedBranch := strings.TrimSpace(branch)
+	if trimmedBranch == "" {
+		return "", nil
+	}
+	canonicalWT, err := evalSymlinksOrAbs(wtPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree path %s: %w", wtPath, err)
+	}
+	porcelain, err := runGitRaw(ctx, wtPath, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("inspect git worktrees for %s: %w", wtPath, err)
+	}
+	targetRef := "refs/heads/" + trimmedBranch
+	var curPath string
+	var curBranch string
+	checkStanza := func() string {
+		if curPath != "" && curBranch == targetRef {
+			canonicalEntry, evalErr := evalSymlinksOrAbs(curPath)
+			if evalErr != nil || canonicalEntry != canonicalWT {
+				return curPath
+			}
+		}
+		return ""
+	}
+	for _, rawLine := range strings.Split(porcelain, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if line == "" {
+			if owner := checkStanza(); owner != "" {
+				return owner, nil
+			}
+			curPath = ""
+			curBranch = ""
+			continue
+		}
+		if pathVal, ok := strings.CutPrefix(line, "worktree "); ok {
+			if owner := checkStanza(); owner != "" {
+				return owner, nil
+			}
+			curPath = strings.TrimSpace(pathVal)
+			curBranch = ""
+			continue
+		}
+		if branchVal, ok := strings.CutPrefix(line, "branch "); ok {
+			curBranch = strings.TrimSpace(branchVal)
+		}
+	}
+	if owner := checkStanza(); owner != "" {
+		return owner, nil
+	}
+	return "", nil
 }
 
 func restoreRepoGitHeadAndIndex(
@@ -1117,9 +1193,9 @@ func removeSessionSnapshot(stateRoot string, session sessionRecord, snapRef stri
 }
 
 // cloneSnapshotTree creates a CoW clone of srcDir at dstDir (which must not
-// exist yet). Any .git directories at known repo roots (or encountered during
-// fallback walk) are skipped, while regular .git worktree pointer files are
-// preserved cleanly.
+// exist yet). Any .git directories at known attached repo roots (repoRels) are
+// skipped, while regular .git worktree pointer files and nested unmanaged Git
+// repositories are preserved consistently across macOS and Linux.
 func cloneSnapshotTree(srcDir string, dstDir string, repoRels []string) error {
 	cleanSrc := filepath.Clean(srcDir)
 	cleanDst := filepath.Clean(dstDir)
@@ -1133,21 +1209,53 @@ func cloneSnapshotTree(srcDir string, dstDir string, repoRels []string) error {
 		}
 		defer func() { _ = dstRoot.Close() }()
 
-		if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
-			return err
-		}
 		for _, rel := range repoRels {
-			if rel == "" || rel == "." {
+			trimmed := strings.TrimSpace(rel)
+			if trimmed == "" || trimmed == "." {
+				if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
+					return err
+				}
 				continue
 			}
-			if err := pruneGitDirInRoot(dstRoot, rel); err != nil {
+			cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
+			if cleaned == "" || cleaned == "." {
+				if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+				continue
+			}
+			if err := pruneGitDirInRoot(dstRoot, cleaned); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	_ = removeTreeForceWritable(cleanDst)
-	return cloneSnapshotTreeWalk(cleanSrc, cleanDst)
+	return cloneSnapshotTreeWalk(cleanSrc, cleanDst, repoRels)
+}
+
+func buildKnownRepoGitRels(repoRels []string) map[string]struct{} {
+	rels := make(map[string]struct{}, len(repoRels))
+	for _, rel := range repoRels {
+		trimmed := strings.TrimSpace(rel)
+		if trimmed == "" || trimmed == "." {
+			rels[".git"] = struct{}{}
+			continue
+		}
+		cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
+		if cleaned == "" || cleaned == "." {
+			rels[".git"] = struct{}{}
+			continue
+		}
+		if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			continue
+		}
+		rels[cleaned+"/.git"] = struct{}{}
+	}
+	return rels
 }
 
 func pruneGitDirInRoot(root *os.Root, relDir string) error {
@@ -1224,7 +1332,7 @@ func makeDirsWritableInRoot(parent *os.Root, name string) {
 	}
 }
 
-func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
+func cloneSnapshotTreeWalk(srcDir string, dstDir string, repoRels []string) error {
 	srcRoot, err := openRealDirRoot(srcDir, "snapshot source")
 	if err != nil {
 		return err
@@ -1249,7 +1357,8 @@ func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
 	}
 	defer func() { _ = dstRoot.Close() }()
 
-	if err := cloneSnapshotTreeWalkRoot(srcRoot, dstRoot); err != nil {
+	skipGitRels := buildKnownRepoGitRels(repoRels)
+	if err := cloneSnapshotTreeWalkRoot(srcRoot, dstRoot, "", skipGitRels); err != nil {
 		return err
 	}
 	if origMode != workMode {
@@ -1260,7 +1369,7 @@ func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
 	return nil
 }
 
-func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root) error {
+func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, skipGitRels map[string]struct{}) error {
 	entries, err := readDirInRoot(srcRoot)
 	if err != nil {
 		return err
@@ -1274,8 +1383,11 @@ func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root) error {
 		if lstatErr != nil {
 			return lstatErr
 		}
-		if name == ".git" && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			continue
+		childRel := joinSyncRel(relDir, name)
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			if _, skip := skipGitRels[childRel]; skip {
+				continue
+			}
 		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
@@ -1304,7 +1416,7 @@ func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root) error {
 				_ = srcChild.Close()
 				return err
 			}
-			walkErr := cloneSnapshotTreeWalkRoot(srcChild, dstChild)
+			walkErr := cloneSnapshotTreeWalkRoot(srcChild, dstChild, childRel, skipGitRels)
 			if walkErr == nil && origMode != workMode {
 				walkErr = dstChild.Chmod(".", origMode)
 			}
@@ -1355,26 +1467,27 @@ func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotMan
 		}
 		postNames = append(postNames, repo.Name)
 		if relErr == nil && rel != "" && rel != "." {
-			if dstPath, dstErr := resolveWorktreePathFromRel(session.RepoPath, rel); dstErr == nil {
+			if dstPath, dstErr := resolveWorktreePathFromRel(canonicalRepoRoot, rel); dstErr == nil {
 				preservePaths[filepath.Clean(dstPath)] = struct{}{}
 				continue
 			}
 		}
 		if strings.TrimSpace(repo.WorktreePath) != "" {
-			preservePaths[filepath.Clean(repo.WorktreePath)] = struct{}{}
+			if canonicalWT, evalErr := evalSymlinksOrAbs(repo.WorktreePath); evalErr == nil {
+				preservePaths[filepath.Clean(canonicalWT)] = struct{}{}
+			} else {
+				preservePaths[filepath.Clean(repo.WorktreePath)] = struct{}{}
+			}
 		}
 	}
 	sort.Strings(postNames)
 	return postNames, preservePaths, nil
 }
 
-// syncTreeInPlace synchronizes the contents of srcDir into existing directory
-// dstDir in-place without removing or renaming dstDir itself. All .git entries
-// (both worktree pointer files and .git directories) in dstDir are preserved.
-func syncTreeInPlace(srcDir string, dstDir string) error {
-	return syncTreeInPlacePreserving(srcDir, dstDir, nil)
-}
-
+// syncTreeInPlacePreserving synchronizes the contents of srcDir into existing
+// directory dstDir in-place without removing or renaming dstDir itself. Entries
+// listed in preservePaths (such as attached repo .git entries and post-snapshot
+// attached repo subtrees) are kept untouched.
 func syncTreeInPlacePreserving(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
 	cleanSrc := filepath.Clean(srcDir)
 	cleanDst := filepath.Clean(dstDir)
@@ -1439,11 +1552,7 @@ func syncDirInPlaceRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, prese
 	}
 	srcByName := make(map[string]os.DirEntry, len(srcEntries))
 	for _, entry := range srcEntries {
-		name := entry.Name()
-		if name == ".git" {
-			continue
-		}
-		srcByName[name] = entry
+		srcByName[entry.Name()] = entry
 	}
 
 	// Ensure dstRoot is writable while syncing its entries.
@@ -1457,16 +1566,13 @@ func syncDirInPlaceRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, prese
 		}
 	}
 
-	// 1. Delete entries in dstRoot that do not exist in srcRoot (preserving .git and preserved repo subtrees).
+	// 1. Delete entries in dstRoot that do not exist in srcRoot (preserving explicit preserveRels).
 	dstEntries, err := readDirInRoot(dstRoot)
 	if err != nil {
 		return fmt.Errorf("read destination directory %q: %w", relDir, err)
 	}
 	for _, entry := range dstEntries {
 		name := entry.Name()
-		if name == ".git" {
-			continue
-		}
 		if err := validateRootEntryName(name); err != nil {
 			return err
 		}
@@ -1482,12 +1588,9 @@ func syncDirInPlaceRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, prese
 		}
 	}
 
-	// 2. Copy/clone entries from srcRoot into dstRoot (preserving .git and preserved repo subtrees).
+	// 2. Copy/clone entries from srcRoot into dstRoot (preserving explicit preserveRels).
 	for _, entry := range srcEntries {
 		name := entry.Name()
-		if name == ".git" {
-			continue
-		}
 		if err := validateRootEntryName(name); err != nil {
 			return err
 		}
@@ -1614,10 +1717,10 @@ func syncRegularFileInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relP
 }
 
 // removeEntryInRootPreserving removes name inside parentRoot recursively unless
-// it is (or contains) a .git entry or a preserved subtree path. Returns kept=true
+// it is (or contains) a path explicitly listed in preserveRels. Returns kept=true
 // if the entry was preserved.
 func removeEntryInRootPreserving(parentRoot *os.Root, name string, relPath string, preserveRels map[string]struct{}) (bool, error) {
-	if name == ".git" || isPreservedRel(relPath, preserveRels) {
+	if isPreservedRel(relPath, preserveRels) {
 		return true, nil
 	}
 	info, err := parentRoot.Lstat(name)

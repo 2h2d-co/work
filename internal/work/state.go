@@ -15,7 +15,10 @@ import (
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
 )
 
-const stateDBVersion = 5
+const (
+	stateDBVersion        = 5
+	minSessionIDPrefixLen = 4
+)
 
 const (
 	workspaceModeWorktree  = "worktree"
@@ -40,12 +43,13 @@ type projectRecord struct {
 }
 
 type attachedRepo struct {
-	Name         string `json:"name"`
-	SourcePath   string `json:"source_path"`
-	WorktreePath string `json:"worktree_path"`
-	Branch       string `json:"branch"`
-	BaseCommit   string `json:"base_commit,omitempty"`
-	GitDir       string `json:"git_dir"`
+	Name          string `json:"name"`
+	SourcePath    string `json:"source_path"`
+	WorktreePath  string `json:"worktree_path"`
+	Branch        string `json:"branch"`
+	BranchCreated bool   `json:"branch_created,omitempty"`
+	BaseCommit    string `json:"base_commit,omitempty"`
+	GitDir        string `json:"git_dir"`
 }
 
 type sessionRecord struct {
@@ -564,19 +568,6 @@ func (s *stateStore) resolveSession(ctx context.Context, ref string) (sessionRec
 		return sessionRecord{}, err
 	}
 
-	var prefixMatches []sessionRecord
-	for _, candidate := range sessions {
-		if strings.HasPrefix(candidate.ID, trimmed) {
-			prefixMatches = append(prefixMatches, candidate)
-		}
-	}
-	if len(prefixMatches) == 1 {
-		return prefixMatches[0], nil
-	}
-	if len(prefixMatches) > 1 {
-		return sessionRecord{}, fmt.Errorf("%w: %q matches %d session IDs", errSessionAmbiguous, trimmed, len(prefixMatches))
-	}
-
 	var nameMatches []sessionRecord
 	for _, candidate := range sessions {
 		if candidate.Name == trimmed {
@@ -588,6 +579,21 @@ func (s *stateStore) resolveSession(ctx context.Context, ref string) (sessionRec
 	}
 	if len(nameMatches) > 1 {
 		return sessionRecord{}, fmt.Errorf("%w: %q matches %d sessions by name; pass the session ID", errSessionAmbiguous, trimmed, len(nameMatches))
+	}
+
+	if len(trimmed) >= minSessionIDPrefixLen {
+		var prefixMatches []sessionRecord
+		for _, candidate := range sessions {
+			if strings.HasPrefix(candidate.ID, trimmed) {
+				prefixMatches = append(prefixMatches, candidate)
+			}
+		}
+		if len(prefixMatches) == 1 {
+			return prefixMatches[0], nil
+		}
+		if len(prefixMatches) > 1 {
+			return sessionRecord{}, fmt.Errorf("%w: %q matches %d session IDs", errSessionAmbiguous, trimmed, len(prefixMatches))
+		}
 	}
 
 	return sessionRecord{}, errSessionNotFound

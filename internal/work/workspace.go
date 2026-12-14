@@ -275,7 +275,11 @@ func populateSessionWorkspace(
 		}
 		attached = append(attached, repo)
 		workspacePath = repo.WorktreePath
-		if err := copyIgnoredFiles(target.SourcePath, workspacePath, opts.CopyEnv, projectCfg.effectiveCopyIgnored()); err != nil {
+		copied, err := copyIgnoredFilesTracked(target.SourcePath, workspacePath, opts.CopyEnv, projectCfg.effectiveCopyIgnored())
+		if err != nil {
+			return cleanupWorktrees(err)
+		}
+		if err := recordCopiedIgnoredFiles(filepath.Dir(workspacePath), ".", copied); err != nil {
 			return cleanupWorktrees(err)
 		}
 	case workspaceModeWorkspace:
@@ -285,10 +289,15 @@ func populateSessionWorkspace(
 		if err := materializeWorkspaceControlFiles(target.SourcePath, workspacePath); err != nil {
 			return cleanupWorktrees(err)
 		}
-		if err := copyIgnoredFiles(target.SourcePath, workspacePath, opts.CopyEnv, projectCfg.effectiveCopyIgnored()); err != nil {
+		rootCopied, err := copyIgnoredFilesTracked(target.SourcePath, workspacePath, opts.CopyEnv, projectCfg.effectiveCopyIgnored())
+		if err != nil {
 			return cleanupWorktrees(err)
 		}
-		if err := writeWorkspaceControlFilesManifest(filepath.Dir(workspacePath), workspacePath, nil); err != nil {
+		sessionDir := filepath.Dir(workspacePath)
+		if err := recordCopiedIgnoredFiles(sessionDir, ".", rootCopied); err != nil {
+			return cleanupWorktrees(err)
+		}
+		if err := writeWorkspaceControlFilesManifest(sessionDir, workspacePath, nil); err != nil {
 			return cleanupWorktrees(err)
 		}
 		reposToAttach, err := selectInitialWorkspaceRepos(target.SourcePath, opts.Repos)
@@ -311,8 +320,12 @@ func populateSessionWorkspace(
 				return cleanupWorktrees(wtErr)
 			}
 			attached = append(attached, repo)
-			if err := copyIgnoredFiles(sourceRepo, repo.WorktreePath, opts.CopyEnv, nil); err != nil {
-				return cleanupWorktrees(err)
+			repoCopied, copyErr := copyIgnoredFilesTracked(sourceRepo, repo.WorktreePath, opts.CopyEnv, nil)
+			if copyErr != nil {
+				return cleanupWorktrees(copyErr)
+			}
+			if recErr := recordCopiedIgnoredFiles(sessionDir, relRepo, repoCopied); recErr != nil {
+				return cleanupWorktrees(recErr)
 			}
 		}
 	default:
@@ -457,9 +470,14 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 		if err != nil {
 			return newlyAttached, err
 		}
-		if err := copyIgnoredFiles(sourceRepo, repo.WorktreePath, copyEnv, nil); err != nil {
+		repoCopied, copyErr := copyIgnoredFilesTracked(sourceRepo, repo.WorktreePath, copyEnv, nil)
+		if copyErr != nil {
 			_ = removeAttachedRepo(ctx, *session, repo)
-			return newlyAttached, err
+			return newlyAttached, copyErr
+		}
+		if recErr := recordCopiedIgnoredFiles(filepath.Dir(filepath.Clean(session.RepoPath)), relRepo, repoCopied); recErr != nil {
+			_ = removeAttachedRepo(ctx, *session, repo)
+			return newlyAttached, recErr
 		}
 		session.AttachedRepos = append(session.AttachedRepos, repo)
 		existing[relRepo] = struct{}{}
@@ -579,30 +597,36 @@ func copyWorkspaceDirSkippingRepos(srcDir string, dstDir string) error {
 }
 
 func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPatterns []string) error {
+	_, err := copyIgnoredFilesTracked(sourceRoot, destRoot, copyEnv, extraPatterns)
+	return err
+}
+
+func copyIgnoredFilesTracked(sourceRoot string, destRoot string, copyEnv bool, extraPatterns []string) (map[string]string, error) {
 	var patterns []string
 	if copyEnv {
 		patterns = append(patterns, ".env", ".env.local", ".env.development", ".env.test")
 	}
 	patterns = append(patterns, extraPatterns...)
 	if len(patterns) == 0 {
-		return nil
+		return map[string]string{}, nil
 	}
 
 	canonicalSourceRoot, err := evalSymlinksOrAbs(sourceRoot)
 	if err != nil {
-		return fmt.Errorf("resolve source root %s: %w", sourceRoot, err)
+		return nil, fmt.Errorf("resolve source root %s: %w", sourceRoot, err)
 	}
 	canonicalDestRoot, err := validateRealDirRoot(destRoot)
 	if err != nil {
-		return fmt.Errorf("validate destination root %s: %w", destRoot, err)
+		return nil, fmt.Errorf("validate destination root %s: %w", destRoot, err)
 	}
 	destFS, err := os.OpenRoot(canonicalDestRoot)
 	if err != nil {
-		return fmt.Errorf("open destination root %s: %w", canonicalDestRoot, err)
+		return nil, fmt.Errorf("open destination root %s: %w", canonicalDestRoot, err)
 	}
 	defer func() { _ = destFS.Close() }()
 
 	seen := make(map[string]struct{}, len(patterns))
+	copied := make(map[string]string)
 	for _, raw := range patterns {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
@@ -623,18 +647,18 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		// Source side (host-only): allow in-root symlinks, reject escapes outside sourceRoot.
 		joinedSrc, valErr := validatePathInsideRoot(canonicalSourceRoot, cleaned, "copy_ignored")
 		if valErr != nil {
-			return valErr
+			return nil, valErr
 		}
 		resolvedSrc, evalErr := filepath.EvalSymlinks(joinedSrc)
 		if errors.Is(evalErr, os.ErrNotExist) {
 			continue
 		}
 		if evalErr != nil {
-			return evalErr
+			return nil, evalErr
 		}
 		relToSrc, relErr := filepath.Rel(canonicalSourceRoot, resolvedSrc)
 		if relErr != nil || relToSrc == "." || relToSrc == ".." || strings.HasPrefix(relToSrc, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("copy_ignored %q resolves outside the project root", raw)
+			return nil, fmt.Errorf("copy_ignored %q resolves outside the project root", raw)
 		}
 		if !copyEnv && isEnvSecretFile(filepath.Base(resolvedSrc)) {
 			continue
@@ -644,7 +668,7 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 			continue
 		}
 		if lstatErr != nil {
-			return lstatErr
+			return nil, lstatErr
 		}
 		if !info.Mode().IsRegular() {
 			continue
@@ -653,24 +677,29 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		// Destination side (container-writable): reject symlinks outright.
 		dst, dstErr := validateSubpathNoSymlinks(canonicalDestRoot, cleaned, false)
 		if dstErr != nil {
-			return fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, dstErr)
+			return nil, fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, dstErr)
 		}
 		if existing, existErr := destFS.Lstat(cleaned); existErr == nil && existing.IsDir() {
-			return fmt.Errorf("refuse copy_ignored destination %q: destination is a directory", cleaned)
+			return nil, fmt.Errorf("refuse copy_ignored destination %q: destination is a directory", cleaned)
 		}
 		if parentRel := filepath.Dir(cleaned); parentRel != "." {
 			if mkErr := destFS.MkdirAll(parentRel, 0o750); mkErr != nil {
-				return mkErr
+				return nil, mkErr
 			}
 		}
 		if rmErr := destFS.Remove(cleaned); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return rmErr
+			return nil, rmErr
 		}
 		if err := cloneFileCoW(resolvedSrc, dst, info.Mode().Perm()); err != nil {
-			return err
+			return nil, err
 		}
+		sum, hashErr := sha256FileHex(dst)
+		if hashErr != nil {
+			return nil, hashErr
+		}
+		copied[filepath.ToSlash(cleaned)] = sum
 	}
-	return nil
+	return copied, nil
 }
 
 var piAllowedEntries = []string{

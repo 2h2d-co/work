@@ -17,9 +17,13 @@ import (
 )
 
 const (
-	controlFilesManifestName = "control-files.json"
-	controlFilesDiffKey      = "control_files"
+	controlFilesManifestName  = "control-files.json"
+	copiedIgnoredManifestName = "copied-ignored.json"
+	controlFilesDiffKey       = "control_files"
+	unattachedGitRepoMarker   = "unattached-git-repo"
 )
+
+var errControlFilesManifestMissing = errors.New("control-files manifest missing; pass --force to remove")
 
 type workspaceControlFileChanges struct {
 	Added    []string
@@ -131,9 +135,6 @@ func inspectWorkspaceControlFileChanges(sessionDir string, session sessionRecord
 	if err != nil {
 		return changes, err
 	}
-	if !found {
-		return changes, nil
-	}
 	if _, statErr := os.Stat(filepath.Clean(session.RepoPath)); errors.Is(statErr, os.ErrNotExist) {
 		return changes, nil
 	} else if statErr != nil {
@@ -143,6 +144,12 @@ func inspectWorkspaceControlFileChanges(sessionDir string, session sessionRecord
 	current, err := scanWorkspaceControlFiles(session.RepoPath, session.AttachedRepos)
 	if err != nil {
 		return changes, fmt.Errorf("scan workspace control files in %s: %w", session.RepoPath, err)
+	}
+	if !found {
+		if len(current) > 0 {
+			return changes, errControlFilesManifestMissing
+		}
+		return changes, nil
 	}
 
 	for rel, curHash := range current {
@@ -221,6 +228,7 @@ func scanWorkspaceControlFiles(workspaceRoot string, attached []attachedRepo) (m
 				return filepath.SkipDir
 			}
 			if isGitRepoDir(currentPath) {
+				files[relSlash+"/.git"] = unattachedGitRepoSignature(currentPath)
 				return filepath.SkipDir
 			}
 			return nil
@@ -354,6 +362,31 @@ func computeWorkspaceControlFilesDiff(
 	var diffBuf strings.Builder
 	var statBuf strings.Builder
 	for _, rel := range allChanged {
+		if isUnattachedGitRepoMarkerRel(rel) {
+			repoRel := strings.TrimSuffix(rel, "/.git")
+			if repoRel == ".git" {
+				repoRel = "."
+			}
+			switch {
+			case isMember(deletedSet, rel):
+				fmt.Fprintf(&statBuf, " %s (unattached git repository deleted)\n", repoRel)
+				if !statOnly {
+					fmt.Fprintf(&diffBuf, "deleted unattached git repository: %s\n", repoRel)
+				}
+			case isMember(addedSet, rel):
+				fmt.Fprintf(&statBuf, " %s (unattached git repository added)\n", repoRel)
+				if !statOnly {
+					fmt.Fprintf(&diffBuf, "added unattached git repository: %s\n", repoRel)
+				}
+			default:
+				fmt.Fprintf(&statBuf, " %s (unattached git repository modified)\n", repoRel)
+				if !statOnly {
+					fmt.Fprintf(&diffBuf, "modified unattached git repository: %s\n", repoRel)
+				}
+			}
+			continue
+		}
+
 		nativeRel := filepath.FromSlash(rel)
 		dstPath := filepath.Join(session.RepoPath, nativeRel)
 		var srcPath string
@@ -421,4 +454,198 @@ func computeWorkspaceControlFilesDiff(
 func isMember(set map[string]struct{}, key string) bool {
 	_, ok := set[key]
 	return ok
+}
+
+func isUnattachedGitRepoMarkerRel(rel string) bool {
+	return rel == ".git" || strings.HasSuffix(rel, "/.git")
+}
+
+func unattachedGitRepoSignature(repoDir string) string {
+	gitEntry := filepath.Join(filepath.Clean(repoDir), ".git")
+	info, err := os.Lstat(gitEntry)
+	if err != nil {
+		return unattachedGitRepoMarker
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return unattachedGitRepoMarker
+	}
+	if !info.IsDir() {
+		if sum, hashErr := sha256FileHex(gitEntry); hashErr == nil {
+			return unattachedGitRepoMarker + ":" + sum
+		}
+		return unattachedGitRepoMarker
+	}
+	headPath := filepath.Join(gitEntry, "HEAD")
+	headData, readErr := readSmallRegularFile(headPath, 4096)
+	if readErr != nil {
+		return unattachedGitRepoMarker
+	}
+	h := sha256.New()
+	_, _ = h.Write(headData)
+	headText := strings.TrimSpace(string(headData))
+	if refName, ok := strings.CutPrefix(headText, "ref:"); ok {
+		refRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(refName)))
+		if refRel != "" && refRel != "." && !filepath.IsAbs(refRel) && !strings.HasPrefix(refRel, "..") {
+			if refData, refErr := readSmallRegularFile(filepath.Join(gitEntry, refRel), 4096); refErr == nil {
+				_, _ = h.Write([]byte{'\n'})
+				_, _ = h.Write(refData)
+			}
+		}
+	}
+	return unattachedGitRepoMarker + ":" + hex.EncodeToString(h.Sum(nil))
+}
+
+func readSmallRegularFile(filePath string, limit int64) ([]byte, error) {
+	cleaned := filepath.Clean(filePath)
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, limit))
+}
+
+func copiedIgnoredManifestPath(sessionDir string) string {
+	return filepath.Join(filepath.Clean(sessionDir), copiedIgnoredManifestName)
+}
+
+func readCopiedIgnoredManifest(sessionDir string) (map[string]string, bool, error) {
+	if strings.TrimSpace(sessionDir) == "" {
+		return nil, false, nil
+	}
+	manifestPath := copiedIgnoredManifestPath(sessionDir)
+	data, err := os.ReadFile(filepath.Clean(manifestPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read copied ignored files manifest %s: %w", manifestPath, err)
+	}
+	var baseline map[string]string
+	if err := json.Unmarshal(data, &baseline); err != nil {
+		return nil, false, fmt.Errorf("parse copied ignored files manifest %s: %w", manifestPath, err)
+	}
+	if baseline == nil {
+		baseline = map[string]string{}
+	}
+	return baseline, true, nil
+}
+
+func joinCopiedIgnoredRel(repoRel string, fileRel string) (string, error) {
+	cleanFile := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(fileRel))))
+	if cleanFile == "" || cleanFile == "." || strings.HasPrefix(cleanFile, "/") || cleanFile == ".." || strings.HasPrefix(cleanFile, "../") {
+		return "", fmt.Errorf("invalid copied ignored file path %q", fileRel)
+	}
+	cleanRepo := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(repoRel))))
+	if cleanRepo == "" || cleanRepo == "." {
+		return cleanFile, nil
+	}
+	if strings.HasPrefix(cleanRepo, "/") || cleanRepo == ".." || strings.HasPrefix(cleanRepo, "../") {
+		return "", fmt.Errorf("invalid repo relative path %q", repoRel)
+	}
+	return cleanRepo + "/" + cleanFile, nil
+}
+
+func recordCopiedIgnoredFiles(sessionDir string, repoRel string, copied map[string]string) error {
+	if strings.TrimSpace(sessionDir) == "" || len(copied) == 0 {
+		return nil
+	}
+	baseline, _, err := readCopiedIgnoredManifest(sessionDir)
+	if err != nil {
+		return err
+	}
+	if baseline == nil {
+		baseline = make(map[string]string, len(copied))
+	}
+	for fileRel, sum := range copied {
+		key, keyErr := joinCopiedIgnoredRel(repoRel, fileRel)
+		if keyErr != nil {
+			return keyErr
+		}
+		baseline[key] = sum
+	}
+	data, err := json.MarshalIndent(baseline, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode copied ignored files manifest: %w", err)
+	}
+	data = append(data, '\n')
+	if err := atomicWritePrivateFile(copiedIgnoredManifestPath(sessionDir), data); err != nil {
+		return fmt.Errorf("write copied ignored files manifest: %w", err)
+	}
+	return nil
+}
+
+func preserveCopiedIgnoredManifest(srcSessionDir string, dstSessionDir string) error {
+	if strings.TrimSpace(srcSessionDir) == "" || strings.TrimSpace(dstSessionDir) == "" {
+		return nil
+	}
+	srcPath := copiedIgnoredManifestPath(srcSessionDir)
+	data, err := os.ReadFile(filepath.Clean(srcPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read source copied ignored files manifest %s: %w", srcPath, err)
+	}
+	if err := atomicWritePrivateFile(copiedIgnoredManifestPath(dstSessionDir), data); err != nil {
+		return fmt.Errorf("copy copied ignored files manifest: %w", err)
+	}
+	return nil
+}
+
+func inspectCopiedIgnoredFileChanges(sessionDir string, session sessionRecord) (workspaceControlFileChanges, error) {
+	var changes workspaceControlFileChanges
+	if strings.TrimSpace(sessionDir) == "" || strings.TrimSpace(session.RepoPath) == "" {
+		return changes, nil
+	}
+	baseline, found, err := readCopiedIgnoredManifest(sessionDir)
+	if err != nil {
+		return changes, err
+	}
+	if !found || len(baseline) == 0 {
+		return changes, nil
+	}
+	cleanRoot := filepath.Clean(session.RepoPath)
+	if _, statErr := os.Stat(cleanRoot); errors.Is(statErr, os.ErrNotExist) {
+		return changes, nil
+	} else if statErr != nil {
+		return changes, fmt.Errorf("stat session workspace %s: %w", session.RepoPath, statErr)
+	}
+
+	for rel, baseHash := range baseline {
+		cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(rel))))
+		if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "/") || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+			return changes, fmt.Errorf("invalid path %q in copied ignored files manifest", rel)
+		}
+		fullPath := filepath.Join(cleanRoot, filepath.FromSlash(cleanRel))
+		info, lstatErr := os.Lstat(fullPath)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			changes.Deleted = append(changes.Deleted, cleanRel)
+			continue
+		}
+		if lstatErr != nil {
+			return changes, fmt.Errorf("stat copied ignored file %s: %w", cleanRel, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			changes.Modified = append(changes.Modified, cleanRel)
+			continue
+		}
+		curHash, hashErr := sha256FileHex(fullPath)
+		if hashErr != nil {
+			return changes, fmt.Errorf("hash copied ignored file %s: %w", cleanRel, hashErr)
+		}
+		if curHash != baseHash {
+			changes.Modified = append(changes.Modified, cleanRel)
+		}
+	}
+	sort.Strings(changes.Modified)
+	sort.Strings(changes.Deleted)
+	return changes, nil
 }

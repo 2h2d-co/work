@@ -3,6 +3,7 @@ package work
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -360,9 +361,10 @@ func (a *App) newDiffCommand() *cobra.Command {
 			if len(parseRepoList(repoFilter)) == 0 && session.WorkspaceMode == workspaceModeWorkspace {
 				cfChanges, cfErr := inspectWorkspaceControlFileChanges(sessionDirForRecord(stateRoot, session), session)
 				if cfErr != nil {
-					return cfErr
-				}
-				if cfChanges.Dirty() {
+					if !errors.Is(cfErr, errControlFilesManifestMissing) {
+						return cfErr
+					}
+				} else if cfChanges.Dirty() {
 					cfDiff, diffErr := computeWorkspaceControlFilesDiff(cmd.Context(), session, cfChanges, statOnly)
 					if diffErr != nil {
 						return diffErr

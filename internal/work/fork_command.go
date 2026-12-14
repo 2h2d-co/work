@@ -294,6 +294,12 @@ func (a *App) runForkLocal(
 			return cleanupOnFailure(err)
 		}
 	}
+	if opts.Dirty {
+		if err := preserveCopiedIgnoredManifest(srcSessionDir, newSessionRoot); err != nil {
+			unlockSrc()
+			return cleanupOnFailure(err)
+		}
+	}
 	srcPorts, portErr := loadSessionPorts(srcSessionDir)
 	if portErr != nil {
 		unlockSrc()
@@ -560,19 +566,28 @@ func populateForkedWorkspace(
 		pairs = append(pairs, forkedRepoPair{src: srcRepo, dst: newRepo})
 		workspacePath = newRepo.WorktreePath
 		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
-			if copyErr := copyIgnoredFiles(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored()); copyErr != nil {
+			copied, copyErr := copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
+			if copyErr != nil {
 				return cleanupWorktrees(copyErr)
+			}
+			if recErr := recordCopiedIgnoredFiles(filepath.Dir(workspacePath), ".", copied); recErr != nil {
+				return cleanupWorktrees(recErr)
 			}
 		}
 	case workspaceModeWorkspace:
 		if err := os.Mkdir(workspacePath, 0o700); err != nil {
 			return cleanupWorktrees(fmt.Errorf("create forked workspace %s: %w", workspacePath, err))
 		}
+		sessionDir := filepath.Dir(workspacePath)
 		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
 			if err := materializeWorkspaceControlFiles(srcSession.SourcePath, workspacePath); err != nil {
 				return cleanupWorktrees(err)
 			}
-			if err := copyIgnoredFiles(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored()); err != nil {
+			rootCopied, err := copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
+			if err != nil {
+				return cleanupWorktrees(err)
+			}
+			if err := recordCopiedIgnoredFiles(sessionDir, ".", rootCopied); err != nil {
 				return cleanupWorktrees(err)
 			}
 		}
@@ -597,8 +612,12 @@ func populateForkedWorkspace(
 			attached = append(attached, newRepo)
 			pairs = append(pairs, forkedRepoPair{src: srcRepo, dst: newRepo})
 			if !opts.Dirty && strings.TrimSpace(srcRepo.SourcePath) != "" {
-				if copyErr := copyIgnoredFiles(srcRepo.SourcePath, newRepo.WorktreePath, false, nil); copyErr != nil {
+				repoCopied, copyErr := copyIgnoredFilesTracked(srcRepo.SourcePath, newRepo.WorktreePath, false, nil)
+				if copyErr != nil {
 					return cleanupWorktrees(copyErr)
+				}
+				if recErr := recordCopiedIgnoredFiles(sessionDir, rel, repoCopied); recErr != nil {
+					return cleanupWorktrees(recErr)
 				}
 			}
 		}
@@ -659,6 +678,26 @@ func materializeForkedRepo(
 	if strings.TrimSpace(sourceRepo) == "" {
 		sourceRepo = srcRepo.WorktreePath
 	}
+	if gitBranchExists(ctx, sourceRepo, branch) {
+		existingSHA, resolveErr := gitResolveCommit(ctx, sourceRepo, "refs/heads/"+branch)
+		if resolveErr != nil {
+			return attachedRepo{}, resolveErr
+		}
+		if existingSHA != headSHA {
+			return attachedRepo{}, newCLIError(
+				ExitConflict,
+				ErrCodeConflict,
+				fmt.Sprintf(
+					"refusing to fork repo %q onto existing branch %q: branch points to %s instead of source HEAD %s",
+					srcRepo.Name,
+					branch,
+					shortCommitSHA(existingSHA),
+					shortCommitSHA(headSHA),
+				),
+				nil,
+			)
+		}
+	}
 	return createLinkedWorktree(ctx, srcRepo.Name, sourceRepo, destPath, branch, headSHA)
 }
 
@@ -677,9 +716,22 @@ func applyDirtyForkOverlay(
 		}
 	}
 
-	// Step 2: CoW-clone SRC's working tree into NEW in-place while skipping all .git
-	// entries (preserving NEW's worktree pointer files or private .git directories).
-	if err := syncTreeInPlace(srcWorkspaceRoot, dstWorkspaceRoot); err != nil {
+	// Step 2: CoW-clone SRC's working tree into NEW in-place while preserving
+	// NEW's attached repository .git entries (worktree pointer files or private
+	// .git directories) and allowing nested unmanaged repositories to carry over.
+	canonicalDstRoot, err := evalSymlinksOrAbs(dstWorkspaceRoot)
+	if err != nil {
+		return fmt.Errorf("resolve destination workspace %s: %w", dstWorkspaceRoot, err)
+	}
+	preservePaths := make(map[string]struct{}, len(pairs))
+	for _, pair := range pairs {
+		canonicalWT, evalErr := evalSymlinksOrAbs(pair.dst.WorktreePath)
+		if evalErr != nil {
+			return fmt.Errorf("resolve forked worktree %s: %w", pair.dst.WorktreePath, evalErr)
+		}
+		preservePaths[filepath.Join(canonicalWT, ".git")] = struct{}{}
+	}
+	if err := syncTreeInPlacePreserving(srcWorkspaceRoot, canonicalDstRoot, preservePaths); err != nil {
 		return fmt.Errorf("clone dirty workspace from %s to %s: %w", srcWorkspaceRoot, dstWorkspaceRoot, err)
 	}
 
