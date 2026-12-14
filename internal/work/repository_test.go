@@ -10,8 +10,8 @@ import (
 )
 
 func TestProjectKeyForPathMatchesPiSessionKey(t *testing.T) {
-	got := projectKeyForPath("/Users/kaan/dev/kaanozdokmeci/www-2h2d-co")
-	want := "--Users-kaan-dev-kaanozdokmeci-www-2h2d-co--"
+	got := projectKeyForPath("/Users/dev/example-org/my-app")
+	want := "--Users-dev-example-org-my-app--"
 	if got != want {
 		t.Fatalf("project key = %q, want %q", got, want)
 	}

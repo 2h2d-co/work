@@ -75,8 +75,8 @@ func TestStateStoreMigratesV1ToV2(t *testing.T) {
 	created_at_unix INTEGER NOT NULL,
 	updated_at_unix INTEGER NOT NULL
 )`,
-		`INSERT INTO projects VALUES ('--Users-kaan-dev-legacy--', '/Users/kaan/dev/legacy', 1700000000, 1700000000)`,
-		`INSERT INTO sessions VALUES ('legacy-1', '--Users-kaan-dev-legacy--', 'old', '/state/repo', '/state/home', '/state/logs', '/Users/kaan/dev/legacy', 'work-legacy-1', 'debian:13-slim', '/bin/bash', 'main', 'cloned', 1700000000, 1700000000)`,
+		`INSERT INTO projects VALUES ('--Users-dev-legacy--', '/Users/dev/legacy', 1700000000, 1700000000)`,
+		`INSERT INTO sessions VALUES ('legacy-1', '--Users-dev-legacy--', 'old', '/state/repo', '/state/home', '/state/logs', '/Users/dev/legacy', 'work-legacy-1', 'debian:13-slim', '/bin/bash', 'main', 'cloned', 1700000000, 1700000000)`,
 		`PRAGMA user_version = 1`,
 	}
 	for _, stmt := range v1Statements {
@@ -107,7 +107,7 @@ func TestStateStoreMigratesV1ToV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if session.SourcePath != "/Users/kaan/dev/legacy" {
+	if session.SourcePath != "/Users/dev/legacy" {
 		t.Fatalf("backfilled source path = %q", session.SourcePath)
 	}
 	if session.WorkspaceMode != workspaceModeClone {
@@ -131,7 +131,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	project := projectRecord{
 		Key:        "project-key",
-		SourcePath: "/Users/kaan/dev/example",
+		SourcePath: "/Users/dev/example",
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
@@ -149,7 +149,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 		Runtime:              runtimeDocker,
 		WorkspaceMode:        workspaceModeWorkspace,
 		AttachedRepos: []attachedRepo{
-			{Name: "api", SourcePath: "/Users/kaan/dev/example/api", WorktreePath: "/state/workspace/api", Branch: "work/feature-x-abcd1234", GitDir: "/Users/kaan/dev/example/api/.git"},
+			{Name: "api", SourcePath: "/Users/dev/example/api", WorktreePath: "/state/workspace/api", Branch: "work/feature-x-abcd1234", GitDir: "/Users/dev/example/api/.git"},
 		},
 		Image:     "debian:13-slim",
 		Shell:     "/bin/bash",
@@ -183,7 +183,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 	}
 
 	// Update attached repos and status.
-	updatedRepos := append(session.AttachedRepos, attachedRepo{Name: "web", SourcePath: "/Users/kaan/dev/example/web", WorktreePath: "/state/workspace/web", Branch: session.Branch, GitDir: "/Users/kaan/dev/example/web/.git"})
+	updatedRepos := append(session.AttachedRepos, attachedRepo{Name: "web", SourcePath: "/Users/dev/example/web", WorktreePath: "/state/workspace/web", Branch: session.Branch, GitDir: "/Users/dev/example/web/.git"})
 	if err := store.updateSessionAttachedRepos(ctx, session.ID, updatedRepos, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}

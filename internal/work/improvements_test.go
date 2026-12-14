@@ -419,7 +419,7 @@ read_only_root = true
 root = "~/.local/state/work"
 
 [hosts.prod-node]
-ssh = "eminent-cattle"
+ssh = "remote-box"
 forward_agent = true
 runtime = "docker"
 
@@ -460,8 +460,8 @@ repos = ["work"]
 	if _, err := runCLI("on", "remote-org/fix-auth", "--detach", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if remoteHost != "eminent-cattle" {
-		t.Fatalf("remoteHost = %q, want eminent-cattle", remoteHost)
+	if remoteHost != "remote-box" {
+		t.Fatalf("remoteHost = %q, want remote-box", remoteHost)
 	}
 	if !slices.Equal(remoteArgs, prependClientProtocolArgs([]string{"on", "fix-auth", "--workspace", "~/dev/2h2d-co", "--repos", "work", "--runtime", "docker", "--detach", "--json"})) {
 		t.Fatalf("remoteArgs = %#v", remoteArgs)

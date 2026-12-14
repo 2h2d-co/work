@@ -205,12 +205,12 @@ When baking from a host `mise.toml`, `work` automatically filters macOS-only too
 Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over multiplexed OpenSSH (`ControlMaster=auto`, `ControlPersist=60s`, negotiating `--client-protocol 1` automatically and failing with exit code `5` on version mismatch):
 
 ```sh
-work on 2h2d-co/fix-auth --host eminent-cattle --detach --json
-work exec fix-auth --host eminent-cattle --lease agent-1 -- git -C work status
+work on 2h2d-co/fix-auth --host remote-box --detach --json
+work exec fix-auth --host remote-box --lease agent-1 -- git -C work status
 work list --all-hosts --json
 work status --all-hosts
-work stop fix-auth --host eminent-cattle
-work rm fix-auth --host eminent-cattle --delete-branch
+work stop fix-auth --host remote-box
+work rm fix-auth --host remote-box --delete-branch
 ```
 
 Use `--all-hosts` on `work list` or `work status` to query local state and all configured `[hosts.<alias>]` targets concurrently (bounded concurrency 8, 15s per-host timeout), surfacing partial host failures in stderr warnings (text mode) or `host_errors` (`--json` mode).

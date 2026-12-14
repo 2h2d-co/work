@@ -11,8 +11,8 @@ func TestIsRemoteHost(t *testing.T) {
 	if isRemoteHost("") || isRemoteHost("local") || isRemoteHost("LOCAL") {
 		t.Fatal("empty or local should not be remote")
 	}
-	if !isRemoteHost("eminent-cattle") {
-		t.Fatal("eminent-cattle should be remote")
+	if !isRemoteHost("remote-box") {
+		t.Fatal("remote-box should be remote")
 	}
 }
 
@@ -22,9 +22,9 @@ func TestValidateRemoteHostRejectsInjection(t *testing.T) {
 			t.Fatalf("expected error for invalid host %q", bad)
 		}
 	}
-	got, err := validateRemoteHost("eminent-cattle")
-	if err != nil || got != "eminent-cattle" {
-		t.Fatalf("validateRemoteHost(eminent-cattle) = %q, %v", got, err)
+	got, err := validateRemoteHost("remote-box")
+	if err != nil || got != "remote-box" {
+		t.Fatalf("validateRemoteHost(remote-box) = %q, %v", got, err)
 	}
 }
 
@@ -33,7 +33,7 @@ func TestBuildSSHCommandArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := buildSSHCommandArgs("eminent-cattle", true, []string{"on", "fix-foo", "--workspace", "/dev/2h2d-co", "--", "sh", "-c", "echo 'hi there'"})
+	args, err := buildSSHCommandArgs("remote-box", true, []string{"on", "fix-foo", "--workspace", "/dev/2h2d-co", "--", "sh", "-c", "echo 'hi there'"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,14 +43,14 @@ func TestBuildSSHCommandArgs(t *testing.T) {
 		"-o", "ControlPath=" + filepath.Join(controlDir, "%C"),
 		"-t",
 		"--",
-		"eminent-cattle",
+		"remote-box",
 		`work 'on' 'fix-foo' '--workspace' '/dev/2h2d-co' '--' 'sh' '-c' 'echo '\''hi there'\'''`,
 	}
 	if !slices.Equal(args, want) {
 		t.Fatalf("buildSSHCommandArgs(tty) =\n%#v\nwant\n%#v", args, want)
 	}
 
-	nonTTY, err := buildSSHCommandArgs("eminent-cattle", false, []string{"list", "--json"})
+	nonTTY, err := buildSSHCommandArgs("remote-box", false, []string{"list", "--json"})
 	if err != nil {
 		t.Fatal(err)
 	}

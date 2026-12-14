@@ -446,32 +446,32 @@ func TestRemoteHostDispatch(t *testing.T) {
 		return root.Execute()
 	}
 
-	if err := runRemote("on", "fix-bug", "--host", "eminent-cattle", "--repos", "work", "--detach", "--json"); err != nil {
+	if err := runRemote("on", "fix-bug", "--host", "remote-box", "--repos", "work", "--detach", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("exec", "sess-1", "--host", "eminent-cattle", "--", "git", "status", "-s"); err != nil {
+	if err := runRemote("exec", "sess-1", "--host", "remote-box", "--", "git", "status", "-s"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("stop", "sess-1", "--host", "eminent-cattle"); err != nil {
+	if err := runRemote("stop", "sess-1", "--host", "remote-box"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("list", "--host", "eminent-cattle", "--json"); err != nil {
+	if err := runRemote("list", "--host", "remote-box", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("rm", "sess-1", "--host", "eminent-cattle", "--force", "--delete-branch"); err != nil {
+	if err := runRemote("rm", "sess-1", "--host", "remote-box", "--force", "--delete-branch"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("prune", "--host", "eminent-cattle", "--dry-run", "--json"); err != nil {
+	if err := runRemote("prune", "--host", "remote-box", "--dry-run", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("doctor", "--host", "eminent-cattle", "--runtime", "docker"); err != nil {
+	if err := runRemote("doctor", "--host", "remote-box", "--runtime", "docker"); err != nil {
 		t.Fatal(err)
 	}
 
 	if len(calls) != 7 {
 		t.Fatalf("expected 7 remote calls, got %d", len(calls))
 	}
-	if calls[0].host != "eminent-cattle" || calls[0].allocateTTY {
+	if calls[0].host != "remote-box" || calls[0].allocateTTY {
 		t.Fatalf("call[0] = %+v", calls[0])
 	}
 	if !slices.Equal(calls[0].args, prependClientProtocolArgs([]string{"on", "fix-bug", "--repos", "work", "--detach", "--json"})) {
