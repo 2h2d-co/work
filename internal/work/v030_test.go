@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -157,6 +158,7 @@ ssh = "remote-box"
 		}
 		return nil
 	}
+	t.Setenv("SSH_AUTH_SOCK", "")
 	t.Setenv("WORK_HOST_TEST_VAR", "from-host")
 	_, _, err = runCLIWithStdin(strings.NewReader("acp-jsonrpc-payload\n"),
 		"exec", "cmd-json", "-e", "A=1,2", "--env", "WORK_HOST_TEST_VAR", "-i", "--", "cat")
@@ -170,8 +172,12 @@ ssh = "remote-box"
 	if gotStdin != "acp-jsonrpc-payload\n" {
 		t.Fatalf("piped stdin = %q, want acp-jsonrpc-payload\\n", gotStdin)
 	}
-	if !slices.Equal(gotExec.Env, []string{"A=1,2", "WORK_HOST_TEST_VAR=from-host"}) {
-		t.Fatalf("exec env = %#v", gotExec.Env)
+	wantEnv := []string{"A=1,2", "WORK_HOST_TEST_VAR=from-host"}
+	if runtime.GOOS == "linux" {
+		wantEnv = append(wantEnv, "GIT_CONFIG_PARAMETERS="+linuxUnsignedGitConfigParameters)
+	}
+	if !slices.Equal(gotExec.Env, wantEnv) {
+		t.Fatalf("exec env = %#v, want %#v", gotExec.Env, wantEnv)
 	}
 }
 
