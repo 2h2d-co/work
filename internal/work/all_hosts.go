@@ -218,6 +218,10 @@ func (a *App) listLocalSessionsJSON(ctx context.Context, cfg *Config, host strin
 }
 
 func (a *App) statusLocalSessions(ctx context.Context, cfg *Config, host string) ([]sessionStatusOutput, error) {
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return nil, err
+	}
 	store, err := a.openConfiguredStateStore(cfg)
 	if err != nil {
 		return nil, err
@@ -233,7 +237,7 @@ func (a *App) statusLocalSessions(ctx context.Context, cfg *Config, host string)
 	results := make([]sessionStatusOutput, 0, len(reconciled))
 	for _, session := range reconciled {
 		ports := a.inspectPortsForSessionStatus(ctx, cfg, session)
-		results = append(results, buildSessionStatusOutput(ctx, session, host, ports))
+		results = append(results, buildSessionStatusOutput(ctx, stateRoot, session, host, ports))
 	}
 	return results, nil
 }

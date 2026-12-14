@@ -208,8 +208,10 @@ func (a *App) runForkLocal(
 		return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err)
 	}
 
-	// Lock ordering: always acquire <stateRoot>/.sessions.lock BEFORE any per-session
-	// .session.lock to avoid deadlocks with `work on`, `work rm`, `work attach`, and `work snapshot`.
+	// Hold global .sessions.lock only around fast name reservation and initial
+	// SQLite row creation; acquire NEW's per-session lock before releasing
+	// .sessions.lock so slow fork materialization and container startup run
+	// without blocking unrelated sessions.
 	unlockSessions, err := acquireFileLock(sessionsLockPath(stateRoot))
 	if err != nil {
 		return err
@@ -228,70 +230,88 @@ func (a *App) runForkLocal(
 		unlockSessions()
 		return formatSessionLookupError(opts.SrcRef, err)
 	}
-	unlockSrc, err := acquireSessionLockIfDirExists(stateRoot, srcSession)
+
+	newSession, project, newSessionRoot, err := prepareForkSessionReservation(stateRoot, srcSession, opts, rt.Name())
 	if err != nil {
 		unlockSessions()
 		return err
+	}
+
+	unlockNew, lockErr := acquireFileLock(filepath.Join(newSessionRoot, ".session.lock"))
+	if lockErr != nil {
+		unlockSessions()
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		return lockErr
+	}
+
+	if err := store.createSession(ctx, project, newSession); err != nil {
+		unlockNew()
+		unlockSessions()
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		return err
+	}
+	unlockSessions()
+
+	containerStarted := false
+	cleanupOnFailure := func(cause error) error {
+		if containerStarted {
+			a.unregisterSessionPitchfork(ctx, cfg, newSession)
+			_ = rt.Remove(ctx, newSession.ContainerName)
+		}
+		_ = store.deleteSession(ctx, newSession.ID)
+		unlockNew()
+		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		return cause
+	}
+
+	unlockSrc, err := acquireSessionLockIfDirExists(stateRoot, srcSession)
+	if err != nil {
+		return cleanupOnFailure(err)
 	}
 
 	// Reload SRC under its per-session lock so AttachedRepos reflects concurrent attaches.
 	srcSession, err = store.getSession(ctx, srcSession.ID)
 	if err != nil {
 		unlockSrc()
-		unlockSessions()
-		return formatSessionLookupError(opts.SrcRef, err)
+		return cleanupOnFailure(formatSessionLookupError(opts.SrcRef, err))
 	}
 
-	newSession, project, newSessionRoot, err := materializeForkedWorkspace(ctx, stateRoot, projectCfg, srcSession, opts, rt.Name())
-	if err != nil {
+	if err := populateForkedWorkspace(ctx, projectCfg, srcSession, opts, &newSession); err != nil {
 		unlockSrc()
-		unlockSessions()
-		return err
+		return cleanupOnFailure(err)
 	}
 
 	// Preserve SRC's declared ports by copying <srcSessionDir>/ports.json if present.
 	srcSessionDir := sessionDirForRecord(stateRoot, srcSession)
+	if newSession.WorkspaceMode == workspaceModeWorkspace {
+		if err := preserveOrWriteWorkspaceControlFilesManifest(
+			srcSessionDir,
+			newSessionRoot,
+			newSession.RepoPath,
+			newSession.AttachedRepos,
+			opts.Dirty,
+		); err != nil {
+			unlockSrc()
+			return cleanupOnFailure(err)
+		}
+	}
 	srcPorts, portErr := loadSessionPorts(srcSessionDir)
 	if portErr != nil {
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
 		unlockSrc()
-		unlockSessions()
-		return portErr
+		return cleanupOnFailure(portErr)
 	}
 	if len(srcPorts) > 0 {
 		if err := saveSessionPorts(newSessionRoot, srcPorts); err != nil {
-			cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
 			unlockSrc()
-			unlockSessions()
-			return err
+			return cleanupOnFailure(err)
 		}
 	}
 
-	if err := store.createSession(ctx, project, newSession); err != nil {
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+	if err := store.updateSessionWorkspaceMetadata(ctx, newSession); err != nil {
 		unlockSrc()
-		unlockSessions()
-		return err
+		return cleanupOnFailure(err)
 	}
-
-	// Acquire NEW's per-session lock before releasing SRC and global locks.
-	unlockNew, lockErr := acquireFileLock(filepath.Join(newSessionRoot, ".session.lock"))
 	unlockSrc()
-	unlockSessions()
-	if lockErr != nil {
-		_ = store.deleteSession(ctx, newSession.ID)
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
-		return lockErr
-	}
-
-	cleanupOnFailure := func(cause error) error {
-		a.unregisterSessionPitchfork(ctx, cfg, newSession)
-		_ = rt.Remove(ctx, newSession.ContainerName)
-		_ = store.deleteSession(ctx, newSession.ID)
-		unlockNew()
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
-		return cause
-	}
 
 	if _, blockedEnv := projectCfg.effectiveEnvPassthrough(cfg.Container.EnvPassthrough); len(blockedEnv) > 0 {
 		a.verbosef("ignoring work.toml env_passthrough keys not allowlisted in config.toml: %s", strings.Join(blockedEnv, ", "))
@@ -312,6 +332,7 @@ func (a *App) runForkLocal(
 	if err != nil {
 		return cleanupOnFailure(err)
 	}
+	containerStarted = true
 	if err := rt.StartContainer(ctx, spec); err != nil {
 		return cleanupOnFailure(err)
 	}
@@ -386,7 +407,7 @@ func (a *App) finishForkSession(
 		return nil
 	}
 
-	stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, newSession)
+	relaySock, stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, newSession)
 	defer stopRelay()
 	stopWatcher := a.maybeStartControlSpoolWatcher(ctx, cfg, store, rt, newSession)
 	defer stopWatcher()
@@ -394,6 +415,7 @@ func (a *App) finishForkSession(
 	return rt.Exec(ctx, containerExecSpec{
 		ContainerName: newSession.ContainerName,
 		Workdir:       newSession.ContainerProjectPath,
+		Env:           appendSSHAuthSockEnv(nil, relaySock),
 		Command:       []string{newSession.Shell, "-l"},
 		Interactive:   true,
 		TTY:           isTerminalReader(a.stdin),
@@ -405,26 +427,12 @@ type forkedRepoPair struct {
 	dst attachedRepo
 }
 
-func materializeForkedWorkspace(
-	ctx context.Context,
+func prepareForkSessionReservation(
 	stateRoot string,
-	projectCfg ProjectConfig,
 	srcSession sessionRecord,
 	opts sessionForkOptions,
 	rtName string,
 ) (sessionRecord, projectRecord, string, error) {
-	srcInfo, err := os.Lstat(filepath.Clean(srcSession.RepoPath))
-	if err != nil {
-		return sessionRecord{}, projectRecord{}, "", fmt.Errorf("stat source session workspace %s: %w", srcSession.RepoPath, err)
-	}
-	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
-		return sessionRecord{}, projectRecord{}, "", fmt.Errorf("source session workspace %s is not a directory", srcSession.RepoPath)
-	}
-	canonicalSrcRoot, err := evalSymlinksOrAbs(srcSession.RepoPath)
-	if err != nil {
-		return sessionRecord{}, projectRecord{}, "", err
-	}
-
 	newID, err := newUUIDv4()
 	if err != nil {
 		return sessionRecord{}, projectRecord{}, "", err
@@ -452,14 +460,88 @@ func materializeForkedWorkspace(
 	if err != nil {
 		return sessionRecord{}, projectRecord{}, "", err
 	}
+	if canonicalHome, evalErr := evalSymlinksOrAbs(homePath); evalErr == nil {
+		homePath = canonicalHome
+	}
+
+	owner := srcSession.Owner
+	if strings.TrimSpace(opts.Owner) != "" {
+		owner = strings.TrimSpace(opts.Owner)
+	}
+	labels := maps.Clone(srcSession.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for k, v := range opts.Labels {
+		labels[k] = v
+	}
+
+	now := time.Now()
+	project := projectRecord{
+		Key:        projectKey,
+		SourcePath: srcSession.SourcePath,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	newSession := sessionRecord{
+		ID:                   newID,
+		ProjectKey:           projectKey,
+		SourcePath:           srcSession.SourcePath,
+		Name:                 opts.Name,
+		RepoPath:             workspacePath,
+		HomePath:             homePath,
+		LogsPath:             logsPath,
+		ContainerProjectPath: srcSession.ContainerProjectPath,
+		ContainerHome:        containerHome,
+		ContainerName:        "work-" + newID,
+		Runtime:              rtName,
+		WorkspaceMode:        workspaceMode,
+		IsolationMode:        isolationMode,
+		Image:                srcSession.Image,
+		Shell:                srcSession.Shell,
+		Branch:               branch,
+		Owner:                owner,
+		Labels:               labels,
+		Profile:              srcSession.Profile,
+		Offline:              srcSession.Offline,
+		Status:               sessionStatusStarting,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	return newSession, project, sessionRoot, nil
+}
+
+func populateForkedWorkspace(
+	ctx context.Context,
+	projectCfg ProjectConfig,
+	srcSession sessionRecord,
+	opts sessionForkOptions,
+	newSession *sessionRecord,
+) error {
+	srcInfo, err := os.Lstat(filepath.Clean(srcSession.RepoPath))
+	if err != nil {
+		return fmt.Errorf("stat source session workspace %s: %w", srcSession.RepoPath, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
+		return fmt.Errorf("source session workspace %s is not a directory", srcSession.RepoPath)
+	}
+	canonicalSrcRoot, err := evalSymlinksOrAbs(srcSession.RepoPath)
+	if err != nil {
+		return err
+	}
+
+	workspacePath := newSession.RepoPath
+	isolationMode := newSession.IsolationMode
+	workspaceMode := newSession.WorkspaceMode
+	branch := newSession.Branch
 
 	var attached []attachedRepo
-	cleanupWorktrees := func(cause error) (sessionRecord, projectRecord, string, error) {
+	cleanupWorktrees := func(cause error) error {
 		cleanupSession := sessionRecord{IsolationMode: isolationMode}
 		for _, repo := range attached {
 			_ = removeAttachedRepo(ctx, cleanupSession, repo)
 		}
-		return sessionRecord{}, projectRecord{}, "", removeSessionRootOnError(sessionRoot, cause)
+		return cause
 	}
 
 	srcRepos := sessionReposForSnapshot(srcSession)
@@ -530,61 +612,15 @@ func materializeForkedWorkspace(
 	if len(attached) == 1 && attached[0].BaseCommit != "" {
 		baseCommit = attached[0].BaseCommit
 	}
-
 	if canonicalWorkspace, evalErr := evalSymlinksOrAbs(workspacePath); evalErr == nil {
 		workspacePath = canonicalWorkspace
 	}
-	if canonicalHome, evalErr := evalSymlinksOrAbs(homePath); evalErr == nil {
-		homePath = canonicalHome
-	}
 
-	owner := srcSession.Owner
-	if strings.TrimSpace(opts.Owner) != "" {
-		owner = strings.TrimSpace(opts.Owner)
-	}
-	labels := maps.Clone(srcSession.Labels)
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	for k, v := range opts.Labels {
-		labels[k] = v
-	}
-
-	now := time.Now()
-	project := projectRecord{
-		Key:        projectKey,
-		SourcePath: srcSession.SourcePath,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
-	newSession := sessionRecord{
-		ID:                   newID,
-		ProjectKey:           projectKey,
-		SourcePath:           srcSession.SourcePath,
-		Name:                 opts.Name,
-		RepoPath:             workspacePath,
-		HomePath:             homePath,
-		LogsPath:             logsPath,
-		ContainerProjectPath: srcSession.ContainerProjectPath,
-		ContainerHome:        containerHome,
-		ContainerName:        "work-" + newID,
-		Runtime:              rtName,
-		WorkspaceMode:        workspaceMode,
-		IsolationMode:        isolationMode,
-		AttachedRepos:        attached,
-		Image:                srcSession.Image,
-		Shell:                srcSession.Shell,
-		Branch:               branch,
-		BaseCommit:           baseCommit,
-		Owner:                owner,
-		Labels:               labels,
-		Profile:              srcSession.Profile,
-		Offline:              srcSession.Offline,
-		Status:               sessionStatusStarting,
-		CreatedAt:            now,
-		UpdatedAt:            now,
-	}
-	return newSession, project, sessionRoot, nil
+	newSession.RepoPath = workspacePath
+	newSession.AttachedRepos = attached
+	newSession.BaseCommit = baseCommit
+	newSession.UpdatedAt = time.Now()
+	return nil
 }
 
 func materializeForkedRepo(

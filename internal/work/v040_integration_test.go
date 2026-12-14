@@ -108,15 +108,8 @@ on_attach = ["echo attach-b"]
 		t.Fatalf("expected zero hook execs for untrusted repo-b, got %+v", rt.execSpecs)
 	}
 
-	// 4. Trusting repo-b allows runOnAttachHooks to execute cleanly.
-	out.Reset()
-	errOut.Reset()
-	cmd = app.buildRootCommand()
-	cmd.SetArgs([]string{"--config", configPath, "trust", repoB})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("work trust repoB failed: %v", err)
-	}
-
+	// 4. Verify failed attach rolled back repo-b cleanly, then trusting repo-b
+	// allows retrying `work attach` to attach repo-b and run its on_attach hook.
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +127,31 @@ on_attach = ["echo attach-b"]
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, r := range session.AttachedRepos {
+		if r.Name == "repo-b" {
+			t.Fatalf("expected failed attach to roll back repo-b, got %+v", session.AttachedRepos)
+		}
+	}
+
+	out.Reset()
+	errOut.Reset()
+	cmd = app.buildRootCommand()
+	cmd.SetArgs([]string{"--config", configPath, "trust", repoB})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("work trust repoB failed: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	cmd = app.buildRootCommand()
+	cmd.SetArgs([]string{"--config", configPath, "attach", "hook-trust-sess", "repo-b", "--no-deps"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("work attach repo-b after trust failed: %v\nstderr: %s", err, errOut.String())
+	}
+	session, err = store.resolveSession(context.Background(), "hook-trust-sess")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var attachedB []attachedRepo
 	for _, r := range session.AttachedRepos {
 		if r.Name == "repo-b" {
@@ -141,10 +159,7 @@ on_attach = ["echo attach-b"]
 		}
 	}
 	if len(attachedB) != 1 {
-		t.Fatalf("expected repo-b attached, got %+v", session.AttachedRepos)
-	}
-	if err := app.runOnAttachHooks(context.Background(), cfg, store, rt, session, attachedB); err != nil {
-		t.Fatalf("runOnAttachHooks after trust failed: %v", err)
+		t.Fatalf("expected repo-b attached after trusted retry, got %+v", session.AttachedRepos)
 	}
 	if len(rt.execSpecs) != 1 || rt.execSpecs[0].Command[2] != "echo attach-b" {
 		t.Fatalf("expected repo-b on_attach exec, got %+v", rt.execSpecs)

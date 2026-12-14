@@ -196,14 +196,12 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 
 	refspec := "refs/heads/" + sourceBranch + ":refs/heads/" + targetBranch
 	args := []string{
-		"-c", "core.hooksPath=/dev/null",
 		"-c", "fetch.fsckObjects=true",
-		"-C", repo.SourcePath,
 		"fetch", "--no-tags",
 		repo.WorktreePath,
 		refspec,
 	}
-	if _, stderr, err := runProcessCapture(ctx, "git", "", args...); err != nil {
+	if _, stderr, err := runGitCapture(ctx, repo.SourcePath, args...); err != nil {
 		if stderr != "" {
 			return fetchRepoResult{}, fmt.Errorf("fetch %s (%s): %w: %s", repo.Name, refspec, err, stderr)
 		}

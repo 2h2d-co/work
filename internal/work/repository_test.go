@@ -34,14 +34,11 @@ func TestSingleRepoLazyWorktreeAndCleanup(t *testing.T) {
 
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	cfg := testRepositoryConfig(stateRoot)
-	session, _, sessionRoot, err := materializeSessionWorkspace(
-		ctx, cfg, ProjectConfig{}, target,
+	session, sessionRoot := materializeTestSessionWorkspace(
+		t, cfg, ProjectConfig{}, target,
 		sessionCreateOptions{Name: "Fix Auth", CopyEnv: true},
-		runtimeDocker, "debian:13-slim", "/bin/bash",
+		"debian:13-slim",
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
 
 	if session.ContainerProjectPath != "/dev/source" {
@@ -118,14 +115,11 @@ func TestWholeWorkspaceLazyMaterializationAndAttach(t *testing.T) {
 
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	cfg := testRepositoryConfig(stateRoot)
-	session, _, sessionRoot, err := materializeSessionWorkspace(
-		ctx, cfg, ProjectConfig{}, target,
+	session, sessionRoot := materializeTestSessionWorkspace(
+		t, cfg, ProjectConfig{}, target,
 		sessionCreateOptions{Name: "lazy-ws"},
-		runtimeDocker, "debian:13-slim", "/bin/bash",
+		"debian:13-slim",
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
 
 	if session.ContainerProjectPath != "/dev/my-org" {
@@ -186,14 +180,11 @@ func TestWholeWorkspaceAutoAttachesSmallWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateRoot := filepath.Join(t.TempDir(), "state")
-	session, _, sessionRoot, err := materializeSessionWorkspace(
-		ctx, testRepositoryConfig(stateRoot), ProjectConfig{}, target,
+	session, sessionRoot := materializeTestSessionWorkspace(
+		t, testRepositoryConfig(stateRoot), ProjectConfig{}, target,
 		sessionCreateOptions{Name: "small"},
-		runtimeDocker, "debian:13-slim", "/bin/bash",
+		"debian:13-slim",
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer cleanupSessionArtifacts(ctx, session, sessionRoot)
 
 	if len(session.AttachedRepos) != 2 {
@@ -237,7 +228,7 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"})
+	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- Add `--preserve-attached` to `work snapshot restore` (forwarded over `--host`) to preserve repositories attached after a snapshot instead of refusing or overwriting them.
+- Add `--status-fd N` to `work exec` to write a structured JSON exit-status object distinguishing container command exits (`kind: "command"`) from `work` CLI or transport failures (`kind: "work_error"`).
+
+### Fixed
+
+- Layer in-container Mise with `MISE_SYSTEM_DATA_DIR=/mise` and a per-session writable `MISE_DATA_DIR` (`$HOME/.local/share/mise`), always mount a writable host cache root directly at `/cache` (`XDG_CACHE_HOME`) under `--read-only`, and override `commit.gpgsign=false` / `tag.gpgsign=false` when SSH agent forwarding is disabled or `SSH_AUTH_SOCK` is empty while preserving user identity and active SSH-agent signing.
+- Track non-repo whole-workspace control files against a baseline `control-files.json` SHA-256 manifest (preserved across `work fork`), surfacing `control_files_dirty` and `changed_control_files` in `work status` and `work diff` and blocking non-force `work rm` (exit `7`) when control files change.
+- Refuse `work snapshot restore` (exit `7`) when repositories were attached after the snapshot unless `--preserve-attached` or `--force` is passed.
+- Fail closed on Git inspection failures in `work status` (`status: "unknown"` with `inspection_error`) and `work rm` (exit `7` without `--force`), validate explicitly requested `--workspace`, `--profile`, `--isolation`, `--offline`, and `--runtime` flags on `work on --if-exists reuse` (exit `4` on mismatch), and make `work attach` and control-spool attach transactional by rolling back worktrees and session state on mount, dependency, or `on_attach` hook failure.
+- Fix an infinite loop in Pitchfork daemon name deduplication for colliding >63-byte labels, implement `appleRuntime.ImageID`, and persist effective `offline: true` when a profile enforces `network = "none"` (such as `review`).
+- Harden `work exec` leases and cancellation by trapping `SIGHUP`, rejecting `--lease` grants when tracked container PIDs remain alive, and attaching a stdin-EOF watchdog pipe for non-interactive `--kill-on-exit` commands.
+- Allocate unique per-exec Unix socket paths (`/run/work-ssh/agent-<8hex>.sock`) for Linux Docker SSH agent relays so concurrent `work exec` calls never clobber each other, enable SQLite WAL mode on writable state store connections, narrow `.sessions.lock` to fast SQLite reservation and final row deletion, and write watcher `.alive` markers so `/run/work/work-attach` fails fast when no host watcher is active.
+- Enable OpenSSH `ControlMaster=auto` / `ControlPersist=60s` multiplexing for `--host` dispatch under a private `0700` control directory, prevent duplicate JSON error envelopes on remote stderr failures, and run CI on both `macos-15` and `ubuntu-latest`.
+
+### Security
+
+- Harden host-side Git execution with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, static overrides disabling hooks, `fsmonitor`, `sshCommand`, `pager`, `editor`, `diff.external`, `attributesFile`, `alternateRefsCommand`, `credential.helper`, and `protocol.ext`, `--no-ext-diff --no-textconv` on diffs, and dynamic neutralization of repo-defined `filter.*`, `diff.*`, and `merge.*.driver` commands.
+- Replace denylists with strict allowlists when populating `~/.pi/agent` (copying `auth.json` onto a fresh inode without `auth.json.lock`) and `~/.claude` in disposable session homes, and bind-mount scoped Pi and Claude transcript directories for both the workspace root and every attached or discovered child repository.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

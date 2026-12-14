@@ -54,6 +54,20 @@ func sessionManifestFilePath(stateRoot string, session sessionRecord) string {
 	return filepath.Join(sessionManifestDir(stateRoot, session), sessionManifestFileName)
 }
 
+func effectiveSessionOffline(cfg *Config, session sessionRecord) bool {
+	if session.Offline {
+		return true
+	}
+	if strings.TrimSpace(session.Profile) == "" {
+		return false
+	}
+	profile, err := resolveProfile(cfg, session.Profile)
+	if err != nil {
+		return false
+	}
+	return profile.Network == networkNone
+}
+
 func buildSessionManifest(cfg *Config, session sessionRecord) sessionManifest {
 	containerHome := strings.TrimSpace(session.ContainerHome)
 	if containerHome == "" {
@@ -107,7 +121,7 @@ func buildSessionManifest(cfg *Config, session sessionRecord) sessionManifest {
 		WorkspaceMode:       session.WorkspaceMode,
 		IsolationMode:       effectiveSessionIsolationMode(session),
 		Profile:             strings.TrimSpace(session.Profile),
-		Offline:             session.Offline,
+		Offline:             effectiveSessionOffline(cfg, session),
 		CanonicalPath:       session.ContainerProjectPath,
 		ContainerHome:       containerHome,
 		Branch:              session.Branch,

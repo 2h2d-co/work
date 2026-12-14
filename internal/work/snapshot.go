@@ -165,8 +165,15 @@ func (a *App) newSnapshotSaveCommand() *cobra.Command {
 	return cmd
 }
 
+type snapshotRestoreOptions struct {
+	PreserveAttached bool
+	Force            bool
+}
+
 func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 	var host string
+	var preserveAttached bool
+	var force bool
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -184,6 +191,12 @@ func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 			if isRemoteHost(host) {
 				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
 				remoteArgs := []string{"snapshot", "restore", sessionRef, snapRef}
+				if preserveAttached {
+					remoteArgs = append(remoteArgs, "--preserve-attached")
+				}
+				if force {
+					remoteArgs = append(remoteArgs, "--force")
+				}
 				if jsonOutput {
 					remoteArgs = append(remoteArgs, "--json")
 					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
@@ -210,7 +223,10 @@ func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			manifest, updatedSession, err := restoreSessionSnapshot(cmd.Context(), store, stateRoot, session, snapRef)
+			manifest, updatedSession, err := restoreSessionSnapshot(cmd.Context(), store, stateRoot, session, snapRef, snapshotRestoreOptions{
+				PreserveAttached: preserveAttached,
+				Force:            force,
+			})
 			if err != nil {
 				return err
 			}
@@ -232,6 +248,8 @@ func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVar(&preserveAttached, "preserve-attached", false, "preserve repositories attached after the snapshot was saved")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "restore snapshot even when repositories were attached after the snapshot (preserving their subtrees)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
@@ -854,6 +872,7 @@ func restoreSessionSnapshot(
 	stateRoot string,
 	session sessionRecord,
 	snapRef string,
+	opts snapshotRestoreOptions,
 ) (snapshotManifest, sessionRecord, error) {
 	sessionDir := sessionDirForRecord(stateRoot, session)
 	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
@@ -895,6 +914,23 @@ func restoreSessionSnapshot(
 	}
 	if repoInfo.Mode()&os.ModeSymlink != 0 || !repoInfo.IsDir() {
 		return snapshotManifest{}, session, fmt.Errorf("session workspace %s is not a directory", session.RepoPath)
+	}
+
+	postSnapshotNames, preservePaths, err := detectPostSnapshotAttachedRepos(session, manifest)
+	if err != nil {
+		return snapshotManifest{}, session, err
+	}
+	if len(postSnapshotNames) > 0 && !opts.PreserveAttached && !opts.Force {
+		return snapshotManifest{}, session, newCLIError(
+			ExitPolicyRefused,
+			ErrCodePolicyRefused,
+			fmt.Sprintf(
+				"refusing to restore snapshot %q: repository %s attached after snapshot would be overwritten or removed; pass --preserve-attached (or --force) to keep post-snapshot attached repositories intact",
+				manifest.ID,
+				strings.Join(postSnapshotNames, ", "),
+			),
+			nil,
+		)
 	}
 
 	// Pre-validate every recorded repo before mutating Git refs or workspace files.
@@ -950,8 +986,8 @@ func restoreSessionSnapshot(
 
 	// Step 3: Sync tree/ into session.RepoPath in-place without ever removing or
 	// renaming session.RepoPath itself (preserving bind-mount root inode) and
-	// preserving all .git entries intact.
-	if err := syncTreeInPlace(treeSrc, session.RepoPath); err != nil {
+	// preserving all .git entries and post-snapshot attached repo subtrees intact.
+	if err := syncTreeInPlacePreserving(treeSrc, session.RepoPath, preservePaths); err != nil {
 		return snapshotManifest{}, session, fmt.Errorf("sync snapshot tree into %s: %w", session.RepoPath, err)
 	}
 
@@ -1131,14 +1167,72 @@ func cloneSnapshotTreeWalk(srcDir string, dstDir string) error {
 	return nil
 }
 
+func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotManifest) ([]string, map[string]struct{}, error) {
+	if len(session.AttachedRepos) == 0 {
+		return nil, nil, nil
+	}
+	canonicalRepoRoot, err := evalSymlinksOrAbs(session.RepoPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	manifestByName := make(map[string]struct{}, len(manifest.Repos))
+	manifestByRel := make(map[string]struct{}, len(manifest.Repos))
+	for _, r := range manifest.Repos {
+		if trimmed := strings.TrimSpace(r.Name); trimmed != "" {
+			manifestByName[trimmed] = struct{}{}
+		}
+		if trimmed := strings.TrimSpace(r.WorktreeRel); trimmed != "" {
+			manifestByRel[filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))] = struct{}{}
+		}
+	}
+
+	var postNames []string
+	preservePaths := make(map[string]struct{})
+	for _, repo := range session.AttachedRepos {
+		rel, relErr := resolveSnapshotWorktreeRel(canonicalRepoRoot, repo.WorktreePath)
+		if _, inManifest := manifestByName[repo.Name]; inManifest {
+			continue
+		}
+		if relErr == nil {
+			if _, inManifest := manifestByRel[rel]; inManifest {
+				continue
+			}
+		}
+		postNames = append(postNames, repo.Name)
+		if relErr == nil && rel != "" && rel != "." {
+			if dstPath, dstErr := resolveWorktreePathFromRel(session.RepoPath, rel); dstErr == nil {
+				preservePaths[filepath.Clean(dstPath)] = struct{}{}
+				continue
+			}
+		}
+		if strings.TrimSpace(repo.WorktreePath) != "" {
+			preservePaths[filepath.Clean(repo.WorktreePath)] = struct{}{}
+		}
+	}
+	sort.Strings(postNames)
+	return postNames, preservePaths, nil
+}
+
 // syncTreeInPlace synchronizes the contents of srcDir into existing directory
 // dstDir in-place without removing or renaming dstDir itself. All .git entries
 // (both worktree pointer files and .git directories) in dstDir are preserved.
 func syncTreeInPlace(srcDir string, dstDir string) error {
-	return syncDirInPlace(filepath.Clean(srcDir), filepath.Clean(dstDir))
+	return syncTreeInPlacePreserving(srcDir, dstDir, nil)
 }
 
-func syncDirInPlace(srcDir string, dstDir string) error {
+func syncTreeInPlacePreserving(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
+	return syncDirInPlace(filepath.Clean(srcDir), filepath.Clean(dstDir), preservePaths)
+}
+
+func isPreservedPath(path string, preservePaths map[string]struct{}) bool {
+	if len(preservePaths) == 0 {
+		return false
+	}
+	_, ok := preservePaths[filepath.Clean(path)]
+	return ok
+}
+
+func syncDirInPlace(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
 	srcEntries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return fmt.Errorf("read snapshot directory %s: %w", srcDir, err)
@@ -1163,7 +1257,7 @@ func syncDirInPlace(srcDir string, dstDir string) error {
 		}
 	}
 
-	// 1. Delete entries in dstDir that do not exist in srcDir (preserving .git).
+	// 1. Delete entries in dstDir that do not exist in srcDir (preserving .git and preserved repo subtrees).
 	dstEntries, err := os.ReadDir(dstDir)
 	if err != nil {
 		return fmt.Errorf("read destination directory %s: %w", dstDir, err)
@@ -1173,15 +1267,19 @@ func syncDirInPlace(srcDir string, dstDir string) error {
 		if name == ".git" {
 			continue
 		}
+		dstPath := filepath.Join(dstDir, name)
+		if isPreservedPath(dstPath, preservePaths) {
+			continue
+		}
 		if _, existsInSrc := srcByName[name]; existsInSrc {
 			continue
 		}
-		if _, rmErr := removePathPreservingGit(filepath.Join(dstDir, name)); rmErr != nil {
+		if _, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths); rmErr != nil {
 			return rmErr
 		}
 	}
 
-	// 2. Copy/clone entries from srcDir into dstDir (preserving .git).
+	// 2. Copy/clone entries from srcDir into dstDir (preserving .git and preserved repo subtrees).
 	for _, entry := range srcEntries {
 		name := entry.Name()
 		if name == ".git" {
@@ -1189,6 +1287,9 @@ func syncDirInPlace(srcDir string, dstDir string) error {
 		}
 		srcPath := filepath.Join(srcDir, name)
 		dstPath := filepath.Join(dstDir, name)
+		if isPreservedPath(dstPath, preservePaths) {
+			continue
+		}
 
 		srcItemInfo, lstatErr := os.Lstat(srcPath)
 		if lstatErr != nil {
@@ -1197,15 +1298,15 @@ func syncDirInPlace(srcDir string, dstDir string) error {
 
 		switch {
 		case srcItemInfo.Mode()&os.ModeSymlink != 0:
-			if err := syncSymlinkInPlace(srcPath, dstPath); err != nil {
+			if err := syncSymlinkInPlace(srcPath, dstPath, preservePaths); err != nil {
 				return err
 			}
 		case srcItemInfo.IsDir():
-			if err := syncSubdirInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm()); err != nil {
+			if err := syncSubdirInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm(), preservePaths); err != nil {
 				return err
 			}
 		case srcItemInfo.Mode().IsRegular():
-			if err := syncRegularFileInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm()); err != nil {
+			if err := syncRegularFileInPlace(srcPath, dstPath, srcItemInfo.Mode().Perm(), preservePaths); err != nil {
 				return err
 			}
 		}
@@ -1214,19 +1315,19 @@ func syncDirInPlace(srcDir string, dstDir string) error {
 	return nil
 }
 
-func syncSymlinkInPlace(srcPath string, dstPath string) error {
+func syncSymlinkInPlace(srcPath string, dstPath string, preservePaths map[string]struct{}) error {
 	target, err := os.Readlink(srcPath)
 	if err != nil {
 		return err
 	}
 	if existing, lstatErr := os.Lstat(dstPath); lstatErr == nil {
 		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removePathPreservingGit(dstPath)
+			kept, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths)
 			if rmErr != nil {
 				return rmErr
 			}
 			if kept {
-				return fmt.Errorf("cannot replace directory %s containing .git with symlink", dstPath)
+				return fmt.Errorf("cannot replace protected directory %s with symlink", dstPath)
 			}
 		} else if rmErr := os.Remove(dstPath); rmErr != nil {
 			return rmErr
@@ -1237,7 +1338,7 @@ func syncSymlinkInPlace(srcPath string, dstPath string) error {
 	return os.Symlink(target, dstPath)
 }
 
-func syncSubdirInPlace(srcPath string, dstPath string, mode os.FileMode) error {
+func syncSubdirInPlace(srcPath string, dstPath string, mode os.FileMode, preservePaths map[string]struct{}) error {
 	origMode := mode
 	if origMode == 0 {
 		origMode = 0o700
@@ -1261,7 +1362,7 @@ func syncSubdirInPlace(srcPath string, dstPath string, mode os.FileMode) error {
 		}
 	}
 
-	if err := syncDirInPlace(srcPath, dstPath); err != nil {
+	if err := syncDirInPlace(srcPath, dstPath, preservePaths); err != nil {
 		return err
 	}
 	if origMode != workMode {
@@ -1272,15 +1373,15 @@ func syncSubdirInPlace(srcPath string, dstPath string, mode os.FileMode) error {
 	return nil
 }
 
-func syncRegularFileInPlace(srcPath string, dstPath string, perm os.FileMode) error {
+func syncRegularFileInPlace(srcPath string, dstPath string, perm os.FileMode, preservePaths map[string]struct{}) error {
 	if existing, lstatErr := os.Lstat(dstPath); lstatErr == nil {
 		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removePathPreservingGit(dstPath)
+			kept, rmErr := removePathPreservingGitAndPaths(dstPath, preservePaths)
 			if rmErr != nil {
 				return rmErr
 			}
 			if kept {
-				return fmt.Errorf("cannot replace directory %s containing .git with regular file", dstPath)
+				return fmt.Errorf("cannot replace protected directory %s with regular file", dstPath)
 			}
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {
@@ -1289,10 +1390,11 @@ func syncRegularFileInPlace(srcPath string, dstPath string, perm os.FileMode) er
 	return cloneFileCoW(srcPath, dstPath, perm)
 }
 
-// removePathPreservingGit removes path recursively unless it is (or contains)
-// a .git entry. Returns kept=true if path was preserved because of .git.
-func removePathPreservingGit(path string) (bool, error) {
-	if filepath.Base(path) == ".git" {
+// removePathPreservingGitAndPaths removes path recursively unless it is (or
+// contains) a .git entry or a preserved subtree path. Returns kept=true if
+// path was preserved.
+func removePathPreservingGitAndPaths(path string, preservePaths map[string]struct{}) (bool, error) {
+	if filepath.Base(path) == ".git" || isPreservedPath(path, preservePaths) {
 		return true, nil
 	}
 	info, err := os.Lstat(path)
@@ -1320,7 +1422,7 @@ func removePathPreservingGit(path string) (bool, error) {
 	}
 	anyKept := false
 	for _, entry := range entries {
-		childKept, childErr := removePathPreservingGit(filepath.Join(path, entry.Name()))
+		childKept, childErr := removePathPreservingGitAndPaths(filepath.Join(path, entry.Name()), preservePaths)
 		if childErr != nil {
 			return false, childErr
 		}

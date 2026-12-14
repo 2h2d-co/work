@@ -17,8 +17,12 @@ env:
 
 jobs:
   test:
-    name: Test
-    runs-on: macos-15
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - name: Check out repository

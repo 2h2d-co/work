@@ -254,3 +254,28 @@ func acquireFileLock(lockPath string) (func(), error) {
 		_ = file.Close()
 	}, nil
 }
+
+// acquireFileLockNonBlocking attempts a non-blocking exclusive advisory flock
+// on lockPath. It returns (unlock, true, nil) when acquired, or (nil, false, nil)
+// when another holder currently owns the lock.
+func acquireFileLockNonBlocking(lockPath string) (func(), bool, error) {
+	cleaned := filepath.Clean(lockPath)
+	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
+		return nil, false, fmt.Errorf("create lock directory for %s: %w", cleaned, err)
+	}
+	file, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, fmt.Errorf("open lock file %s: %w", cleaned, err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lock %s: %w", cleaned, err)
+	}
+	return func() {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+	}, true, nil
+}

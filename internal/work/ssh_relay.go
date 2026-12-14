@@ -1,11 +1,14 @@
 package work
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,7 +18,6 @@ import (
 const (
 	containerSSHRelayDir  = "/run/work-ssh"
 	containerSSHRelaySock = "/run/work-ssh/agent.sock"
-	sshRelaySocketName    = "agent.sock"
 
 	defaultImageUID = 1000
 	defaultImageGID = 1000
@@ -138,15 +140,25 @@ func renderLinuxGroup(gid int) string {
 }
 
 type sshAgentRelay struct {
-	sockPath string
-	listener net.Listener
-	done     chan struct{}
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	sockPath          string
+	containerSockPath string
+	listener          net.Listener
+	done              chan struct{}
+	wg                sync.WaitGroup
+	stopOnce          sync.Once
 }
 
-// startSSHAgentRelay listens on <sessionRunDir>/agent.sock (0600) and
-// bidirectionally relays each accepted connection to hostAuthSock.
+func newSSHRelaySocketName() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate ssh relay socket name: %w", err)
+	}
+	return "agent-" + hex.EncodeToString(b[:]) + ".sock", nil
+}
+
+// startSSHAgentRelay listens on a unique <sessionRunDir>/agent-<8hex>.sock
+// socket (0600) and bidirectionally relays each accepted connection to
+// hostAuthSock so overlapping exec calls cannot unlink each other's sockets.
 func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRelay, error) {
 	runDir := strings.TrimSpace(sessionRunDir)
 	upstream := strings.TrimSpace(hostAuthSock)
@@ -164,10 +176,12 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 		return nil, fmt.Errorf("create ssh relay directory %s: %w", runDir, err)
 	}
 
-	sockPath := filepath.Join(runDir, sshRelaySocketName)
-	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("remove stale ssh relay socket %s: %w", sockPath, err)
+	sockName, err := newSSHRelaySocketName()
+	if err != nil {
+		return nil, err
 	}
+	sockPath := filepath.Join(runDir, sockName)
+	containerSockPath := path.Join(containerSSHRelayDir, sockName)
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -180,9 +194,10 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 	}
 
 	relay := &sshAgentRelay{
-		sockPath: sockPath,
-		listener: ln,
-		done:     make(chan struct{}),
+		sockPath:          sockPath,
+		containerSockPath: containerSockPath,
+		listener:          ln,
+		done:              make(chan struct{}),
 	}
 	relay.wg.Add(1)
 	go relay.acceptLoop(cleanUpstream)
@@ -252,7 +267,7 @@ func relayUnixConn(client net.Conn, upstream net.Conn, done <-chan struct{}) {
 	copyWG.Wait()
 }
 
-// Stop closes the relay listener, waits for active relays to terminate, and unlinks agent.sock.
+// Stop closes the relay listener, waits for active relays to terminate, and unlinks its unique relay socket.
 func (r *sshAgentRelay) Stop() error {
 	if r == nil {
 		return nil
@@ -285,28 +300,43 @@ func sessionSSHEnabled(cfg *Config, session sessionRecord) bool {
 	return resolveEffectiveSSH(cfg, projectCfg, profile)
 }
 
-func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session sessionRecord) func() {
+func appendSSHAuthSockEnv(env []string, relaySock string) []string {
+	if strings.TrimSpace(relaySock) == "" {
+		return env
+	}
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "SSH_AUTH_SOCK=") {
+			return env
+		}
+	}
+	out := make([]string, 0, len(env)+1)
+	out = append(out, env...)
+	out = append(out, "SSH_AUTH_SOCK="+relaySock)
+	return out
+}
+
+func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session sessionRecord) (string, func()) {
 	if runtime.GOOS != "linux" || rt == nil || rt.Name() != runtimeDocker {
-		return func() {}
+		return "", func() {}
 	}
 	hostAuthSock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK"))
 	if hostAuthSock == "" {
-		return func() {}
+		return "", func() {}
 	}
 	if !sessionSSHEnabled(cfg, session) {
-		return func() {}
+		return "", func() {}
 	}
 	stateRoot, err := cfg.StateRootPath()
 	if err != nil {
-		return func() {}
+		return "", func() {}
 	}
 	runDir := sessionSSHRelayDir(stateRoot, session)
 	relay, err := startSSHAgentRelay(runDir, hostAuthSock)
 	if err != nil {
 		a.verbosef("ssh agent relay unavailable for %s: %v", session.ID, err)
-		return func() {}
+		return "", func() {}
 	}
-	return func() {
+	return relay.containerSockPath, func() {
 		_ = relay.Stop()
 	}
 }

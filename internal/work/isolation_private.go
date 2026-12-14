@@ -221,7 +221,7 @@ func sanitizePrivateGitConfig(ctx context.Context, repoDir string, destGitDir st
 		return err
 	}
 	for _, key := range []string{"core.worktree", "core.hooksPath", "core.fsmonitor"} {
-		_, _, _ = runProcessCapture(ctx, "git", repoDir, gitArgsNoHooks("--git-dir", destGitDir, "config", "--local", "--unset-all", key)...)
+		_, _, _ = runGitCapture(ctx, repoDir, "--git-dir", destGitDir, "config", "--local", "--unset-all", key)
 	}
 	return nil
 }

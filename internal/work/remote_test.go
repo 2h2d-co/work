@@ -1,6 +1,7 @@
 package work
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -28,11 +29,18 @@ func TestValidateRemoteHostRejectsInjection(t *testing.T) {
 }
 
 func TestBuildSSHCommandArgs(t *testing.T) {
+	controlDir, err := ensureSSHControlDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 	args, err := buildSSHCommandArgs("eminent-cattle", true, []string{"on", "fix-foo", "--workspace", "/dev/2h2d-co", "--", "sh", "-c", "echo 'hi there'"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPersist=60s",
+		"-o", "ControlPath=" + filepath.Join(controlDir, "%C"),
 		"-t",
 		"--",
 		"eminent-cattle",

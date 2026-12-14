@@ -14,7 +14,9 @@ func main() {
 	executed, err := cmd.ExecuteC()
 	if err != nil {
 		jsonMode := work.CommandRequestedJSON(executed, os.Args[1:])
-		work.WriteCLIError(os.Stderr, err, jsonMode)
+		if !work.IsAlreadyReportedError(err) {
+			work.WriteCLIError(os.Stderr, err, jsonMode)
+		}
 		os.Exit(work.ExitCodeForError(err))
 	}
 }

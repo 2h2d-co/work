@@ -79,6 +79,35 @@ func (e CLIError) Unwrap() error {
 	return e.Err
 }
 
+// ReportedError wraps an error whose user-facing output (such as a remote
+// --json ErrorEnvelope already streamed to stderr) has already been written, so
+// top-level CLI error reporting preserves its exit code without duplicating it.
+type ReportedError struct {
+	Err error
+}
+
+// Error returns the wrapped error message.
+func (e ReportedError) Error() string {
+	if e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the wrapped error.
+func (e ReportedError) Unwrap() error {
+	return e.Err
+}
+
+// IsAlreadyReportedError reports whether err wraps a ReportedError.
+func IsAlreadyReportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var reported ReportedError
+	return errors.As(err, &reported)
+}
+
 // ErrorEnvelope is the structured JSON error object emitted to stderr when
 // --json was requested on a failing command.
 type ErrorEnvelope struct {
@@ -257,7 +286,7 @@ func WriteCLIError(w io.Writer, err error, jsonMode bool) int {
 		return ExitSuccess
 	}
 	exitCode := ExitCodeForError(err)
-	if w == nil {
+	if w == nil || IsAlreadyReportedError(err) {
 		return exitCode
 	}
 	if jsonMode {

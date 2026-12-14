@@ -48,6 +48,9 @@ type sessionCreateOptions struct {
 	Pitchfork          bool
 	Profile            string
 	Offline            bool
+	WorkspaceExplicit  bool
+	ProfileExplicit    bool
+	OfflineExplicit    bool
 }
 
 func detectWorkspaceTarget(ctx context.Context, targetDir string, forceWorkspaceRoot bool) (workspaceTarget, error) {
@@ -166,8 +169,7 @@ func resolveEffectiveSSH(cfg *Config, projectCfg ProjectConfig, profile resolved
 	return sshEnabled
 }
 
-func materializeSessionWorkspace(
-	ctx context.Context,
+func prepareSessionWorkspaceReservation(
 	cfg *Config,
 	projectCfg ProjectConfig,
 	target workspaceTarget,
@@ -204,14 +206,64 @@ func materializeSessionWorkspace(
 	if err != nil {
 		return sessionRecord{}, projectRecord{}, "", err
 	}
+	if canonicalHome, evalErr := evalSymlinksOrAbs(homePath); evalErr == nil {
+		homePath = canonicalHome
+	}
+
+	now := time.Now()
+	project := projectRecord{
+		Key:        target.Key,
+		SourcePath: target.SourcePath,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	session := sessionRecord{
+		ID:                   id,
+		ProjectKey:           target.Key,
+		SourcePath:           target.SourcePath,
+		Name:                 opts.Name,
+		RepoPath:             workspacePath,
+		HomePath:             homePath,
+		LogsPath:             logsPath,
+		ContainerProjectPath: containerProjectPath,
+		ContainerHome:        containerHome,
+		ContainerName:        "work-" + id,
+		Runtime:              rtName,
+		WorkspaceMode:        target.Mode,
+		IsolationMode:        isolationMode,
+		Image:                image,
+		Shell:                shell,
+		Branch:               branch,
+		BaseCommit:           strings.TrimSpace(opts.BaseRef),
+		Owner:                strings.TrimSpace(opts.Owner),
+		Labels:               maps.Clone(opts.Labels),
+		Profile:              strings.TrimSpace(opts.Profile),
+		Offline:              opts.Offline || profile.Network == networkNone,
+		Status:               sessionStatusStarting,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	return session, project, sessionRoot, nil
+}
+
+func populateSessionWorkspace(
+	ctx context.Context,
+	projectCfg ProjectConfig,
+	target workspaceTarget,
+	opts sessionCreateOptions,
+	session *sessionRecord,
+) error {
+	workspacePath := session.RepoPath
+	isolationMode := session.IsolationMode
+	branch := session.Branch
 
 	var attached []attachedRepo
-	cleanupWorktrees := func(cause error) (sessionRecord, projectRecord, string, error) {
+	cleanupWorktrees := func(cause error) error {
 		cleanupSession := sessionRecord{IsolationMode: isolationMode}
 		for _, repo := range attached {
 			_ = removeAttachedRepo(ctx, cleanupSession, repo)
 		}
-		return sessionRecord{}, projectRecord{}, "", removeSessionRootOnError(sessionRoot, cause)
+		return cause
 	}
 
 	switch target.Mode {
@@ -233,6 +285,9 @@ func materializeSessionWorkspace(
 			return cleanupWorktrees(err)
 		}
 		if err := copyIgnoredFiles(target.SourcePath, workspacePath, opts.CopyEnv, projectCfg.effectiveCopyIgnored()); err != nil {
+			return cleanupWorktrees(err)
+		}
+		if err := writeWorkspaceControlFilesManifest(filepath.Dir(workspacePath), workspacePath, nil); err != nil {
 			return cleanupWorktrees(err)
 		}
 		reposToAttach, err := selectInitialWorkspaceRepos(target.SourcePath, opts.Repos)
@@ -259,51 +314,15 @@ func materializeSessionWorkspace(
 	if len(attached) == 1 && attached[0].BaseCommit != "" {
 		baseCommit = attached[0].BaseCommit
 	}
-
-	canonicalWorkspace, err := evalSymlinksOrAbs(workspacePath)
-	if err == nil {
+	if canonicalWorkspace, err := evalSymlinksOrAbs(workspacePath); err == nil {
 		workspacePath = canonicalWorkspace
 	}
-	canonicalHome, err := evalSymlinksOrAbs(homePath)
-	if err == nil {
-		homePath = canonicalHome
-	}
 
-	now := time.Now()
-	project := projectRecord{
-		Key:        target.Key,
-		SourcePath: target.SourcePath,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
-	session := sessionRecord{
-		ID:                   id,
-		ProjectKey:           target.Key,
-		SourcePath:           target.SourcePath,
-		Name:                 opts.Name,
-		RepoPath:             workspacePath,
-		HomePath:             homePath,
-		LogsPath:             logsPath,
-		ContainerProjectPath: containerProjectPath,
-		ContainerHome:        containerHome,
-		ContainerName:        "work-" + id,
-		Runtime:              rtName,
-		WorkspaceMode:        target.Mode,
-		IsolationMode:        isolationMode,
-		AttachedRepos:        attached,
-		Image:                image,
-		Shell:                shell,
-		Branch:               branch,
-		BaseCommit:           baseCommit,
-		Owner:                strings.TrimSpace(opts.Owner),
-		Labels:               maps.Clone(opts.Labels),
-		Profile:              strings.TrimSpace(opts.Profile),
-		Offline:              opts.Offline,
-		Status:               sessionStatusStarting,
-		CreatedAt:            now,
-		UpdatedAt:            now,
-	}
-	return session, project, sessionRoot, nil
+	session.RepoPath = workspacePath
+	session.AttachedRepos = attached
+	session.BaseCommit = baseCommit
+	session.UpdatedAt = time.Now()
+	return nil
 }
 
 func selectInitialWorkspaceRepos(workspaceRoot string, requested []string) ([]string, error) {
@@ -564,26 +583,32 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 	return nil
 }
 
-var claudeExcludedEntries = map[string]struct{}{
-	"projects":        {},
-	"sessions":        {},
-	"daemon":          {},
-	"backups":         {},
-	"history.jsonl":   {},
-	"debug":           {},
-	"paste-cache":     {},
-	"file-history":    {},
-	"shell-snapshots": {},
-	"todos":           {},
-	"tasks":           {},
-	"statsig":         {},
-	"telemetry":       {},
-	"downloads":       {},
-	"ide":             {},
-	"jobs":            {},
-	"plans":           {},
-	"state":           {},
-	"cache":           {},
+var piAllowedEntries = []string{
+	"auth.json",
+	"settings.json",
+	"models.json",
+	"models-store.json",
+	"keybindings.json",
+	"mcp.json",
+	"APPEND_SYSTEM.md",
+	"SYSTEM.md",
+	"extensions",
+	"skills",
+	"prompts",
+	"themes",
+	"packages",
+}
+
+var claudeAllowedEntries = []string{
+	"settings.json",
+	"CLAUDE.md",
+	"CLAUDE.optimized.md",
+	"keybindings.json",
+	"skills",
+	"plugins",
+	"commands",
+	"agents",
+	".credentials.json",
 }
 
 var codexReadOnlyOverlays = []string{
@@ -641,6 +666,25 @@ func appendReadOnlyOverlays(mounts []mountSpec, hostDir string, containerDir str
 	return mounts
 }
 
+func collectTranscriptContainerPaths(containerProjectPath string, childRepoNames []string) []string {
+	root := path.Clean(strings.TrimSpace(containerProjectPath))
+	paths := []string{root}
+	seen := map[string]struct{}{root: {}}
+	for _, raw := range childRepoNames {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(raw)))
+		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+			continue
+		}
+		childPath := path.Join(root, cleaned)
+		if _, dup := seen[childPath]; dup {
+			continue
+		}
+		seen[childPath] = struct{}{}
+		paths = append(paths, childPath)
+	}
+	return paths
+}
+
 func prepareSessionHomeAndMounts(
 	tools ToolsConfig,
 	sessionHome string,
@@ -648,6 +692,7 @@ func prepareSessionHomeAndMounts(
 	containerProjectPath string,
 	hostHome string,
 	safeDirectories []string,
+	childRepoNames []string,
 ) ([]mountSpec, []gitConfigOverride, error) {
 	var mounts []mountSpec
 
@@ -659,46 +704,58 @@ func prepareSessionHomeAndMounts(
 		return mounts, gitOverrides, nil
 	}
 
-	// Pi agent: copy host ~/.pi/agent excluding sessions/ and notes-telemetry/,
-	// and persist the current canonical project's session dir writable on the host.
+	transcriptPaths := collectTranscriptContainerPaths(containerProjectPath, childRepoNames)
+
+	// Pi agent: copy only allowlisted config/extension entries (including auth.json
+	// on a fresh inode so proper-lockfile atomic renames never contend with host
+	// auth.json.lock) and bind-mount only scoped sessions/ and notes-telemetry/
+	// directories for the workspace root and child repositories.
 	if tools.PiEnabled() {
 		hostPiAgent := filepath.Join(hostHome, ".pi", "agent")
 		if info, err := os.Stat(hostPiAgent); err == nil && info.IsDir() {
 			destPiAgent := filepath.Join(sessionHome, ".pi", "agent")
-			if err := copyDirExcluding(hostPiAgent, destPiAgent, map[string]struct{}{
-				"sessions":        {},
-				"notes-telemetry": {},
-			}); err != nil {
+			if err := copyAllowedEntries(hostPiAgent, destPiAgent, piAllowedEntries); err != nil {
 				return nil, nil, fmt.Errorf("copy Pi agent config: %w", err)
 			}
-			piKey := projectKeyForPath(containerProjectPath)
-			hostSessionsDir := filepath.Join(hostPiAgent, "sessions", piKey)
-			if err := os.MkdirAll(hostSessionsDir, 0o700); err != nil {
-				return nil, nil, fmt.Errorf("create host Pi sessions dir: %w", err)
-			}
-			destSessionsDir := filepath.Join(destPiAgent, "sessions", piKey)
-			if err := os.MkdirAll(destSessionsDir, 0o700); err != nil {
-				return nil, nil, err
-			}
-			mounts = append(mounts, mountSpec{
-				Source: hostSessionsDir,
-				Target: path.Join(containerHome, ".pi", "agent", "sessions", piKey),
-			})
-
 			hostNotesRoot := filepath.Join(hostPiAgent, "notes-telemetry")
-			if notesInfo, err := os.Stat(hostNotesRoot); err == nil && notesInfo.IsDir() {
-				hostNotesDir := filepath.Join(hostNotesRoot, piKey)
-				if err := os.MkdirAll(hostNotesDir, 0o700); err != nil {
-					return nil, nil, fmt.Errorf("create host Pi notes-telemetry dir: %w", err)
+			notesInfo, notesErr := os.Stat(hostNotesRoot)
+			hasNotesRoot := notesErr == nil && notesInfo.IsDir()
+
+			seenPiKeys := make(map[string]struct{}, len(transcriptPaths))
+			for _, projectPath := range transcriptPaths {
+				piKey := projectKeyForPath(projectPath)
+				if _, dup := seenPiKeys[piKey]; dup {
+					continue
 				}
-				destNotesDir := filepath.Join(destPiAgent, "notes-telemetry", piKey)
-				if err := os.MkdirAll(destNotesDir, 0o700); err != nil {
+				seenPiKeys[piKey] = struct{}{}
+
+				hostSessionsDir := filepath.Join(hostPiAgent, "sessions", piKey)
+				if err := os.MkdirAll(hostSessionsDir, 0o700); err != nil {
+					return nil, nil, fmt.Errorf("create host Pi sessions dir: %w", err)
+				}
+				destSessionsDir := filepath.Join(destPiAgent, "sessions", piKey)
+				if err := os.MkdirAll(destSessionsDir, 0o700); err != nil {
 					return nil, nil, err
 				}
 				mounts = append(mounts, mountSpec{
-					Source: hostNotesDir,
-					Target: path.Join(containerHome, ".pi", "agent", "notes-telemetry", piKey),
+					Source: hostSessionsDir,
+					Target: path.Join(containerHome, ".pi", "agent", "sessions", piKey),
 				})
+
+				if hasNotesRoot {
+					hostNotesDir := filepath.Join(hostNotesRoot, piKey)
+					if err := os.MkdirAll(hostNotesDir, 0o700); err != nil {
+						return nil, nil, fmt.Errorf("create host Pi notes-telemetry dir: %w", err)
+					}
+					destNotesDir := filepath.Join(destPiAgent, "notes-telemetry", piKey)
+					if err := os.MkdirAll(destNotesDir, 0o700); err != nil {
+						return nil, nil, err
+					}
+					mounts = append(mounts, mountSpec{
+						Source: hostNotesDir,
+						Target: path.Join(containerHome, ".pi", "agent", "notes-telemetry", piKey),
+					})
+				}
 			}
 		}
 	}
@@ -776,29 +833,37 @@ func prepareSessionHomeAndMounts(
 		}
 	}
 
-	// Claude Code: copy host ~/.claude config (excluding sessions, history, and
-	// ephemeral state) and ~/.claude.json into the disposable session home, and
-	// bind-mount ONLY the canonical project's ~/.claude/projects/<key> writable.
+	// Claude Code: copy only allowlisted ~/.claude config entries and ~/.claude.json
+	// into the disposable session home, and bind-mount ONLY the scoped project
+	// transcript dirs (~/.claude/projects/<key>) writable.
 	if tools.ClaudeEnabled() {
 		hostClaudeDir := filepath.Join(hostHome, ".claude")
 		if info, err := os.Stat(hostClaudeDir); err == nil && info.IsDir() {
 			destClaudeDir := filepath.Join(sessionHome, ".claude")
-			if err := copyDirExcluding(hostClaudeDir, destClaudeDir, claudeExcludedEntries); err != nil {
+			if err := copyAllowedEntries(hostClaudeDir, destClaudeDir, claudeAllowedEntries); err != nil {
 				return nil, nil, fmt.Errorf("copy Claude Code config: %w", err)
 			}
-			claudeKey := claudeProjectKeyForPath(containerProjectPath)
-			hostProjectDir := filepath.Join(hostClaudeDir, "projects", claudeKey)
-			if err := os.MkdirAll(hostProjectDir, 0o700); err != nil {
-				return nil, nil, fmt.Errorf("create host Claude project dir: %w", err)
+			seenClaudeKeys := make(map[string]struct{}, len(transcriptPaths))
+			for _, projectPath := range transcriptPaths {
+				claudeKey := claudeProjectKeyForPath(projectPath)
+				if _, dup := seenClaudeKeys[claudeKey]; dup {
+					continue
+				}
+				seenClaudeKeys[claudeKey] = struct{}{}
+
+				hostProjectDir := filepath.Join(hostClaudeDir, "projects", claudeKey)
+				if err := os.MkdirAll(hostProjectDir, 0o700); err != nil {
+					return nil, nil, fmt.Errorf("create host Claude project dir: %w", err)
+				}
+				destProjectDir := filepath.Join(destClaudeDir, "projects", claudeKey)
+				if err := os.MkdirAll(destProjectDir, 0o700); err != nil {
+					return nil, nil, err
+				}
+				mounts = append(mounts, mountSpec{
+					Source: hostProjectDir,
+					Target: path.Join(containerHome, ".claude", "projects", claudeKey),
+				})
 			}
-			destProjectDir := filepath.Join(destClaudeDir, "projects", claudeKey)
-			if err := os.MkdirAll(destProjectDir, 0o700); err != nil {
-				return nil, nil, err
-			}
-			mounts = append(mounts, mountSpec{
-				Source: hostProjectDir,
-				Target: path.Join(containerHome, ".claude", "projects", claudeKey),
-			})
 		}
 		hostClaudeJSON := filepath.Join(hostHome, ".claude.json")
 		if info, err := os.Stat(hostClaudeJSON); err == nil && info.Mode().IsRegular() {
@@ -873,9 +938,27 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 		"XDG_CACHE_HOME=" + containerCacheMountPoint,
 		"UV_LINK_MODE=copy",
 	}
+	envKeys := map[string]struct{}{
+		"XDG_CACHE_HOME": {},
+		"UV_LINK_MODE":   {},
+	}
+	addEnv := func(key string, val string) {
+		if key == "" {
+			return
+		}
+		if _, exists := envKeys[key]; exists {
+			return
+		}
+		envKeys[key] = struct{}{}
+		env = append(env, key+"="+val)
+	}
 
 	if strings.TrimSpace(cacheRootOverride) != "" {
 		root := filepath.Clean(strings.TrimSpace(cacheRootOverride))
+		if err := os.MkdirAll(root, 0o750); err != nil {
+			return mounts, env
+		}
+		mounts = append(mounts, mountSpec{Source: root, Target: containerCacheMountPoint})
 		entries := []struct {
 			sub    string
 			target string
@@ -893,20 +976,25 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 			if err := os.MkdirAll(src, 0o750); err != nil {
 				continue
 			}
-			mounts = append(mounts, mountSpec{Source: src, Target: e.target})
-			env = append(env, e.envKey+"="+e.target)
+			addEnv(e.envKey, e.target)
 		}
 		return mounts, env
 	}
 
-	// Provision a container-safe Go build cache under stateRoot so repeated `go test` / `go build`
-	// runs across sessions reuse compiled packages without sharing macOS host build artifacts.
+	// Provision a writable container cache root under stateRoot so $XDG_CACHE_HOME (/cache),
+	// Mise downloads, and Linux Go build caches stay writable under --read-only even without cache_root.
+	var stateCacheRoot string
 	if strings.TrimSpace(stateRoot) != "" {
-		goBuildDir := filepath.Join(filepath.Clean(stateRoot), "cache", "go-build")
-		if err := os.MkdirAll(goBuildDir, 0o750); err == nil {
-			goBuildTarget := path.Join(containerCacheMountPoint, "go", "build")
-			mounts = append(mounts, mountSpec{Source: goBuildDir, Target: goBuildTarget})
-			env = append(env, "GOCACHE="+goBuildTarget)
+		candidateRoot := filepath.Join(filepath.Clean(stateRoot), "cache")
+		if err := os.MkdirAll(candidateRoot, 0o750); err == nil {
+			stateCacheRoot = candidateRoot
+			mounts = append(mounts, mountSpec{Source: stateCacheRoot, Target: containerCacheMountPoint})
+			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "mise"), 0o750); err == nil {
+				addEnv("MISE_CACHE_DIR", path.Join(containerCacheMountPoint, "mise"))
+			}
+			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "go", "build"), 0o750); err == nil {
+				addEnv("GOCACHE", path.Join(containerCacheMountPoint, "go", "build"))
+			}
 		}
 	}
 
@@ -914,7 +1002,8 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 		return mounts, env
 	}
 
-	addDirMount := func(candidates []string, target string, envKey string) {
+	addDirMount := func(candidates []string, relSubpath string, envKey string) {
+		target := path.Join(containerCacheMountPoint, relSubpath)
 		for _, candidate := range candidates {
 			if strings.TrimSpace(candidate) == "" {
 				continue
@@ -925,13 +1014,14 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 			}
 			info, err := os.Stat(cleaned)
 			if err == nil && info.IsDir() {
+				if stateCacheRoot != "" {
+					_ = os.MkdirAll(filepath.Join(stateCacheRoot, filepath.FromSlash(relSubpath)), 0o750)
+				}
 				mounts = append(mounts, mountSpec{
 					Source: cleaned,
 					Target: target,
 				})
-				if envKey != "" {
-					env = append(env, envKey+"="+target)
-				}
+				addEnv(envKey, target)
 				return
 			}
 		}
@@ -958,11 +1048,11 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 	npmCandidates := []string{filepath.Join(hostHome, ".npm")}
 	goModCandidates := []string{filepath.Join(hostHome, "go", "pkg", "mod")}
 
-	addDirMount(miseCacheCandidates, path.Join(containerCacheMountPoint, "mise"), "MISE_CACHE_DIR")
-	addDirMount(pnpmCandidates, path.Join(containerCacheMountPoint, "pnpm", "store"), "PNPM_STORE_DIR")
-	addDirMount(uvCandidates, path.Join(containerCacheMountPoint, "uv"), "UV_CACHE_DIR")
-	addDirMount(npmCandidates, path.Join(containerCacheMountPoint, "npm"), "NPM_CONFIG_CACHE")
-	addDirMount(goModCandidates, path.Join(containerCacheMountPoint, "go", "pkg", "mod"), "GOMODCACHE")
+	addDirMount(miseCacheCandidates, "mise", "MISE_CACHE_DIR")
+	addDirMount(pnpmCandidates, "pnpm/store", "PNPM_STORE_DIR")
+	addDirMount(uvCandidates, "uv", "UV_CACHE_DIR")
+	addDirMount(npmCandidates, "npm", "NPM_CONFIG_CACHE")
+	addDirMount(goModCandidates, "go/pkg/mod", "GOMODCACHE")
 
 	return mounts, env
 }
@@ -1026,6 +1116,37 @@ func collectWorkspaceGitDirs(ctx context.Context, session sessionRecord, rtName 
 	}
 	sort.Strings(safeDirs)
 	return gitDirs, safeDirs
+}
+
+func collectSessionChildRepoNames(session sessionRecord, rtName string) []string {
+	if session.WorkspaceMode != workspaceModeWorkspace {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(session.AttachedRepos))
+	var names []string
+	add := func(raw string) {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(raw)))
+		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+			return
+		}
+		if _, dup := seen[cleaned]; dup {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		names = append(names, cleaned)
+	}
+	for _, repo := range session.AttachedRepos {
+		add(repo.Name)
+	}
+	if rtName == runtimeDocker && strings.TrimSpace(session.SourcePath) != "" {
+		if discovered, err := discoverChildGitRepos(session.SourcePath); err == nil {
+			for _, relRepo := range discovered {
+				add(relRepo)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func buildContainerStartSpec(
@@ -1109,6 +1230,7 @@ func buildContainerStartSpec(
 		}
 	}
 
+	childRepoNames := collectSessionChildRepoNames(session, rtName)
 	homeMounts, gitOverrides, err := prepareSessionHomeAndMounts(
 		profile.Tools,
 		session.HomePath,
@@ -1116,6 +1238,7 @@ func buildContainerStartSpec(
 		session.ContainerProjectPath,
 		hostHome,
 		safeDirs,
+		childRepoNames,
 	)
 	if err != nil {
 		return containerStartSpec{}, err
@@ -1189,11 +1312,17 @@ func buildContainerStartSpec(
 		return containerStartSpec{}, err
 	}
 
+	hasActiveSSHAgent := sshEnabled && strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")) != ""
+	gitOverrides = appendUnsignedCommitOverrides(gitOverrides, hasActiveSSHAgent)
+
+	sessionMiseDataDir := path.Join(containerHome, ".local", "share", "mise")
 	env := []string{
 		"HOME=" + containerHome,
-		"MISE_DATA_DIR=" + containerMiseDataDir,
+		"MISE_SYSTEM_DATA_DIR=" + containerMiseDataDir,
+		"MISE_DATA_DIR=" + sessionMiseDataDir,
 		"MISE_STATE_DIR=" + path.Join(containerHome, ".local", "state", "mise"),
 		"MISE_TRUSTED_CONFIG_PATHS=" + canonicalRoot + ":" + containerHome + ":" + containerMiseDataDir,
+		"PATH=" + path.Join(sessionMiseDataDir, "shims") + ":" + path.Join(containerMiseDataDir, "shims") + ":/usr/local/bin:/usr/bin:/bin",
 		"WORK_SESSION_ID=" + session.ID,
 		"WORK_SESSION_NAME=" + session.Name,
 	}
@@ -1254,6 +1383,38 @@ func buildContainerStartSpec(
 		Env:          env,
 		Command:      []string{"sleep", "infinity"},
 	}, nil
+}
+
+func copyAllowedEntries(srcDir string, dstDir string, allowed []string) error {
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range allowed {
+		srcPath := filepath.Join(srcDir, name)
+		info, err := os.Lstat(srcPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		dstPath := filepath.Join(dstDir, name)
+		if info.IsDir() {
+			if err := copyDirExcluding(srcPath, dstPath, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		if info.Mode().IsRegular() {
+			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func copyDirExcluding(srcDir string, dstDir string, excludeTop map[string]struct{}) error {

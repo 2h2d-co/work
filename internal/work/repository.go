@@ -34,15 +34,171 @@ var skippedWorkspaceDirs = map[string]struct{}{
 	".DS_Store":    {},
 }
 
+var safeGitStaticOverrides = []gitConfigOverride{
+	{Key: "core.hooksPath", Value: "/dev/null"},
+	{Key: "core.fsmonitor", Value: "false"},
+	{Key: "core.sshCommand", Value: "false"},
+	{Key: "core.pager", Value: "cat"},
+	{Key: "core.editor", Value: "false"},
+	{Key: "diff.external", Value: "false"},
+	{Key: "core.attributesFile", Value: "/dev/null"},
+	{Key: "core.alternateRefsCommand", Value: ""},
+	{Key: "credential.helper", Value: ""},
+	{Key: "protocol.ext.allow", Value: "never"},
+}
+
 func gitArgsNoHooks(args ...string) []string {
-	out := make([]string, 0, len(args)+2)
-	out = append(out, "-c", "core.hooksPath=/dev/null")
+	out := make([]string, 0, len(args)+len(safeGitStaticOverrides)*2)
+	for _, ov := range safeGitStaticOverrides {
+		out = append(out, "-c", ov.Key+"="+ov.Value)
+	}
 	out = append(out, args...)
 	return out
 }
 
+func safeGitEnv() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+4+1+len(safeGitStaticOverrides)*2)
+	for _, kv := range base {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch {
+		case key == "GIT_CONFIG_NOSYSTEM",
+			key == "GIT_CONFIG_GLOBAL",
+			key == "GIT_CONFIG_SYSTEM",
+			key == "GIT_ATTR_NOSYSTEM",
+			key == "GIT_CONFIG_PARAMETERS",
+			key == "GIT_CONFIG_COUNT",
+			key == "GIT_EXTERNAL_DIFF",
+			key == "GIT_PAGER",
+			key == "GIT_SSH",
+			key == "GIT_SSH_COMMAND",
+			key == "GIT_EDITOR",
+			key == "GIT_SEQUENCE_EDITOR",
+			key == "GIT_TERMINAL_PROMPT",
+			strings.HasPrefix(key, "GIT_CONFIG_KEY_"),
+			strings.HasPrefix(key, "GIT_CONFIG_VALUE_"):
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	env = append(env, formatGitConfigEnv(safeGitStaticOverrides)...)
+	return env
+}
+
+func gitSubcommandIndex(args []string) (int, string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-c", arg == "-C", arg == "--git-dir", arg == "--work-tree", arg == "--namespace", arg == "--super-prefix":
+			i++
+		case strings.HasPrefix(arg, "-"):
+			continue
+		default:
+			return i, arg
+		}
+	}
+	return -1, ""
+}
+
+// repoUnsafeConfigOverrides inspects a repository's effective local config keys
+// (following [include]/[includeIf]) and returns -c overrides that neutralize any
+// attacker-controlled filter, diff driver, or merge driver commands.
+func repoUnsafeConfigOverrides(ctx context.Context, dir string) []string {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	var stdout bytes.Buffer
+	err := runProcess(ctx, "git", gitArgsNoHooks("config", "--includes", "--list", "--name-only"), processOptions{
+		Dir:    dir,
+		Env:    safeGitEnv(),
+		Stdout: &stdout,
+	})
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var keys []string
+	for _, raw := range strings.Split(stdout.String(), "\n") {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var overrides []string
+	for _, key := range keys {
+		lower := strings.ToLower(key)
+		switch {
+		case strings.HasPrefix(lower, "filter."):
+			switch {
+			case strings.HasSuffix(lower, ".clean"),
+				strings.HasSuffix(lower, ".smudge"),
+				strings.HasSuffix(lower, ".process"):
+				overrides = append(overrides, "-c", key+"=")
+			case strings.HasSuffix(lower, ".required"):
+				overrides = append(overrides, "-c", key+"=false")
+			}
+		case strings.HasPrefix(lower, "diff."):
+			if strings.HasSuffix(lower, ".command") || strings.HasSuffix(lower, ".textconv") {
+				overrides = append(overrides, "-c", key+"=false")
+			}
+		case strings.HasPrefix(lower, "merge.") && strings.HasSuffix(lower, ".driver"):
+			overrides = append(overrides, "-c", key+"=false")
+		}
+	}
+	return overrides
+}
+
+func safeGitArgs(ctx context.Context, dir string, args ...string) []string {
+	subIdx, sub := gitSubcommandIndex(args)
+	var extra []string
+	if dir != "" && sub != "config" && sub != "init" {
+		extra = repoUnsafeConfigOverrides(ctx, dir)
+	}
+	out := make([]string, 0, len(safeGitStaticOverrides)*2+len(extra)+len(args)+2)
+	for _, ov := range safeGitStaticOverrides {
+		out = append(out, "-c", ov.Key+"="+ov.Value)
+	}
+	out = append(out, extra...)
+	if sub == "diff" && subIdx >= 0 {
+		out = append(out, args[:subIdx+1]...)
+		out = append(out, "--no-ext-diff", "--no-textconv")
+		out = append(out, args[subIdx+1:]...)
+		return out
+	}
+	out = append(out, args...)
+	return out
+}
+
+func runGitCapture(ctx context.Context, dir string, args ...string) (string, string, error) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	err := runProcess(ctx, "git", safeGitArgs(ctx, dir, args...), processOptions{
+		Dir:    dir,
+		Env:    safeGitEnv(),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), err
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "git", dir, gitArgsNoHooks(args...)...)
+	stdout, stderr, err := runGitCapture(ctx, dir, args...)
 	if err != nil {
 		if stderr != "" {
 			return "", fmt.Errorf("git command failed: %w: %s", err, stderr)
@@ -52,13 +208,15 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return stdout, nil
 }
 
-// runGitRaw executes git with host hooks disabled and returns stdout untouched
-// (preserving leading whitespace and NUL bytes needed by porcelain/diff parsers).
+// runGitRaw executes git with host hooks and untrusted repo execution disabled
+// and returns stdout untouched (preserving leading whitespace and NUL bytes
+// needed by porcelain/diff parsers).
 func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	err := runProcess(ctx, "git", gitArgsNoHooks(args...), processOptions{
+	err := runProcess(ctx, "git", safeGitArgs(ctx, dir, args...), processOptions{
 		Dir:    dir,
+		Env:    safeGitEnv(),
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -73,7 +231,7 @@ func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) 
 }
 
 func gitTopLevel(ctx context.Context, dir string) (string, bool, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "git", dir, gitArgsNoHooks("rev-parse", "--show-toplevel")...)
+	stdout, stderr, err := runGitCapture(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		lower := strings.ToLower(stderr)
 		if strings.Contains(lower, "not a git repository") {
@@ -101,7 +259,7 @@ func gitCommonDir(ctx context.Context, repoPath string) (string, error) {
 }
 
 func gitBranchExists(ctx context.Context, repoPath string, branch string) bool {
-	_, _, err := runProcessCapture(ctx, "git", repoPath, gitArgsNoHooks("show-ref", "--verify", "--quiet", "refs/heads/"+branch)...)
+	_, _, err := runGitCapture(ctx, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	return err == nil
 }
 
@@ -189,18 +347,26 @@ func removeLinkedWorktree(ctx context.Context, sourceRepo string, worktreePath s
 	return errors.Join(err, removeErr, pruneErr)
 }
 
+const (
+	repoStatusClean   = "clean"
+	repoStatusDirty   = "dirty"
+	repoStatusUnknown = "unknown"
+)
+
 type repoGitStatus struct {
-	Name         string   `json:"name"`
-	Branch       string   `json:"branch"`
-	BaseCommit   string   `json:"base_commit,omitempty"`
-	HeadCommit   string   `json:"head_commit,omitempty"`
-	Dirty        bool     `json:"dirty"`
-	Staged       int      `json:"staged"`
-	Unstaged     int      `json:"unstaged"`
-	Untracked    int      `json:"untracked"`
-	Ahead        int      `json:"ahead"`
-	Behind       int      `json:"behind"`
-	ChangedFiles []string `json:"changed_files"`
+	Name            string   `json:"name"`
+	Branch          string   `json:"branch"`
+	BaseCommit      string   `json:"base_commit,omitempty"`
+	HeadCommit      string   `json:"head_commit,omitempty"`
+	Status          string   `json:"status"`
+	Dirty           bool     `json:"dirty"`
+	Staged          int      `json:"staged"`
+	Unstaged        int      `json:"unstaged"`
+	Untracked       int      `json:"untracked"`
+	Ahead           int      `json:"ahead"`
+	Behind          int      `json:"behind"`
+	ChangedFiles    []string `json:"changed_files"`
+	InspectionError string   `json:"inspection_error,omitempty"`
 }
 
 func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase string) (repoGitStatus, error) {
@@ -208,12 +374,14 @@ func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase s
 		Name:         repo.Name,
 		Branch:       repo.Branch,
 		BaseCommit:   repo.BaseCommit,
+		Status:       repoStatusUnknown,
 		ChangedFiles: []string{},
 	}
 	if status.BaseCommit == "" {
 		status.BaseCommit = fallbackBase
 	}
 	if _, err := os.Stat(repo.WorktreePath); err != nil {
+		status.InspectionError = err.Error()
 		return status, err
 	}
 
@@ -226,6 +394,7 @@ func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase s
 
 	porcelain, err := runGitRaw(ctx, repo.WorktreePath, "status", "--porcelain=v1", "-z")
 	if err != nil {
+		status.InspectionError = err.Error()
 		return status, err
 	}
 	staged, unstaged, untracked, changed := parsePorcelainZ(porcelain)
@@ -233,6 +402,11 @@ func inspectRepoGitStatus(ctx context.Context, repo attachedRepo, fallbackBase s
 	status.Unstaged = unstaged
 	status.Untracked = untracked
 	status.Dirty = staged > 0 || unstaged > 0 || untracked > 0
+	if status.Dirty {
+		status.Status = repoStatusDirty
+	} else {
+		status.Status = repoStatusClean
+	}
 	status.ChangedFiles = changed
 
 	// Compute ahead/behind relative to upstream if configured, else relative to base commit.
@@ -318,10 +492,11 @@ func gitAheadBehind(ctx context.Context, repoPath string, ref string) (behind in
 }
 
 type repoDiffOutput struct {
-	Branch     string `json:"branch"`
-	BaseCommit string `json:"base_commit,omitempty"`
-	Diff       string `json:"diff,omitempty"`
-	Stat       string `json:"stat,omitempty"`
+	Branch              string   `json:"branch"`
+	BaseCommit          string   `json:"base_commit,omitempty"`
+	Diff                string   `json:"diff,omitempty"`
+	Stat                string   `json:"stat,omitempty"`
+	ChangedControlFiles []string `json:"changed_control_files,omitempty"`
 }
 
 func computeRepoGitDiff(ctx context.Context, repo attachedRepo, fallbackBase string, statOnly bool) (repoDiffOutput, error) {
@@ -340,14 +515,14 @@ func computeRepoGitDiff(ctx context.Context, repo attachedRepo, fallbackBase str
 		diffBase = "HEAD"
 	}
 
-	statOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", "--stat", diffBase)
+	statOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", "--no-ext-diff", "--no-textconv", "--stat", diffBase)
 	if err != nil {
 		return out, fmt.Errorf("git diff --stat for %s: %w", repo.Name, err)
 	}
 	out.Stat = statOut
 
 	if !statOnly {
-		diffOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", diffBase)
+		diffOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", "--no-ext-diff", "--no-textconv", diffBase)
 		if err != nil {
 			return out, fmt.Errorf("git diff for %s: %w", repo.Name, err)
 		}

@@ -428,10 +428,7 @@ func TestSecurityP0Hardenings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		session, _, sessionRoot, err := materializeSessionWorkspace(ctx, cfg, projectCfg, target, sessionCreateOptions{Name: "sec"}, runtimeDocker, defaultBuiltImage, "/bin/bash")
-		if err != nil {
-			t.Fatal(err)
-		}
+		session, sessionRoot := materializeTestSessionWorkspace(t, cfg, projectCfg, target, sessionCreateOptions{Name: "sec"}, defaultBuiltImage)
 		defer cleanupSessionArtifacts(ctx, session, sessionRoot)
 
 		spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, session, t.TempDir())

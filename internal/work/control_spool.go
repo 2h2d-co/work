@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,6 +20,7 @@ const (
 	controlDirName                   = "control"
 	controlRequestsDirName           = "requests"
 	controlResponsesDirName          = "responses"
+	controlWatchersDirName           = "watchers"
 	containerControlMountDir         = "/run/work-control"
 	controlDirEnvName                = "WORK_CONTROL_DIR"
 	controlAttachHelperFileName      = "work-attach"
@@ -62,11 +64,22 @@ esac
 control_dir="${WORK_CONTROL_DIR:-/run/work-control}"
 req_dir="${control_dir}/requests"
 resp_dir="${control_dir}/responses"
+watchers_dir="${control_dir}/watchers"
 
 if [ ! -d "$req_dir" ] || [ ! -d "$resp_dir" ]; then
 	printf 'work-attach: control spool unavailable at %s (requires a writable whole-workspace session)\n' "$control_dir" >&2
 	exit 1
 fi
+
+has_active_watcher() {
+	[ -d "$watchers_dir" ] || return 1
+	for f in "$watchers_dir"/*.alive; do
+		if [ -f "$f" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
 
 repos_json=""
 for repo in "$@"; do
@@ -87,6 +100,25 @@ for repo in "$@"; do
 	fi
 	repos_json="${repos_json}\"${repo}\""
 done
+
+if ! has_active_watcher; then
+	grace_ticks=0
+	while [ "$grace_ticks" -lt 10 ]; do
+		if sleep 0.1 2>/dev/null; then
+			grace_ticks=$((grace_ticks + 1))
+		else
+			sleep 1
+			grace_ticks=10
+		fi
+		if has_active_watcher; then
+			break
+		fi
+	done
+	if ! has_active_watcher; then
+		printf 'work-attach: no active host watcher connected to this session\n' >&2
+		exit 1
+	fi
+fi
 
 timeout_sec="${WORK_ATTACH_TIMEOUT:-60}"
 case "$timeout_sec" in
@@ -196,7 +228,11 @@ func sessionControlResponsesDir(stateRoot string, session sessionRecord) string 
 	return filepath.Join(sessionControlDir(stateRoot, session), controlResponsesDirName)
 }
 
-// prepareSessionControlDir creates <sessionDir>/control/{requests,responses}
+func sessionControlWatchersDir(stateRoot string, session sessionRecord) string {
+	return filepath.Join(sessionControlDir(stateRoot, session), controlWatchersDirName)
+}
+
+// prepareSessionControlDir creates <sessionDir>/control/{requests,responses,watchers}
 // with host-private 0700 permissions (writable by the container UID under Linux
 // Docker --user uid:gid and macOS VirtioFS UID mapping) and returns the
 // canonical control directory path for bind mounting at /run/work-control.
@@ -211,6 +247,7 @@ func prepareSessionControlDir(stateRoot string, session sessionRecord) (string, 
 	controlDir := sessionControlDir(stateRoot, session)
 	requestsDir := sessionControlRequestsDir(stateRoot, session)
 	responsesDir := sessionControlResponsesDir(stateRoot, session)
+	watchersDir := sessionControlWatchersDir(stateRoot, session)
 
 	for _, item := range []struct {
 		dir   string
@@ -219,6 +256,7 @@ func prepareSessionControlDir(stateRoot string, session sessionRecord) (string, 
 		{dir: controlDir, label: "session control directory"},
 		{dir: requestsDir, label: "session control requests directory"},
 		{dir: responsesDir, label: "session control responses directory"},
+		{dir: watchersDir, label: "session control watchers directory"},
 	} {
 		if err := os.MkdirAll(item.dir, 0o700); err != nil {
 			return "", fmt.Errorf("create %s %s: %w", item.label, item.dir, err)
@@ -266,19 +304,21 @@ func isValidControlRequestID(id string) bool {
 }
 
 type controlSpoolWatcher struct {
-	app          *App
-	cfg          *Config
-	store        *stateStore
-	rt           containerRuntime
-	session      sessionRecord
-	stateRoot    string
-	controlDir   string
-	requestsDir  string
-	responsesDir string
-	pollInterval time.Duration
-	cancel       context.CancelFunc
-	done         chan struct{}
-	stopOnce     sync.Once
+	app               *App
+	cfg               *Config
+	store             *stateStore
+	rt                containerRuntime
+	session           sessionRecord
+	stateRoot         string
+	controlDir        string
+	requestsDir       string
+	responsesDir      string
+	watchersDir       string
+	watcherMarkerPath string
+	pollInterval      time.Duration
+	cancel            context.CancelFunc
+	done              chan struct{}
+	stopOnce          sync.Once
 }
 
 // startControlSpoolWatcher launches a daemonless host-side goroutine polling
@@ -310,6 +350,20 @@ func startControlSpoolWatcher(
 		return nil, err
 	}
 
+	watchersDir := filepath.Join(controlDir, controlWatchersDirName)
+	if err := ensureControlSubdirSafe(controlDir, watchersDir, controlWatchersDirName); err != nil {
+		return nil, fmt.Errorf("verify control watchers directory %s: %w", watchersDir, err)
+	}
+	watcherID, err := newUUIDv4()
+	if err != nil {
+		return nil, err
+	}
+	markerPath := filepath.Join(watchersDir, watcherID+".alive")
+	markerMode := os.FileMode(0o644)
+	if err := atomicWriteFileWithMode(markerPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), markerMode); err != nil {
+		return nil, fmt.Errorf("create control watcher marker %s: %w", markerPath, err)
+	}
+
 	var watcherApp *App
 	if app != nil {
 		cloned := *app
@@ -325,24 +379,34 @@ func startControlSpoolWatcher(
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	w := &controlSpoolWatcher{
-		app:          watcherApp,
-		cfg:          cfg,
-		store:        store,
-		rt:           rt,
-		session:      session,
-		stateRoot:    stateRoot,
-		controlDir:   controlDir,
-		requestsDir:  filepath.Join(controlDir, controlRequestsDirName),
-		responsesDir: filepath.Join(controlDir, controlResponsesDirName),
-		pollInterval: controlSpoolPollInterval,
-		cancel:       cancel,
-		done:         make(chan struct{}),
+		app:               watcherApp,
+		cfg:               cfg,
+		store:             store,
+		rt:                rt,
+		session:           session,
+		stateRoot:         stateRoot,
+		controlDir:        controlDir,
+		requestsDir:       filepath.Join(controlDir, controlRequestsDirName),
+		responsesDir:      filepath.Join(controlDir, controlResponsesDirName),
+		watchersDir:       watchersDir,
+		watcherMarkerPath: markerPath,
+		pollInterval:      controlSpoolPollInterval,
+		cancel:            cancel,
+		done:              make(chan struct{}),
 	}
 	go w.loop(watchCtx)
 	return w, nil
 }
 
-// Stop cancels the watcher goroutine and waits for any in-flight request to finish.
+func (w *controlSpoolWatcher) removeWatcherMarker() {
+	if w == nil || strings.TrimSpace(w.watcherMarkerPath) == "" {
+		return
+	}
+	_ = os.Remove(w.watcherMarkerPath)
+}
+
+// Stop cancels the watcher goroutine, waits for any in-flight request to finish,
+// and removes this watcher's .alive marker file.
 func (w *controlSpoolWatcher) Stop() {
 	if w == nil {
 		return
@@ -350,6 +414,7 @@ func (w *controlSpoolWatcher) Stop() {
 	w.stopOnce.Do(func() {
 		w.cancel()
 		<-w.done
+		w.removeWatcherMarker()
 	})
 }
 
@@ -372,7 +437,10 @@ func (a *App) maybeStartControlSpoolWatcher(
 }
 
 func (w *controlSpoolWatcher) loop(ctx context.Context) {
-	defer close(w.done)
+	defer func() {
+		w.removeWatcherMarker()
+		close(w.done)
+	}()
 
 	w.pollOnce(ctx)
 	ticker := time.NewTicker(w.pollInterval)
@@ -580,30 +648,55 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 		}
 	}
 
+	origAttachedRepos := slices.Clone(latest.AttachedRepos)
 	newlyAttached, attachErr := attachReposToSession(ctx, &latest, toAttach, "", false)
-	if attachErr != nil {
-		for _, repo := range newlyAttached {
-			_ = removeAttachedRepo(ctx, latest, repo)
+	rollbackNewlyAttached := func() {
+		for i := len(newlyAttached) - 1; i >= 0; i-- {
+			_ = removeAttachedRepo(ctx, latest, newlyAttached[i])
 		}
+		latest.AttachedRepos = slices.Clone(origAttachedRepos)
+	}
+	if attachErr != nil {
+		rollbackNewlyAttached()
 		return nil, nil, attachErr
 	}
 
 	// Phase 1 (Host-first): CoW-clone exact cached dependency hits before
 	// advertising the newly attached repos to the container.
 	var pendingDeps []pendingDepTarget
-	var depErr error
 	if w.cfg.DepsAutoEnabled() {
+		var depErr error
 		pendingDeps, depErr = w.app.prepareHostDepsForAttachedReposWithStore(ctx, w.cfg, w.store, attachRT, latest, newlyAttached, false)
+		if depErr != nil {
+			rollbackNewlyAttached()
+			return nil, nil, depErr
+		}
+	}
+
+	if len(pendingDeps) > 0 && attachRT != nil {
+		if err := w.app.completeContainerDepsForSessionWithStore(ctx, w.cfg, w.store, attachRT, latest, pendingDeps); err != nil {
+			rollbackNewlyAttached()
+			return nil, nil, err
+		}
+	}
+
+	if attachRT != nil {
+		if state, stateErr := attachRT.InspectState(ctx, latest.ContainerName); stateErr == nil && state == containerStateRunning {
+			if err := w.app.runOnAttachHooks(ctx, w.cfg, w.store, attachRT, latest, newlyAttached); err != nil {
+				rollbackNewlyAttached()
+				return nil, nil, err
+			}
+		}
 	}
 
 	latest.UpdatedAt = time.Now()
 	if err := w.store.updateSessionAttachedRepos(ctx, latest.ID, latest.AttachedRepos, latest.UpdatedAt); err != nil {
-		for _, repo := range newlyAttached {
-			_ = removeAttachedRepo(ctx, latest, repo)
-		}
+		rollbackNewlyAttached()
 		return nil, nil, fmt.Errorf("persist attached repositories: %w", err)
 	}
 	if _, err := writeSessionManifest(w.stateRoot, w.cfg, latest); err != nil {
+		_ = w.store.updateSessionAttachedRepos(ctx, latest.ID, origAttachedRepos, time.Now())
+		rollbackNewlyAttached()
 		return nil, nil, fmt.Errorf("refresh session manifest: %w", err)
 	}
 	for _, repo := range newlyAttached {
@@ -614,24 +707,6 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 			"via":         "control_spool",
 		}); err != nil {
 			return nil, nil, fmt.Errorf("record repo.attached event: %w", err)
-		}
-	}
-
-	if depErr != nil {
-		return nil, nil, depErr
-	}
-
-	if len(pendingDeps) > 0 && attachRT != nil {
-		if err := w.app.completeContainerDepsForSessionWithStore(ctx, w.cfg, w.store, attachRT, latest, pendingDeps); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	if attachRT != nil {
-		if state, stateErr := attachRT.InspectState(ctx, latest.ContainerName); stateErr == nil && state == containerStateRunning {
-			if err := w.app.runOnAttachHooks(ctx, w.cfg, w.store, attachRT, latest, newlyAttached); err != nil {
-				return nil, nil, err
-			}
 		}
 	}
 

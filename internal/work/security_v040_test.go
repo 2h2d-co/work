@@ -807,7 +807,11 @@ func TestSSHRelay(t *testing.T) {
 		t.Fatalf("startSSHAgentRelay failed: %v", err)
 	}
 
-	relaySock := filepath.Join(runDir, sshRelaySocketName)
+	relaySock := relay.sockPath
+	if !strings.HasPrefix(relay.containerSockPath, containerSSHRelayDir+"/agent-") || !strings.HasSuffix(relay.containerSockPath, ".sock") {
+		_ = relay.Stop()
+		t.Fatalf("unexpected container relay socket path: %q", relay.containerSockPath)
+	}
 	info, err := os.Stat(relaySock)
 	if err != nil {
 		_ = relay.Stop()

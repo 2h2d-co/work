@@ -495,8 +495,80 @@ func (a *appleRuntime) ImageExists(ctx context.Context, image string) (bool, err
 	return false, fmt.Errorf("inspect Apple container image %s: %w: %s", image, err, stderr)
 }
 
-func (a *appleRuntime) ImageID(_ context.Context, _ string) (string, error) {
-	return "", nil
+func (a *appleRuntime) ImageID(ctx context.Context, image string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "container", "", "image", "inspect", image)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect Apple container image ID %s: %w: %s", image, err, stderr)
+	}
+	return parseAppleImageInspectID(stdout), nil
+}
+
+type appleImageInspectDescriptor struct {
+	Digest string `json:"digest"`
+}
+
+type appleImageInspectVariant struct {
+	Digest     string                      `json:"digest"`
+	Descriptor appleImageInspectDescriptor `json:"descriptor"`
+	Config     appleImageInspectDescriptor `json:"config"`
+}
+
+type appleImageInspectEntry struct {
+	ID         string                      `json:"id"`
+	Digest     string                      `json:"digest"`
+	Index      appleImageInspectDescriptor `json:"index"`
+	Descriptor appleImageInspectDescriptor `json:"descriptor"`
+	Variants   []appleImageInspectVariant  `json:"variants"`
+}
+
+func (e appleImageInspectEntry) imageID() string {
+	for _, candidate := range []string{
+		e.Index.Digest,
+		e.Descriptor.Digest,
+		e.Digest,
+		e.ID,
+	} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	for _, v := range e.Variants {
+		for _, candidate := range []string{
+			v.Descriptor.Digest,
+			v.Config.Digest,
+			v.Digest,
+		} {
+			if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func parseAppleImageInspectID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return ""
+	}
+	var entries []appleImageInspectEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+		for _, entry := range entries {
+			if id := entry.imageID(); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	var single appleImageInspectEntry
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		return single.imageID()
+	}
+	return ""
 }
 
 func (a *appleRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error {

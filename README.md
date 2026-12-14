@@ -13,7 +13,7 @@ Commands are organized into four groups in `work --help`:
 work on <name|workspace/name> [--workspace PATH|ALIAS] [--workspace-root] [--repos r1,r2] [--branch BRANCH] [--base REF] [--mount-path PATH] [--runtime auto|docker|apple] [--isolation worktree|private] [--profile NAME] [--offline] [-p|--port [NAME:]PORT]... [--pitchfork] [--host SSH_HOST|ALIAS] [--copy-env] [--no-deps] [--if-exists error|reuse] [--owner OWNER] [--label KEY=VAL] [--plan] [--progress=json] [--detach] [--json] [-- cmd...]
 work fork <src> <new> [--dirty] [--branch BRANCH] [--owner OWNER] [--label KEY=VAL] [--detach] [--no-deps] [--host SSH_HOST|ALIAS] [--json]
 work resume <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [-- cmd...]
-work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--env KEY=VAL] [--stdin] [--tty] [--lease OWNER] [--kill-on-exit] [--host SSH_HOST|ALIAS] -- <cmd...>
+work exec <session> [--runtime auto|docker|apple] [--workdir DIR] [--env KEY=VAL] [--stdin] [--tty] [--lease OWNER] [--kill-on-exit] [--status-fd N] [--host SSH_HOST|ALIAS] -- <cmd...>
 work kill <session> [--signal TERM|KILL] [--exec-id ID] [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS] [--json]
 work stop <session> [--runtime auto|docker|apple] [--host SSH_HOST|ALIAS]
 work list [--host SSH_HOST|ALIAS] [--all-hosts] [--json]
@@ -30,7 +30,7 @@ work attach <session> <repo>... [--branch BRANCH] [--copy-env] [--no-deps] [--no
 work diff <session> [--repo NAME] [--stat] [--host SSH_HOST|ALIAS] [--json]
 work fetch <session> [--repo NAME] [--branch TARGET_BRANCH] [--host SSH_HOST|ALIAS] [--json]
 work snapshot save <session> [label] [--host SSH_HOST|ALIAS] [--json]
-work snapshot restore <session> <snapshot> [--host SSH_HOST|ALIAS] [--json]
+work snapshot restore <session> <snapshot> [--preserve-attached] [--force] [--host SSH_HOST|ALIAS] [--json]
 work snapshot list <session> [--host SSH_HOST|ALIAS] [--json]
 work snapshot rm <session> <snapshot> [--host SSH_HOST|ALIAS] [--json]
 ```
@@ -72,7 +72,7 @@ auto = true
 prune_after = "14d"
 
 [ports]
-pitchfork = false
+pitchfork_proxy = false
 
 [trust]
 # Directories whose repository work.toml files are automatically trusted:
@@ -108,7 +108,7 @@ cloudflare = false
 # repos = ["api"]
 ```
 
-Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v5) at `~/.local/state/work/work.db`.
+Runtime commands read defaults from config instead of inventing an implicit image. `work init` also initializes SQLite state (schema v5, WAL mode) at `~/.local/state/work/work.db`.
 
 Projects or workspaces may also provide an optional `work.toml` (host-level `container.env_passthrough` acts as the allowlist for forwarded host variables, `work.toml` cannot weaken global `read_only_root = true` or `container.isolation = "private"`, cannot reference a `containerfile` outside the project root, and executable fields—`[hooks]`, `init`, custom `[deps]` commands, or custom `container.containerfile`—require explicit approval via `work trust <dir>` or global `[trust] paths`):
 
@@ -146,7 +146,7 @@ When `state.root` lives on a copy-on-write filesystem (macOS APFS `clonefile` or
 - **Polyglot & subproject detection:** detects all matching root lockfiles (`pnpm-lock.yaml`, `package-lock.json`, and `uv.lock` -> `.venv`), honors `[deps.auto.<pnpm|npm|uv>]` overrides, and supports named subproject/custom targets via `[deps.targets.<name>]` (auto-detecting lockfiles inside `dir` when `lockfile`/`command` are omitted and excluding subproject `node_modules` from root snapshots).
 - **Exact hit (host-first & parallel CoW):** hashes lockfile contents, relative target `dir`, canonical container workdir, image ID, install command, and sibling toolchain/manifest files (`mise.toml`, `mise.lock`, `.python-version`, `package.json`, `pyproject.toml`), parallelizes Linux `FICLONE` tree walks across a bounded worker pool, CoW-clones exact hits directly into the worktree on the host **before** container startup or mount refresh, and touches entry mtime to track last use.
 - **Near-hit, cold miss & TTL pruning:** on a lockfile bump, CoW-clones the newest prior cache before running the container install for incremental installers (`pnpm`, `uv`; skipped for `npm ci`), snapshots atomically under a per-target `.deps.lock`, and prunes expired entries in `work prune` using host-level `deps.prune_after` (default `14d`, overridable via `--deps-older-than` / `--all-deps`, keeping the newest entry per target unless `--all-deps` is passed).
-- **Caches:** mounts `GOCACHE=/cache/go/build` alongside `MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, and `GOMODCACHE`, and sets `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries. On non-CoW filesystems (e.g. ext4), auto-caching skips cleanly.
+- **Caches:** mounts a writable host directory directly at `/cache` (`XDG_CACHE_HOME`, from `state.cache_root` or `<state.root>/cache`) alongside `GOCACHE=/cache/go/build`, `MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, and `GOMODCACHE`, and sets `UV_LINK_MODE=copy` to avoid cross-mount hardlink `EXDEV` retries. On non-CoW filesystems (e.g. ext4), auto-caching skips cleanly.
 
 ## Workspaces, lazy worktrees, and zero-restart attach
 
@@ -162,16 +162,16 @@ Inside writable whole-workspace sessions (`read_only_workspace = false`), agents
 ### Private Git isolation, snapshots, forks, manifest & hooks, and loopback ports
 
 - **Private Git isolation (`--isolation private` / `container.isolation = "private"`):** CoW-clones each repository's `.git` directory into the session workspace (excluding host `worktrees/`, `hooks/`, and transient index/merge state) so the container mounts **zero host `.git` directories** and still supports zero-restart `work attach`. Bring verified commits back to host branches with `work fetch <session> [--repo NAME] [--branch TARGET]` (runs `git -c core.hooksPath=/dev/null -c fetch.fsckObjects=true fetch --no-tags`).
-- **CoW workspace snapshots (`work snapshot`):** `work snapshot save <session> [label]` captures an instant CoW checkpoint of the workspace tree plus every attached repo's Git `HEAD` and index (in both `worktree` and `private` modes). `work snapshot restore <session> <snapshot>` reverts `HEAD`, index, and files in-place without recreating the container or changing the bind-mounted workspace root inode.
+- **CoW workspace snapshots (`work snapshot`):** `work snapshot save <session> [label]` captures an instant CoW checkpoint of the workspace tree plus every attached repo's Git `HEAD` and index (in both `worktree` and `private` modes). `work snapshot restore <session> <snapshot>` reverts `HEAD`, index, and files in-place without recreating the container or changing the bind-mounted workspace root inode, refusing to clobber repositories attached after the snapshot unless `--preserve-attached` or `--force` is passed.
 - **Session forks (`work fork SRC NEW [--dirty]`):** branches a new isolated session from `SRC`'s current Git `HEAD` (or CoW-clones uncommitted tracked/untracked files, staged Git index, and local dependencies with `--dirty`) across both `worktree` and `private` isolation modes while preserving workspace mode, profile, network settings, runtime, image, shell, container paths, and declared ports without affecting `SRC`.
 - **In-container session manifest & lifecycle hooks:** every container bind-mounts `/run/work/session.json` read-only (schema v1 with `session_id`, `name`, `workspace_mode`, `isolation_mode`, `profile`, `offline`, `attached_repos`, `available_repos`, and `control_attach_helper`, refreshed atomically on `work attach`, `work resume`, and control-spool attaches). Repositories can declare `[hooks]` (`on_create`, `on_attach`, `on_start`) in `work.toml` (gated by `work trust`).
-- **Loopback port publishing & Pitchfork proxy:** declare ports via repeatable `--port`/`-p [NAME:]PORT`, `work.toml` `ports` / `container.ports`, or `pitchfork.toml` `[daemons.<name>]` auto-discovery. Ports are published strictly on host `127.0.0.1`, surfaced in `work on` and `work status --json`, and optionally registered with local Pitchfork `2.37+` (`--pitchfork` or `[ports] pitchfork = true`).
+- **Loopback port publishing & Pitchfork proxy:** declare ports via repeatable `--port`/`-p [NAME:]PORT`, `work.toml` `ports` / `container.ports`, or `pitchfork.toml` `[daemons.<name>]` auto-discovery. Ports are published strictly on host `127.0.0.1`, surfaced in `work on` and `work status --json`, and optionally registered with local Pitchfork `2.37+` (`--pitchfork` or `[ports] pitchfork_proxy = true`).
 
 ## Automation contracts, leases, process-group kill, and lifecycle events
 
 - **Dry-run plans & JSON progress:** pass `--plan [--json]` on `work on` or `work attach` for side-effect-free planning (including read-only dependency cache classification), and `--progress=json` to stream NDJSON phase updates to stderr while keeping stdout valid JSON.
 - **Typed exit codes & JSON error envelopes:** commands exit with stable codes — `0` success, `1` internal error, `2` usage/config error, `3` not found, `4` conflict (duplicate session or exec lease contention), `5` runtime/transport unavailable (including remote protocol mismatch), `6` preparation failed, and `7` policy/safety refused (untrusted `work.toml`, dirty worktree on `work rm`, or `restart_required` under `--no-restart`). When `--json` is passed, errors emit a single structured `{"error":{"code":"...","exit_code":N,"message":"..."}}` JSON object on stderr.
-- **Exclusive exec leases & process-group kill:** pass `work exec SESSION --lease OWNER -- <cmd...>` to acquire a non-blocking advisory lock (`exec.lock` + `exec-lease.json`, exiting `4` with holder details on contention). Tracked execs (`--kill-on-exit`, defaulting to `true` when `--lease` is set) record their in-container process group ID under `/run/work-exec`, automatically terminate that process group on host cancellation, and can be signaled on demand via `work kill SESSION [--signal TERM|KILL] [--exec-id ID] [--json]`.
+- **Exclusive exec leases, process-group kill, and `--status-fd`:** pass `work exec SESSION --lease OWNER -- <cmd...>` to acquire a non-blocking advisory lock (`exec.lock` + `exec-lease.json`, exiting `4` with holder details on contention or when tracked container PIDs remain alive). Tracked execs (`--kill-on-exit`, defaulting to `true` when `--lease` is set) record their in-container process group ID under `/run/work-exec`, automatically terminate that process group on host cancellation or stdin-EOF watchdog disconnect, and can be signaled on demand via `work kill SESSION [--signal TERM|KILL] [--exec-id ID] [--json]`. Pass `--status-fd N` to write a structured JSON exit-status object distinguishing container command exits from `work` CLI/transport errors.
 - **Resumable lifecycle events (`work events`):** SQLite schema v5 records `session.created`, `session.forked`, `repo.attached`, `session.stopped`, `session.resumed`, `session.killed`, `snapshot.saved`, `snapshot.restored`, and `session.removed`. Replay from any cursor with `work events [SESSION] [--after ID] [--limit N] [--json]` or stream live NDJSON events with `work events --follow --json`.
 
 ## Base image & baked Mise tooling
@@ -184,25 +184,25 @@ work image build --mise-config ~/.config/mise/config.toml
 
 See [docs/images/debian13-mise.Containerfile](docs/images/debian13-mise.Containerfile). When `base_image` is `work-base:debian13-mise` (the default) or `work.toml` specifies `container.containerfile`, `work on` builds the image lazily if it is not present locally.
 
-When baking from a host `mise.toml`, `work` automatically filters macOS-only tools, drops platform-incompatible `http:` tools for the container architecture, strips host-only `postinstall` hooks, stages any sibling `mise.lock`, and passes `GITHUB_TOKEN`/`GH_TOKEN` via BuildKit secrets for the bundled image only (never persisted in image layers and never passed to custom repo Containerfiles). At runtime, baked tools live read-only (`a+rX`) inside `/mise` in the image layer under `--read-only` (no shared writable `/mise` Docker volume), while per-session `MISE_STATE_DIR` and shared `MISE_CACHE_DIR` remain writable.
+When baking from a host `mise.toml`, `work` automatically filters macOS-only tools, drops platform-incompatible `http:` tools for the container architecture, strips host-only `postinstall` hooks, stages any sibling `mise.lock`, and passes `GITHUB_TOKEN`/`GH_TOKEN` via BuildKit secrets for the bundled image only (never persisted in image layers and never passed to custom repo Containerfiles). At runtime, baked tools live read-only (`a+rX`) under `MISE_SYSTEM_DATA_DIR=/mise` in the image layer under `--read-only` (no shared writable `/mise` Docker volume), while per-session `MISE_DATA_DIR` (`$HOME/.local/share/mise`), `MISE_STATE_DIR`, and shared `MISE_CACHE_DIR` remain writable.
 
 ## Isolation, trust, permission profiles, and agent/CLI state
 
 - **Repository trust (`work trust` / `work untrust`):** before executing repo-defined `work.toml` `[hooks]`, `init` commands, custom `[deps]` commands, or custom `container.containerfile` builds, `work` verifies the file's SHA-256 hash against the SQLite `trusted_configs` table (or global `[trust] paths` prefixes). Any modification invalidates trust until re-approved.
 - **Permission profiles & offline mode (`--profile`, `--offline`):** choose built-in profiles (`trusted`, `restricted`, `review`) or custom `[profiles.<name>]` definitions (supporting `extends`, `ssh`, `network`, `isolation`, `read_only_root`, `read_only_workspace`, `tools`, `env_passthrough`, and `pids_limit`). `review` mounts the workspace read-only with `--network none` and SSH disabled; `--offline` forces `--network none` on any profile.
-- **Docker security hardening & Linux UID/GID alignment:** Docker containers enforce `--security-opt no-new-privileges`, `--cap-drop=ALL`, and `--pids-limit` (default `4096`). On Linux Docker, containers run with `--user <uid>:<gid>`, mount generated read-only `/etc/passwd` and `/etc/group` entries when host UID/GID differs from `1000`, and forward SSH signing via a per-session Unix socket relay (`/run/work-ssh/agent.sock`) active only during container `exec` calls instead of exposing the raw host `SSH_AUTH_SOCK`.
-- **Git & SSH commit signing:** host-side Git commands run with `-c core.hooksPath=/dev/null`, managed worktrees are created with `--lock`, Docker overlays mounted `.git/hooks` and `.git/config` read-only, container `safe.directory` is scoped to explicit project/repo paths, and `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) with a sanitized host Git config (`gpg.ssh.program=ssh-keygen`) and forwarded SSH agent socket.
+- **Docker security hardening & Linux UID/GID alignment:** Docker containers enforce `--security-opt no-new-privileges`, `--cap-drop=ALL`, and `--pids-limit` (default `4096`). On Linux Docker, containers run with `--user <uid>:<gid>`, mount generated read-only `/etc/passwd` and `/etc/group` entries when host UID/GID differs from `1000`, and forward SSH signing via unique per-exec Unix socket relays (`/run/work-ssh/agent-<id>.sock`) active only during container `exec` calls instead of exposing the raw host `SSH_AUTH_SOCK`.
+- **Git & SSH commit signing:** host-side Git commands run in a sanitized environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, disabling hooks, `fsmonitor`, `sshCommand`, `diff.external`, and repo-defined filter/diff/merge drivers), managed worktrees are created with `--lock`, Docker overlays mounted `.git/hooks` and `.git/config` read-only, container `safe.directory` is scoped to explicit project/repo paths, and `work` copies only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys) with a sanitized host Git config (`gpg.ssh.program=ssh-keygen`, disabling `commit.gpgsign`/`tag.gpgsign` when no SSH agent is active) and forwarded SSH agent socket.
 - **Agent & CLI integration (`[tools]`):**
-  - `pi` (default `true`): copies host `~/.pi/agent` excluding `sessions/` and `notes-telemetry/`, and creates & bind-mounts the canonical project's `sessions/<key>` directory writable so transcripts persist across `work rm`.
+  - `pi` (default `true`): populates `~/.pi/agent` using a strict allowlist (copying `auth.json` onto a fresh inode without `auth.json.lock`), and creates & bind-mounts scoped `sessions/<key>` (and `notes-telemetry/<key>` when present) directories writable for both the workspace root and every attached or discovered child repository so transcripts persist across `work rm`.
   - `agy` (default `true`): bind-mounts host `~/.gemini/antigravity-cli` writable for SQLite WAL/SHM consistency, overlays host-executed config/scripts (`settings.json`, `statusline.sh`, `bin`, `builtin`, `updater`) read-only, copies `~/.gemini/oauth_creds.json` into the session home, and mounts `~/.gemini/{google_accounts.json,settings.json,skills}` read-only when present.
   - `codex` (default `true`): bind-mounts host `~/.codex` writable for SQLite WAL/SHM consistency while overlaying host-executed entries (`config.toml`, `hooks.json`, `AGENTS.md`, `skills`, `plugins`, `rules`, `automations`) read-only.
-  - `claude` (default `true`): copies host `~/.claude` (excluding sessions, history, and ephemeral state) and `~/.claude.json` into the disposable session home, and bind-mounts only `~/.claude/projects/<encoded-cwd>` writable.
+  - `claude` (default `true`): populates `~/.claude` using a strict allowlist alongside `~/.claude.json` in the disposable session home, and bind-mounts only `~/.claude/projects/<encoded-cwd>` writable for the workspace root and every attached or discovered child repository.
   - `gh` (default `true`): bind-mounts host `~/.config/gh` read-only when present.
   - `azure` / `cloudflare` (opt-in `false`): bind-mounts `~/.azure` and `~/.config/.wrangler` / `~/.wrangler` when enabled and present.
 
 ## Remote execution
 
-Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over SSH (negotiating `--client-protocol 1` automatically and failing with exit code `5` on version mismatch):
+Pass `--host <ssh-host|alias>` (or configure `[workspaces.<alias>]` with a default `host`) to forward commands transparently over multiplexed OpenSSH (`ControlMaster=auto`, `ControlPersist=60s`, negotiating `--client-protocol 1` automatically and failing with exit code `5` on version mismatch):
 
 ```sh
 work on 2h2d-co/fix-auth --host eminent-cattle --detach --json

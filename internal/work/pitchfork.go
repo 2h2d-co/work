@@ -75,22 +75,38 @@ func pitchforkSessionParams(session sessionRecord) (namespace, projectLabel, wor
 	return namespace, projectLabel, ""
 }
 
+func appendPitchforkLabelSuffix(base string, suffix string) string {
+	maxBaseLen := maxDNSLabelLen - len(suffix)
+	if maxBaseLen <= 0 {
+		return sanitizePitchforkLabel(suffix)
+	}
+	prefix := base
+	if len(prefix) > maxBaseLen {
+		prefix = strings.TrimRight(prefix[:maxBaseLen], "-")
+	}
+	if prefix == "" {
+		return sanitizePitchforkLabel(suffix)
+	}
+	return prefix + suffix
+}
+
 func pitchforkDaemonNames(ports []publishedPort) []string {
 	used := make(map[string]struct{}, len(ports))
 	names := make([]string, len(ports))
 	for i, p := range ports {
-		candidate := fmt.Sprintf("port-%d", p.ContainerPort)
+		base := fmt.Sprintf("port-%d", p.ContainerPort)
 		if strings.TrimSpace(p.Name) != "" {
-			candidate = sanitizePitchforkLabel(p.Name)
+			base = sanitizePitchforkLabel(p.Name)
 		}
+		candidate := base
 		if _, dup := used[candidate]; dup {
-			candidate = sanitizePitchforkLabel(fmt.Sprintf("%s-%d", candidate, p.ContainerPort))
+			candidate = appendPitchforkLabelSuffix(base, fmt.Sprintf("-%d", p.ContainerPort))
 		}
 		for n := 2; ; n++ {
 			if _, dup := used[candidate]; !dup {
 				break
 			}
-			candidate = sanitizePitchforkLabel(fmt.Sprintf("%s-%d", candidate, n))
+			candidate = appendPitchforkLabelSuffix(base, fmt.Sprintf("-%d", n))
 		}
 		used[candidate] = struct{}{}
 		names[i] = candidate

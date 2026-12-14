@@ -88,6 +88,9 @@ func openStateStore(root string) (*stateStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open state database %s: %w", stateDBPath(root), err)
 	}
+	if _, err := store.db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		return nil, errors.Join(fmt.Errorf("enable WAL mode on state database %s: %w", stateDBPath(root), err), store.close())
+	}
 	if err := migrateStateDB(store.db); err != nil {
 		return nil, errors.Join(fmt.Errorf("migrate state database %s: %w", stateDBPath(root), err), store.close())
 	}
@@ -152,6 +155,7 @@ func stateSQLiteDSN(path string) string {
 	query := u.Query()
 	query.Set("_busy_timeout", "5000")
 	query.Set("_foreign_keys", "on")
+	query.Set("_journal_mode", "WAL")
 	u.RawQuery = query.Encode()
 	return u.String()
 }
@@ -610,6 +614,33 @@ func (s *stateStore) updateSessionAttachedRepos(ctx context.Context, id string, 
 		return err
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET attached_repos_json = ?, updated_at_unix = ? WHERE id = ?`, attachedJSON, updatedAt.Unix(), id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errSessionNotFound
+	}
+	return nil
+}
+
+func (s *stateStore) updateSessionWorkspaceMetadata(ctx context.Context, session sessionRecord) error {
+	attachedJSON, err := marshalAttachedRepos(session.AttachedRepos)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET repo_path = ?, attached_repos_json = ?, base_commit = ?, updated_at_unix = ? WHERE id = ?`,
+		session.RepoPath,
+		attachedJSON,
+		session.BaseCommit,
+		session.UpdatedAt.Unix(),
+		session.ID,
+	)
 	if err != nil {
 		return err
 	}

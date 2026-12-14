@@ -7,8 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 )
+
+// maxSSHControlDirLen leaves room for "/" + 40-char %C + "." + 16-char OpenSSH
+// mux suffix + NUL within macOS's 104-byte sockaddr_un.sun_path limit.
+const maxSSHControlDirLen = 45
 
 func isRemoteHost(host string) bool {
 	trimmed := strings.TrimSpace(host)
@@ -33,12 +39,36 @@ func buildSSHCommandArgs(host string, allocateTTY bool, remoteWorkArgs []string)
 	return buildSSHCommandArgsWithOptions(host, allocateTTY, false, remoteWorkArgs)
 }
 
+func ensureSSHControlDir() (string, error) {
+	name := fmt.Sprintf("work-ssh-%d", os.Getuid())
+	dir := filepath.Join(os.TempDir(), name)
+	if len(dir) > maxSSHControlDirLen || strings.ContainsAny(dir, " \t\r\n\"") {
+		dir = filepath.Join(string(filepath.Separator)+"tmp", name)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create ssh control directory %s: %w", dir, err)
+	}
+	if err := ensurePrivateDir(dir, "ssh control directory"); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 func buildSSHCommandArgsWithOptions(host string, allocateTTY bool, forwardAgent bool, remoteWorkArgs []string) ([]string, error) {
 	cleanHost, err := validateRemoteHost(host)
 	if err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 6)
+	controlDir, err := ensureSSHControlDir()
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, 12)
+	args = append(args,
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPersist=60s",
+		"-o", "ControlPath="+filepath.Join(controlDir, "%C"),
+	)
 	if allocateTTY {
 		args = append(args, "-t")
 	}
@@ -98,7 +128,54 @@ func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, inte
 			Stderr: stderrWriter,
 		})
 	}
-	return translateRemoteProtocolError(cleanHost, runErr, stderrCapture.String())
+	stderrText := stderrCapture.String()
+	translated := translateRemoteProtocolError(cleanHost, runErr, stderrText)
+	if translated != nil && a.errOut != nil {
+		if env, ok := parseRemoteErrorEnvelope(stderrText); ok {
+			if _, isCLI := extractCLIError(translated); isCLI {
+				return ReportedError{Err: translated}
+			}
+			exitCode := env.Error.ExitCode
+			var exitErr ExitError
+			if errors.As(translated, &exitErr) && exitErr.Code > 0 {
+				exitCode = exitErr.Code
+			}
+			return ReportedError{
+				Err: newCLIError(exitCode, env.Error.Code, env.Error.Message, translated),
+			}
+		}
+	}
+	return translated
+}
+
+func parseRemoteErrorEnvelope(stderrOutput string) (ErrorEnvelope, bool) {
+	trimmed := strings.TrimSpace(stderrOutput)
+	if trimmed == "" {
+		return ErrorEnvelope{}, false
+	}
+	tryDecode := func(raw string) (ErrorEnvelope, bool) {
+		var env ErrorEnvelope
+		if json.Unmarshal([]byte(raw), &env) != nil {
+			return ErrorEnvelope{}, false
+		}
+		if strings.TrimSpace(env.Error.Code) == "" || env.Error.ExitCode <= 0 || strings.TrimSpace(env.Error.Message) == "" {
+			return ErrorEnvelope{}, false
+		}
+		return env, true
+	}
+	if env, ok := tryDecode(trimmed); ok {
+		return env, true
+	}
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		if env, ok := tryDecode(line); ok {
+			return env, true
+		}
+	}
+	return ErrorEnvelope{}, false
 }
 
 // dispatchRemoteJSONWithOptions dispatches a --json command over SSH and rewrites

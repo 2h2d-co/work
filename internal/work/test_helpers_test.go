@@ -18,3 +18,23 @@ func assertPrivatePath(t *testing.T, path string, wantDir bool, wantMode os.File
 		t.Fatalf("%s mode = %04o, want %04o", path, got, wantMode)
 	}
 }
+
+func materializeTestSessionWorkspace(
+	t *testing.T,
+	cfg *Config,
+	projectCfg ProjectConfig,
+	target workspaceTarget,
+	opts sessionCreateOptions,
+	image string,
+) (sessionRecord, string) {
+	t.Helper()
+	session, _, sessionRoot, err := prepareSessionWorkspaceReservation(cfg, projectCfg, target, opts, runtimeDocker, image, "/bin/bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSessionWorkspace(t.Context(), projectCfg, target, opts, &session); err != nil {
+		_ = removeSessionRootOnError(sessionRoot, err)
+		t.Fatal(err)
+	}
+	return session, sessionRoot
+}

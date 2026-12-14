@@ -199,6 +199,46 @@ func wrapExecCommandForProcessGroup(execID string, command []string, useTTY bool
 	return wrapped
 }
 
+// wrapExecCommandForProcessGroupWithWatchdog wraps a non-TTY, non-stdin command
+// in a POSIX sh invocation that starts the target command in its own process
+// group (via setsid when available), records its PGID into
+// /run/work-exec/<execID>.pid, redirects the command's stdin to /dev/null, and
+// runs a background watchdog on fd 0 (duped to fd 3) so an abrupt host crash,
+// SIGKILL, or SSH drop closes stdin and immediately terminates -$pgid.
+func wrapExecCommandForProcessGroupWithWatchdog(execID string, command []string) []string {
+	pidFile := path.Join(containerExecPIDsDir, execID+".pid")
+	const script = `exec 3<&0
+pidfile=$1
+shift
+if command -v setsid >/dev/null 2>&1; then
+	setsid sh -c 'echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"' _ "$pidfile" "$@" </dev/null 3<&- &
+else
+	sh -c 'echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"' _ "$pidfile" "$@" </dev/null 3<&- &
+fi
+child=$!
+(
+	while IFS= read -r _ <&3; do :; done
+	p=$(cat "$pidfile" 2>/dev/null || echo "$child")
+	case "$p" in ""|*[!0-9]*) p=$child ;; esac
+	kill -TERM -- -"$p" 2>/dev/null || kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+	if kill -0 -- -"$p" 2>/dev/null || kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then
+		sleep 0.5 2>/dev/null || sleep 1
+		kill -KILL -- -"$p" 2>/dev/null || kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+	fi
+) >/dev/null 2>&1 &
+wd=$!
+exec 3<&-
+wait "$child"
+rc=$?
+kill "$wd" 2>/dev/null || true
+wait "$wd" 2>/dev/null || true
+exit "$rc"`
+	wrapped := make([]string, 0, len(command)+5)
+	wrapped = append(wrapped, "sh", "-c", script, "_", pidFile)
+	wrapped = append(wrapped, command...)
+	return wrapped
+}
+
 func readTrackedPIDFile(pidPath string) (int, error) {
 	data, err := os.ReadFile(filepath.Clean(pidPath))
 	if err != nil {
@@ -232,6 +272,84 @@ func buildSignalProcessGroupCommand(pid int, sig string) []string {
 	p := strconv.Itoa(pid)
 	script := fmt.Sprintf("kill -%s -- -%s 2>/dev/null || kill -%s %s 2>/dev/null", sig, p, sig, p)
 	return []string{"sh", "-c", script}
+}
+
+func buildCheckProcessGroupAliveCommand(pid int) []string {
+	p := strconv.Itoa(pid)
+	script := fmt.Sprintf("kill -0 -- -%s 2>/dev/null || kill -0 -%s 2>/dev/null || kill -0 %s 2>/dev/null", p, p, p)
+	return []string{"sh", "-c", script}
+}
+
+// checkNoLiveTrackedExecPIDs inspects tracked PID files in execPIDsDir against
+// a running container before granting a new --lease. Dead or stale PID files
+// are removed automatically; any live tracked process group from a prior
+// crashed or SIGKILL'd exec rejects the new lease with exit 4 (conflict).
+func checkNoLiveTrackedExecPIDs(
+	ctx context.Context,
+	rt containerRuntime,
+	containerName string,
+	execPIDsDir string,
+	sessionLabel string,
+) error {
+	tracked, _, err := scanTrackedExecPIDs(execPIDsDir, "")
+	if err != nil {
+		return err
+	}
+	if len(tracked) == 0 {
+		return nil
+	}
+
+	state, err := rt.InspectState(ctx, containerName)
+	if err != nil {
+		return err
+	}
+	if state != containerStateRunning {
+		for _, entry := range tracked {
+			_ = os.Remove(entry.Path)
+		}
+		return nil
+	}
+
+	var live []trackedExecPID
+	for _, entry := range tracked {
+		checkCtx, cancel := context.WithTimeout(ctx, execCleanupTimeout)
+		execErr := rt.Exec(checkCtx, containerExecSpec{
+			ContainerName: containerName,
+			Command:       buildCheckProcessGroupAliveCommand(entry.PID),
+		}, nil, io.Discard, io.Discard)
+		cancel()
+		if execErr == nil {
+			live = append(live, entry)
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_ = os.Remove(entry.Path)
+	}
+	if len(live) == 0 {
+		return nil
+	}
+
+	label := strings.TrimSpace(sessionLabel)
+	if label == "" {
+		label = "unknown"
+	}
+	parts := make([]string, 0, len(live))
+	for _, entry := range live {
+		parts = append(parts, fmt.Sprintf("%s (pid %d)", entry.ExecID, entry.PID))
+	}
+	return newCLIError(
+		ExitConflict,
+		ErrCodeConflict,
+		fmt.Sprintf(
+			"session %s still has active tracked exec process(es): %s; run `work kill %s` before acquiring a new --lease",
+			label,
+			strings.Join(parts, ", "),
+			label,
+		),
+		nil,
+	)
 }
 
 func cleanupContainerProcessGroup(rt containerRuntime, containerName string, pid int) {

@@ -51,11 +51,26 @@ func TestDiscoverHostCacheMountsNeverMountsHostMiseDataDir(t *testing.T) {
 func TestDiscoverHostCacheMountsUsesExplicitCacheRoot(t *testing.T) {
 	cacheRoot := filepath.Join(t.TempDir(), "srv-cache")
 	mounts, env := discoverHostCacheMounts("/ignored", cacheRoot, "", "linux")
-	if len(mounts) != 6 {
-		t.Fatalf("expected 6 cache mounts under cache_root, got %d: %+v", len(mounts), mounts)
+	if len(mounts) != 1 || mounts[0].Source != cacheRoot || mounts[0].Target != containerCacheMountPoint || mounts[0].ReadOnly {
+		t.Fatalf("expected writable root cache mount at %s, got %+v", containerCacheMountPoint, mounts)
+	}
+	for _, sub := range []string{
+		"mise",
+		filepath.Join("pnpm", "store"),
+		"uv",
+		"npm",
+		filepath.Join("go", "pkg", "mod"),
+		filepath.Join("go", "build"),
+	} {
+		if info, err := os.Stat(filepath.Join(cacheRoot, sub)); err != nil || !info.IsDir() {
+			t.Fatalf("expected subdir %s under cache_root: err=%v", sub, err)
+		}
 	}
 	if !slices.Contains(env, "MISE_CACHE_DIR=/cache/mise") ||
+		!slices.Contains(env, "PNPM_STORE_DIR=/cache/pnpm/store") ||
 		!slices.Contains(env, "UV_CACHE_DIR=/cache/uv") ||
+		!slices.Contains(env, "NPM_CONFIG_CACHE=/cache/npm") ||
+		!slices.Contains(env, "GOMODCACHE=/cache/go/pkg/mod") ||
 		!slices.Contains(env, "GOCACHE=/cache/go/build") ||
 		!slices.Contains(env, "UV_LINK_MODE=copy") {
 		t.Fatalf("env = %v", env)
@@ -200,7 +215,7 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 
 	enable := true
 	tools := ToolsConfig{Azure: &enable, Cloudflare: &enable}
-	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"})
+	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

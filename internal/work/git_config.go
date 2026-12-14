@@ -168,6 +168,16 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 	return overrides, nil
 }
 
+func appendUnsignedCommitOverrides(overrides []gitConfigOverride, hasActiveSSHAgent bool) []gitConfigOverride {
+	if hasActiveSSHAgent {
+		return overrides
+	}
+	return append(overrides,
+		gitConfigOverride{Key: "commit.gpgsign", Value: "false"},
+		gitConfigOverride{Key: "tag.gpgsign", Value: "false"},
+	)
+}
+
 func formatGitConfigEnv(overrides []gitConfigOverride) []string {
 	if len(overrides) == 0 {
 		return nil

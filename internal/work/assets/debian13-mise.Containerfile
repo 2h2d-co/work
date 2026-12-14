@@ -57,15 +57,16 @@ RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
   && tar -xJf "${tmpdir}/${tarball}" -C "${tmpdir}" \
   && install -m 0755 "${tmpdir}/mise/bin/mise" /usr/local/bin/mise \
   && rm -rf "${tmpdir}" \
-  && printf 'export PATH="/mise/shims:$PATH"\n' > /etc/profile.d/mise.sh \
+  && printf 'export MISE_SYSTEM_DATA_DIR="${MISE_SYSTEM_DATA_DIR:-/mise}"\nexport MISE_DATA_DIR="${MISE_DATA_DIR:-/home/work/.local/share/mise}"\nexport PATH="${MISE_DATA_DIR}/shims:${MISE_SYSTEM_DATA_DIR}/shims:$PATH"\n' > /etc/profile.d/mise.sh \
   && chmod 0644 /etc/profile.d/mise.sh \
-  && printf 'export PATH="/mise/shims:$PATH"\neval "$(/usr/local/bin/mise activate bash)"\n' >> /etc/bash.bashrc \
+  && printf 'export MISE_SYSTEM_DATA_DIR="${MISE_SYSTEM_DATA_DIR:-/mise}"\nexport MISE_DATA_DIR="${MISE_DATA_DIR:-/home/work/.local/share/mise}"\nexport PATH="${MISE_DATA_DIR}/shims:${MISE_SYSTEM_DATA_DIR}/shims:$PATH"\neval "$(/usr/local/bin/mise activate bash)"\n' >> /etc/bash.bashrc \
   && if [ -d /etc/zsh ]; then \
-    printf 'export PATH="/mise/shims:$PATH"\n' >> /etc/zsh/zshenv; \
+    printf 'export MISE_SYSTEM_DATA_DIR="${MISE_SYSTEM_DATA_DIR:-/mise}"\nexport MISE_DATA_DIR="${MISE_DATA_DIR:-/home/work/.local/share/mise}"\nexport PATH="${MISE_DATA_DIR}/shims:${MISE_SYSTEM_DATA_DIR}/shims:$PATH"\n' >> /etc/zsh/zshenv; \
     printf 'eval "$(/usr/local/bin/mise activate zsh)"\n' >> /etc/zsh/zshrc; \
   fi
 
-ENV MISE_DATA_DIR=/mise
+ENV MISE_SYSTEM_DATA_DIR=/mise
+ENV MISE_DATA_DIR=/home/work/.local/share/mise
 ENV MISE_CONFIG_DIR=/mise
 ENV MISE_GLOBAL_CONFIG_FILE=/mise/config.toml
 ENV MISE_CACHE_DIR=/mise/cache
@@ -74,7 +75,7 @@ ENV MISE_YES=1
 ENV HOME=/home/work
 ENV XDG_CACHE_HOME=/cache
 ENV SHELL=/bin/bash
-ENV PATH=/mise/shims:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/home/work/.local/share/mise/shims:/mise/shims:/usr/local/bin:/usr/bin:/bin
 
 COPY mise-context/ /tmp/mise-context/
 
@@ -93,6 +94,8 @@ RUN --mount=type=secret,id=github_token \
     if [ -f /run/secrets/github_token ]; then \
       export GITHUB_TOKEN="$(cat /run/secrets/github_token)"; \
     fi; \
+    unset MISE_SYSTEM_DATA_DIR; \
+    export MISE_DATA_DIR=/mise; \
     /usr/local/bin/mise trust /mise/config.toml \
     && /usr/local/bin/mise install --yes \
     && /usr/local/bin/mise reshim; \

@@ -12,25 +12,27 @@ import (
 )
 
 type sessionStatusOutput struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Runtime       string            `json:"runtime"`
-	Host          string            `json:"host"`
-	WorkspaceMode string            `json:"workspace_mode"`
-	ContainerName string            `json:"container_name"`
-	ContainerPath string            `json:"container_path"`
-	ContainerHome string            `json:"container_home"`
-	WorkspacePath string            `json:"workspace_path"`
-	Branch        string            `json:"branch"`
-	BaseCommit    string            `json:"base_commit,omitempty"`
-	Owner         string            `json:"owner,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
-	Profile       string            `json:"profile,omitempty"`
-	Offline       bool              `json:"offline,omitempty"`
-	Image         string            `json:"image"`
-	Status        string            `json:"status"`
-	Ports         []publishedPort   `json:"ports,omitempty"`
-	Repos         []repoGitStatus   `json:"repos"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Runtime             string            `json:"runtime"`
+	Host                string            `json:"host"`
+	WorkspaceMode       string            `json:"workspace_mode"`
+	ContainerName       string            `json:"container_name"`
+	ContainerPath       string            `json:"container_path"`
+	ContainerHome       string            `json:"container_home"`
+	WorkspacePath       string            `json:"workspace_path"`
+	Branch              string            `json:"branch"`
+	BaseCommit          string            `json:"base_commit,omitempty"`
+	Owner               string            `json:"owner,omitempty"`
+	Labels              map[string]string `json:"labels,omitempty"`
+	Profile             string            `json:"profile,omitempty"`
+	Offline             bool              `json:"offline,omitempty"`
+	Image               string            `json:"image"`
+	Status              string            `json:"status"`
+	Ports               []publishedPort   `json:"ports,omitempty"`
+	Repos               []repoGitStatus   `json:"repos"`
+	ControlFilesDirty   bool              `json:"control_files_dirty,omitempty"`
+	ChangedControlFiles []string          `json:"changed_control_files,omitempty"`
 }
 
 func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sessions []sessionRecord) []sessionRecord {
@@ -90,7 +92,7 @@ func (a *App) inspectPortsForSessionStatus(ctx context.Context, cfg *Config, ses
 	return a.inspectSessionPublishedPorts(ctx, cfg, rt, session, false, false)
 }
 
-func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host string, ports []publishedPort) sessionStatusOutput {
+func buildSessionStatusOutput(ctx context.Context, stateRoot string, session sessionRecord, host string, ports []publishedPort) sessionStatusOutput {
 	if host == "" {
 		host = "local"
 	}
@@ -98,36 +100,51 @@ func buildSessionStatusOutput(ctx context.Context, session sessionRecord, host s
 	for _, repo := range session.AttachedRepos {
 		st, err := inspectRepoGitStatus(ctx, repo, session.BaseCommit)
 		if err != nil {
-			// Preserve repo metadata even if the worktree directory is missing.
+			// Preserve repo metadata and surface inspection failures instead of reporting clean.
 			st = repoGitStatus{
-				Name:         repo.Name,
-				Branch:       repo.Branch,
-				BaseCommit:   repo.BaseCommit,
-				ChangedFiles: []string{},
+				Name:            repo.Name,
+				Branch:          repo.Branch,
+				BaseCommit:      repo.BaseCommit,
+				Status:          repoStatusUnknown,
+				ChangedFiles:    []string{},
+				InspectionError: err.Error(),
 			}
 		}
 		repos = append(repos, st)
 	}
+	var controlFilesDirty bool
+	var changedControlFiles []string
+	if strings.TrimSpace(stateRoot) != "" && session.WorkspaceMode == workspaceModeWorkspace {
+		cfChanges, cfErr := inspectWorkspaceControlFileChanges(sessionDirForRecord(stateRoot, session), session)
+		if cfErr != nil {
+			controlFilesDirty = true
+		} else if cfChanges.Dirty() {
+			controlFilesDirty = true
+			changedControlFiles = cfChanges.AllChanged()
+		}
+	}
 	return sessionStatusOutput{
-		ID:            session.ID,
-		Name:          session.Name,
-		Runtime:       session.Runtime,
-		Host:          host,
-		WorkspaceMode: session.WorkspaceMode,
-		ContainerName: session.ContainerName,
-		ContainerPath: session.ContainerProjectPath,
-		ContainerHome: session.ContainerHome,
-		WorkspacePath: session.RepoPath,
-		Branch:        session.Branch,
-		BaseCommit:    session.BaseCommit,
-		Owner:         session.Owner,
-		Labels:        maps.Clone(session.Labels),
-		Profile:       session.Profile,
-		Offline:       session.Offline,
-		Image:         session.Image,
-		Status:        session.Status,
-		Ports:         ports,
-		Repos:         repos,
+		ID:                  session.ID,
+		Name:                session.Name,
+		Runtime:             session.Runtime,
+		Host:                host,
+		WorkspaceMode:       session.WorkspaceMode,
+		ContainerName:       session.ContainerName,
+		ContainerPath:       session.ContainerProjectPath,
+		ContainerHome:       session.ContainerHome,
+		WorkspacePath:       session.RepoPath,
+		Branch:              session.Branch,
+		BaseCommit:          session.BaseCommit,
+		Owner:               session.Owner,
+		Labels:              maps.Clone(session.Labels),
+		Profile:             session.Profile,
+		Offline:             session.Offline,
+		Image:               session.Image,
+		Status:              session.Status,
+		Ports:               ports,
+		Repos:               repos,
+		ControlFilesDirty:   controlFilesDirty,
+		ChangedControlFiles: changedControlFiles,
 	}
 }
 
@@ -167,6 +184,10 @@ func (a *App) newStatusCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stateRoot, err := cfg.StateRootPath()
+			if err != nil {
+				return err
+			}
 			store, err := a.openConfiguredStateStore(cfg)
 			if err != nil {
 				return err
@@ -180,7 +201,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 				}
 				reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, []sessionRecord{session})
 				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, reconciled[0])
-				out := buildSessionStatusOutput(cmd.Context(), reconciled[0], "local", ports)
+				out := buildSessionStatusOutput(cmd.Context(), stateRoot, reconciled[0], "local", ports)
 				if jsonOutput {
 					return json.NewEncoder(a.out).Encode(out)
 				}
@@ -196,7 +217,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 			results := make([]sessionStatusOutput, 0, len(reconciled))
 			for _, session := range reconciled {
 				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, session)
-				results = append(results, buildSessionStatusOutput(cmd.Context(), session, "local", ports))
+				results = append(results, buildSessionStatusOutput(cmd.Context(), stateRoot, session, "local", ports))
 			}
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(results)
@@ -248,11 +269,27 @@ func (a *App) printSessionStatusWithHost(s sessionStatusOutput, hostPrefix strin
 	}
 	a.printPublishedPorts(s.Ports)
 	for _, r := range s.Repos {
-		state := "clean"
-		if r.Dirty {
+		var state string
+		switch {
+		case r.Status == repoStatusUnknown || r.InspectionError != "":
+			if r.InspectionError != "" {
+				state = fmt.Sprintf("unknown (%s)", r.InspectionError)
+			} else {
+				state = repoStatusUnknown
+			}
+		case r.Dirty:
 			state = fmt.Sprintf("dirty (staged:%d unstaged:%d untracked:%d)", r.Staged, r.Unstaged, r.Untracked)
+		default:
+			state = repoStatusClean
 		}
 		_, _ = fmt.Fprintf(a.out, "  repo %-20s branch=%-24s ahead=%d behind=%d %s\n", r.Name, r.Branch, r.Ahead, r.Behind, state)
+	}
+	if s.ControlFilesDirty || len(s.ChangedControlFiles) > 0 {
+		if len(s.ChangedControlFiles) > 0 {
+			_, _ = fmt.Fprintf(a.out, "  control-files dirty (%d changed: %s)\n", len(s.ChangedControlFiles), strings.Join(s.ChangedControlFiles, ", "))
+		} else {
+			_, _ = fmt.Fprintln(a.out, "  control-files dirty")
+		}
 	}
 }
 
@@ -287,6 +324,10 @@ func (a *App) newDiffCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stateRoot, err := cfg.StateRootPath()
+			if err != nil {
+				return err
+			}
 			store, err := a.openConfiguredStateStore(cfg)
 			if err != nil {
 				return err
@@ -303,8 +344,8 @@ func (a *App) newDiffCommand() *cobra.Command {
 				return err
 			}
 
-			result := make(map[string]repoDiffOutput, len(selected))
-			names := make([]string, 0, len(selected))
+			result := make(map[string]repoDiffOutput, len(selected)+1)
+			names := make([]string, 0, len(selected)+1)
 			for _, repo := range selected {
 				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), repo, session.BaseCommit, statOnly)
 				if diffErr != nil {
@@ -312,6 +353,25 @@ func (a *App) newDiffCommand() *cobra.Command {
 				}
 				result[repo.Name] = diffOut
 				names = append(names, repo.Name)
+			}
+			var controlKey string
+			if len(parseRepoList(repoFilter)) == 0 && session.WorkspaceMode == workspaceModeWorkspace {
+				cfChanges, cfErr := inspectWorkspaceControlFileChanges(sessionDirForRecord(stateRoot, session), session)
+				if cfErr != nil {
+					return cfErr
+				}
+				if cfChanges.Dirty() {
+					cfDiff, diffErr := computeWorkspaceControlFilesDiff(cmd.Context(), session, cfChanges, statOnly)
+					if diffErr != nil {
+						return diffErr
+					}
+					controlKey = controlFilesDiffKey
+					if _, exists := result[controlKey]; exists {
+						controlKey = "(" + controlFilesDiffKey + ")"
+					}
+					result[controlKey] = cfDiff
+					names = append(names, controlKey)
+				}
 			}
 			sort.Strings(names)
 
@@ -321,11 +381,15 @@ func (a *App) newDiffCommand() *cobra.Command {
 
 			for i, name := range names {
 				entry := result[name]
-				if len(names) > 1 {
+				if len(names) > 1 || (controlKey != "" && name == controlKey) {
 					if i > 0 {
 						_, _ = fmt.Fprintln(a.out)
 					}
-					_, _ = fmt.Fprintf(a.out, "=== %s (%s) ===\n", name, entry.Branch)
+					if controlKey != "" && name == controlKey {
+						_, _ = fmt.Fprintln(a.out, "=== control-files ===")
+					} else {
+						_, _ = fmt.Fprintf(a.out, "=== %s (%s) ===\n", name, entry.Branch)
+					}
 				}
 				if statOnly {
 					_, _ = fmt.Fprint(a.out, entry.Stat)
