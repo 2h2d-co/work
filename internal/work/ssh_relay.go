@@ -17,15 +17,24 @@ import (
 )
 
 const (
-	containerSSHRelayDir  = "/run/work-ssh"
-	containerSSHRelaySock = "/run/work-ssh/agent.sock"
+	containerSSHRelayDir             = "/run/work-ssh"
+	maxSSHRelaySocketPathLen         = 100
+	sampleSSHRelaySocketName         = "agent-12345678.sock"
+	linuxUnsignedGitConfigParameters = "'commit.gpgsign=false' 'tag.gpgsign=false'"
 
 	defaultImageUID = 1000
 	defaultImageGID = 1000
 )
 
-func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
-	return filepath.Join(sessionDirForRecord(stateRoot, session), "run")
+func sessionSSHRelayShortID(sessionID string) string {
+	compact := strings.ReplaceAll(strings.TrimSpace(sessionID), "-", "")
+	if len(compact) > 12 {
+		compact = compact[:12]
+	}
+	if compact == "" {
+		return "session"
+	}
+	return compact
 }
 
 func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
@@ -59,14 +68,53 @@ func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
 	return runRoot, nil
 }
 
-// prepareLinuxSSHRelayDir creates <sessionDir>/run (0700) on Linux Docker when
-// SSH agent forwarding is enabled so containers mount a stable directory at
-// /run/work-ssh rather than an ephemeral host SSH_AUTH_SOCK path.
-func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, sessionDir string) (string, error) {
-	if goos != "linux" || rtName != runtimeDocker || !sshEnabled || strings.TrimSpace(sessionDir) == "" {
+func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
+	return sessionSSHRelayDirWithTemp(stateRoot, session, os.TempDir(), os.Getuid())
+}
+
+func sessionSSHRelayDirWithTemp(stateRoot string, session sessionRecord, tempDir string, uid int) string {
+	shortID := sessionSSHRelayShortID(session.ID)
+	if strings.TrimSpace(stateRoot) != "" {
+		dir := filepath.Join(stateRoot, "run", shortID)
+		if len(filepath.Join(dir, sampleSSHRelaySocketName)) < maxSSHRelaySocketPathLen {
+			return dir
+		}
+	}
+	uidDir := fmt.Sprintf("work-ssh-%d", uid)
+	fallback := filepath.Join(tempDir, uidDir, shortID)
+	if len(filepath.Join(fallback, sampleSSHRelaySocketName)) < maxSSHRelaySocketPathLen {
+		return fallback
+	}
+	return filepath.Join(string(filepath.Separator)+"tmp", uidDir, shortID)
+}
+
+func cleanupSessionSSHRelayDir(stateRoot string, session sessionRecord) {
+	if strings.TrimSpace(session.ID) == "" {
+		return
+	}
+	_ = os.RemoveAll(sessionSSHRelayDir(stateRoot, session))
+}
+
+func isLinuxDockerSSHRelay(goos string, rtName string, sshEnabled bool) bool {
+	return goos == "linux" && rtName == runtimeDocker && sshEnabled
+}
+
+// prepareLinuxSSHRelayDir creates a short private relay directory (0700) on
+// Linux Docker when SSH agent forwarding is enabled so containers mount a
+// stable directory at /run/work-ssh whose Unix socket paths stay well within
+// Linux's 107-byte sockaddr_un.sun_path limit.
+func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateRoot string, session sessionRecord) (string, error) {
+	if !isLinuxDockerSSHRelay(goos, rtName, sshEnabled) || strings.TrimSpace(session.ID) == "" {
 		return "", nil
 	}
-	runDir := filepath.Join(sessionDir, "run")
+	runDir := sessionSSHRelayDir(stateRoot, session)
+	parentDir := filepath.Dir(runDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return "", fmt.Errorf("create session ssh relay parent dir %s: %w", parentDir, err)
+	}
+	if err := ensurePrivateDir(parentDir, "session ssh relay parent directory"); err != nil {
+		return "", err
+	}
 	runRoot, err := openPrivateSSHRelayRoot(runDir, "session ssh relay directory")
 	if err != nil {
 		return "", err
@@ -350,6 +398,9 @@ func (r *sshAgentRelay) Stop() error {
 }
 
 func sessionSSHEnabled(cfg *Config, session sessionRecord) bool {
+	if cfg == nil {
+		return false
+	}
 	var projectCfg ProjectConfig
 	if strings.TrimSpace(session.SourcePath) != "" {
 		if loaded, ok, err := loadProjectConfig(session.SourcePath); err == nil && ok {
@@ -376,6 +427,34 @@ func appendSSHAuthSockEnv(env []string, relaySock string) []string {
 	out = append(out, env...)
 	out = append(out, "SSH_AUTH_SOCK="+relaySock)
 	return out
+}
+
+func appendExecSSHEnv(cfg *Config, rt containerRuntime, session sessionRecord, env []string, relaySock string) []string {
+	rtName := ""
+	if rt != nil {
+		rtName = rt.Name()
+	}
+	return appendExecSSHEnvForOS(runtime.GOOS, rtName, sessionSSHEnabled(cfg, session), env, relaySock)
+}
+
+func appendExecSSHEnvForOS(goos string, rtName string, sshEnabled bool, env []string, relaySock string) []string {
+	out := appendSSHAuthSockEnv(env, relaySock)
+	if !isLinuxDockerSSHRelay(goos, rtName, sshEnabled) {
+		return out
+	}
+	for _, entry := range out {
+		if strings.HasPrefix(entry, "GIT_CONFIG_PARAMETERS=") {
+			return out
+		}
+	}
+	res := make([]string, 0, len(out)+1)
+	res = append(res, out...)
+	if strings.TrimSpace(relaySock) == "" {
+		res = append(res, "GIT_CONFIG_PARAMETERS="+linuxUnsignedGitConfigParameters)
+	} else {
+		res = append(res, "GIT_CONFIG_PARAMETERS=")
+	}
+	return res
 }
 
 func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session sessionRecord) (string, func()) {

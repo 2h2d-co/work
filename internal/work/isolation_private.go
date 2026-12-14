@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const rollbackCleanupTimeout = 15 * time.Second
 
 const (
 	isolationWorktree = "worktree"
@@ -256,4 +259,25 @@ func removeAttachedRepo(ctx context.Context, session sessionRecord, repo attache
 		return removeAllWithRetry(repo.WorktreePath)
 	}
 	return removeLinkedWorktreeInRoot(ctx, repo.SourcePath, session.RepoPath, repo.WorktreePath)
+}
+
+func newRollbackContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), rollbackCleanupTimeout)
+}
+
+func rollbackAttachedRepo(ctx context.Context, session sessionRecord, repo attachedRepo) {
+	cleanCtx, cancel := newRollbackContext(ctx)
+	defer cancel()
+	_ = removeAttachedRepo(cleanCtx, session, repo)
+	if repo.BranchCreated && !isPrivateIsolationSession(session) &&
+		strings.TrimSpace(repo.SourcePath) != "" &&
+		strings.TrimSpace(repo.Branch) != "" &&
+		strings.TrimSpace(repo.BaseCommit) != "" {
+		if tip, err := gitResolveCommit(cleanCtx, repo.SourcePath, "refs/heads/"+repo.Branch); err == nil && tip == repo.BaseCommit {
+			_ = deleteLocalGitBranch(cleanCtx, repo.SourcePath, repo.Branch, true)
+		}
+	}
 }

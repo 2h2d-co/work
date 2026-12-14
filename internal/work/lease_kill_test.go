@@ -242,9 +242,9 @@ func TestExecLeaseAndKillOnExitRemoteForwarding(t *testing.T) {
 	}
 
 	want := [][]string{
-		prependClientProtocolArgs([]string{"exec", "sess-1", "--lease", "ci-bot", "--", "make", "test"}),
-		prependClientProtocolArgs([]string{"exec", "sess-1", "--lease", "ci-bot", "--kill-on-exit=false", "--", "make", "test"}),
-		prependClientProtocolArgs([]string{"exec", "sess-1", "--kill-on-exit", "--", "make", "test"}),
+		prependClientProtocolArgs([]string{"exec", "sess-1", "--lease", "ci-bot", "--remote-json-errors", "--watchdog-stdin", "--", "make", "test"}),
+		prependClientProtocolArgs([]string{"exec", "sess-1", "--lease", "ci-bot", "--kill-on-exit=false", "--remote-json-errors", "--", "make", "test"}),
+		prependClientProtocolArgs([]string{"exec", "sess-1", "--kill-on-exit", "--remote-json-errors", "--watchdog-stdin", "--", "make", "test"}),
 	}
 	if len(calls) != len(want) {
 		t.Fatalf("got %d remote calls, want %d", len(calls), len(want))

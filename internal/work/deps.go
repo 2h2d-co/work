@@ -950,7 +950,7 @@ func (a *App) completeContainerDepsForSessionWithStore(
 				return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
 		}
-		if err := a.completeSingleContainerDepTarget(ctx, rt, session, item); err != nil {
+		if err := a.completeSingleContainerDepTarget(ctx, effectiveCfg, rt, session, item); err != nil {
 			return err
 		}
 	}
@@ -959,6 +959,7 @@ func (a *App) completeContainerDepsForSessionWithStore(
 
 func (a *App) completeSingleContainerDepTarget(
 	ctx context.Context,
+	cfg *Config,
 	rt containerRuntime,
 	session sessionRecord,
 	item pendingDepTarget,
@@ -997,11 +998,15 @@ func (a *App) completeSingleContainerDepTarget(
 		a.verbosef("deps miss for %s/%s (%s); running %q in container", item.repo.Name, item.spec.ID, item.cacheHash, item.spec.Command)
 	}
 
+	relaySock, stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+	execEnv := appendExecSSHEnv(cfg, rt, session, nil, relaySock)
 	execErr := rt.Exec(ctx, containerExecSpec{
 		ContainerName: session.ContainerName,
 		Workdir:       item.containerWorkdir,
+		Env:           execEnv,
 		Command:       []string{session.Shell, "-lc", item.spec.Command},
 	}, nil, a.errOut, a.errOut)
+	stopRelay()
 	if execErr != nil {
 		if item.spec.Explicit {
 			return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("dependency install for %s/%s (%q) failed: %v", item.repo.Name, item.spec.ID, item.spec.Command, execErr), execErr)

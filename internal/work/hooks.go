@@ -121,10 +121,14 @@ func (a *App) executeHookCommands(
 	if shell == "" {
 		shell = "/bin/bash"
 	}
+	relaySock, stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, session)
+	defer stopRelay()
+	execEnv := appendExecSSHEnv(cfg, rt, session, nil, relaySock)
 	for _, cmd := range commands {
 		if err := rt.Exec(ctx, containerExecSpec{
 			ContainerName: session.ContainerName,
 			Workdir:       workdir,
+			Env:           execEnv,
 			Command:       []string{shell, "-lc", cmd},
 		}, nil, a.errOut, a.errOut); err != nil {
 			return fmt.Errorf("work.toml %s hook %q failed: %w", event, cmd, err)

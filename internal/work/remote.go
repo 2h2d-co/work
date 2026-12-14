@@ -96,52 +96,156 @@ func shellQuote(value string) string {
 }
 
 func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string) error {
-	return a.dispatchRemoteWithOptionsTo(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.out)
+	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, a.out)
 }
 
 func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdout io.Writer) error {
+	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, stdout)
+}
+
+func isRemoteExecCommand(remoteWorkArgs []string) bool {
+	for i := 0; i < len(remoteWorkArgs); i++ {
+		arg := remoteWorkArgs[i]
+		if arg == "--" {
+			return false
+		}
+		if arg == clientProtocolFlag {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, clientProtocolFlag+"=") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		return arg == "exec"
+	}
+	return false
+}
+
+func shouldBufferRemoteStderr(remoteWorkArgs []string) bool {
+	if isRemoteExecCommand(remoteWorkArgs) {
+		return false
+	}
+	hasJSON := false
+	hasProgressJSON := false
+	for i := 0; i < len(remoteWorkArgs); i++ {
+		arg := remoteWorkArgs[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--json":
+			hasJSON = true
+		case strings.HasPrefix(arg, "--json="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--json="))
+			hasJSON = strings.EqualFold(val, "true") || val == "1"
+		case arg == "--progress" && i+1 < len(remoteWorkArgs):
+			i++
+			if strings.EqualFold(strings.TrimSpace(remoteWorkArgs[i]), progressModeJSON) {
+				hasProgressJSON = true
+			}
+		case strings.HasPrefix(arg, "--progress="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--progress="))
+			if strings.EqualFold(val, progressModeJSON) {
+				hasProgressJSON = true
+			}
+		}
+	}
+	return hasJSON && !hasProgressJSON
+}
+
+func isSSHTransportExit255(err error) bool {
+	var exitErr ExitError
+	return errors.As(err, &exitErr) && exitErr.Code == 255
+}
+
+func formatRemoteTransportError(host string, stderrText string) string {
+	trimmed := strings.TrimSpace(stderrText)
+	if trimmed == "" {
+		return fmt.Sprintf("remote transport to %s failed", host)
+	}
+	return fmt.Sprintf("remote transport to %s failed: %s", host, trimmed)
+}
+
+func (a *App) dispatchRemoteWithOptionsIO(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdin io.Reader, stdout io.Writer) error {
 	cleanHost, err := validateRemoteHost(host)
 	if err != nil {
 		return err
 	}
 	protocolArgs := prependClientProtocolArgs(remoteWorkArgs)
-	allocateTTY := interactive && isTerminalReader(a.stdin)
+	allocateTTY := interactive && isTerminalReader(stdin)
 	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(protocolArgs))
+
+	isExec := isRemoteExecCommand(remoteWorkArgs)
+	bufferStderrOnly := shouldBufferRemoteStderr(remoteWorkArgs)
 
 	stderrCapture := &cappedBuffer{limit: remoteStderrCaptureLimit}
 	stderrWriter := io.Writer(stderrCapture)
-	if a.errOut != nil {
+	if a.errOut != nil && !bufferStderrOnly {
 		stderrWriter = io.MultiWriter(a.errOut, stderrCapture)
 	}
 
 	var runErr error
 	if a.remoteRunner != nil {
-		runErr = a.remoteRunner(ctx, cleanHost, allocateTTY, protocolArgs, a.stdin, stdout, stderrWriter)
+		runErr = a.remoteRunner(ctx, cleanHost, allocateTTY, protocolArgs, stdin, stdout, stderrWriter)
 	} else {
 		sshArgs, buildErr := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, protocolArgs)
 		if buildErr != nil {
 			return buildErr
 		}
 		runErr = runProcess(ctx, "ssh", sshArgs, processOptions{
-			Stdin:  a.stdin,
+			Stdin:  stdin,
 			Stdout: stdout,
 			Stderr: stderrWriter,
 		})
 	}
+	if runErr == nil {
+		return nil
+	}
 	stderrText := stderrCapture.String()
 	translated := translateRemoteProtocolError(cleanHost, runErr, stderrText)
-	if translated != nil && a.errOut != nil {
-		if env, ok := parseRemoteErrorEnvelope(stderrText); ok {
-			if _, isCLI := extractCLIError(translated); isCLI {
-				return ReportedError{Err: translated}
-			}
+	if translated == nil {
+		return nil
+	}
+	if env, ok := parseRemoteErrorEnvelope(stderrText); ok {
+		var cliErr error
+		if _, isCLI := extractCLIError(translated); isCLI {
+			cliErr = translated
+		} else {
 			exitCode := env.Error.ExitCode
 			var exitErr ExitError
 			if errors.As(translated, &exitErr) && exitErr.Code > 0 {
 				exitCode = exitErr.Code
 			}
-			return ReportedError{
-				Err: newCLIError(exitCode, env.Error.Code, env.Error.Message, translated),
+			cliErr = newCLIError(exitCode, env.Error.Code, env.Error.Message, translated)
+		}
+		if a.errOut != nil {
+			if bufferStderrOnly {
+				_ = WriteCLIError(a.errOut, cliErr, true)
+			}
+			return ReportedError{Err: cliErr}
+		}
+		return cliErr
+	}
+	if _, isCLI := extractCLIError(translated); !isCLI {
+		if !isExec && isSSHTransportExit255(translated) {
+			return newCLIError(
+				ExitRuntimeUnavailable,
+				ErrCodeTransportError,
+				formatRemoteTransportError(cleanHost, stderrText),
+				translated,
+			)
+		}
+		if bufferStderrOnly {
+			if trimmed := strings.TrimSpace(stderrText); trimmed != "" {
+				return newCLIError(
+					ExitCodeForError(translated),
+					ErrorCodeForError(translated),
+					trimmed,
+					translated,
+				)
 			}
 		}
 	}

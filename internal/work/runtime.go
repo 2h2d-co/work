@@ -422,7 +422,6 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []s
 			if strings.TrimSpace(spec.SSHRelayDir) != "" {
 				args = append(args,
 					"-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir,
-					"-e", "SSH_AUTH_SOCK="+containerSSHRelaySock,
 				)
 			} else if strings.TrimSpace(sshAuthSock) != "" {
 				args = append(args,

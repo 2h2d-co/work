@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,10 +28,11 @@ const (
 	containerControlAttachHelperPath = containerManifestMountDir + "/" + controlAttachHelperFileName
 	controlActionAttach              = "attach"
 
-	maxControlRequestBytes   = 16 * 1024
-	maxControlRequestIDLen   = 64
-	maxControlAttachRepos    = 128
-	controlSpoolPollInterval = 100 * time.Millisecond
+	maxControlRequestBytes          = 16 * 1024
+	maxControlRequestIDLen          = 64
+	maxControlAttachRepos           = 128
+	controlSpoolPollInterval        = 100 * time.Millisecond
+	controlWatcherHeartbeatInterval = 2 * time.Second
 )
 
 var (
@@ -71,11 +73,46 @@ if [ ! -d "$req_dir" ] || [ ! -d "$resp_dir" ]; then
 	exit 1
 fi
 
+watcher_mtime() {
+	mtime=""
+	if mtime=$(stat -c %Y "$1" 2>/dev/null); then
+		case "$mtime" in
+			""|*[!0-9]*) mtime="" ;;
+		esac
+	else
+		mtime=""
+	fi
+	if [ -z "$mtime" ]; then
+		if mtime=$(stat -f %m "$1" 2>/dev/null); then
+			case "$mtime" in
+				""|*[!0-9]*) mtime="" ;;
+			esac
+		else
+			mtime=""
+		fi
+	fi
+	printf '%s' "$mtime"
+}
+
 has_active_watcher() {
 	[ -d "$watchers_dir" ] || return 1
+	now=$(date +%s 2>/dev/null || true)
+	case "$now" in
+		""|*[!0-9]*) now="" ;;
+	esac
 	for f in "$watchers_dir"/*.alive; do
 		if [ -f "$f" ]; then
-			return 0
+			if [ -z "$now" ]; then
+				return 0
+			fi
+			mtime=$(watcher_mtime "$f")
+			if [ -z "$mtime" ]; then
+				return 0
+			fi
+			age=$((now - mtime))
+			if [ "$age" -le 10 ]; then
+				return 0
+			fi
 		fi
 	done
 	return 1
@@ -269,10 +306,62 @@ func prepareSessionControlDir(stateRoot string, session sessionRecord) (string, 
 		}
 	}
 
+	if watchersRoot, wErr := openRealSubdirRoot(controlRoot, controlWatchersDirName, "session control watchers directory"); wErr == nil {
+		sweepDeadControlWatcherMarkersInRoot(watchersRoot)
+		_ = watchersRoot.Close()
+	}
+
 	if canonical, err := evalSymlinksOrAbs(controlDir); err == nil {
 		controlDir = canonical
 	}
 	return controlDir, nil
+}
+
+func isHostPIDDead(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+func sweepDeadControlWatcherMarkers(watchersDir string) {
+	watchersRoot, err := openRealDirRoot(watchersDir, "session control watchers directory")
+	if err != nil {
+		return
+	}
+	defer func() { _ = watchersRoot.Close() }()
+	sweepDeadControlWatcherMarkersInRoot(watchersRoot)
+}
+
+func sweepDeadControlWatcherMarkersInRoot(watchersRoot *os.Root) {
+	entries, err := readDirInRoot(watchersRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".alive") {
+			continue
+		}
+		if err := validateRootEntryName(name); err != nil {
+			continue
+		}
+		info, lerr := watchersRoot.Lstat(name)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, rerr := readRegularFileInRoot(watchersRoot, name)
+		if rerr != nil {
+			continue
+		}
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if perr != nil || pid <= 0 {
+			continue
+		}
+		if isHostPIDDead(pid) {
+			_ = watchersRoot.Remove(name)
+		}
+	}
 }
 
 // writeControlAttachHelper writes (or removes when disabled) the POSIX sh
@@ -319,6 +408,7 @@ type controlSpoolWatcher struct {
 	watcherMarkerName string
 	watcherMarkerPath string
 	pollInterval      time.Duration
+	heartbeatInterval time.Duration
 	cancel            context.CancelFunc
 	done              chan struct{}
 	stopOnce          sync.Once
@@ -362,6 +452,7 @@ func startControlSpoolWatcher(
 		_ = controlRoot.Close()
 		return nil, err
 	}
+	sweepDeadControlWatcherMarkersInRoot(watchersRoot)
 	watcherID, err := newUUIDv4()
 	if err != nil {
 		_ = watchersRoot.Close()
@@ -403,6 +494,7 @@ func startControlSpoolWatcher(
 		watcherMarkerName: markerName,
 		watcherMarkerPath: filepath.Join(controlDir, controlWatchersDirName, markerName),
 		pollInterval:      controlSpoolPollInterval,
+		heartbeatInterval: controlWatcherHeartbeatInterval,
 		cancel:            cancel,
 		done:              make(chan struct{}),
 	}
@@ -461,6 +553,17 @@ func (a *App) maybeStartControlSpoolWatcher(
 	return watcher.Stop
 }
 
+func (w *controlSpoolWatcher) refreshWatcherMarker(now time.Time) {
+	if w == nil || w.watchersRoot == nil || strings.TrimSpace(w.watcherMarkerName) == "" {
+		return
+	}
+	info, err := w.watchersRoot.Lstat(w.watcherMarkerName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return
+	}
+	_ = w.watchersRoot.Chtimes(w.watcherMarkerName, now, now)
+}
+
 func (w *controlSpoolWatcher) loop(ctx context.Context) {
 	defer func() {
 		w.removeWatcherMarker()
@@ -472,12 +575,21 @@ func (w *controlSpoolWatcher) loop(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
+	heartbeatInterval := w.heartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = controlWatcherHeartbeatInterval
+	}
+	heartbeatTicker := time.NewTicker(heartbeatInterval)
+	defer heartbeatTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			w.pollOnce(ctx)
+		case now := <-heartbeatTicker.C:
+			w.refreshWatcherMarker(now)
 		}
 	}
 }
@@ -608,6 +720,9 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 	if err != nil {
 		return nil, nil, fmt.Errorf("load session %s: %w", w.session.ID, err)
 	}
+	if latest.Status == sessionStatusRemoving {
+		return nil, nil, fmt.Errorf("session %s is being removed", w.session.ID)
+	}
 	if !sessionControlEnabled(w.cfg, latest) {
 		return nil, nil, errors.New("control attach is disabled for this session (requires whole-workspace mode with read_only_workspace = false)")
 	}
@@ -683,7 +798,7 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 	newlyAttached, attachErr := attachReposToSession(ctx, &latest, toAttach, "", false)
 	rollbackNewlyAttached := func() {
 		for i := len(newlyAttached) - 1; i >= 0; i-- {
-			_ = removeAttachedRepo(ctx, latest, newlyAttached[i])
+			rollbackAttachedRepo(ctx, latest, newlyAttached[i])
 		}
 		latest.AttachedRepos = slices.Clone(origAttachedRepos)
 	}
@@ -726,7 +841,9 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 		return nil, nil, fmt.Errorf("persist attached repositories: %w", err)
 	}
 	if _, err := writeSessionManifest(w.stateRoot, w.cfg, latest); err != nil {
-		_ = w.store.updateSessionAttachedRepos(ctx, latest.ID, origAttachedRepos, time.Now())
+		cleanCtx, cancel := newRollbackContext(ctx)
+		_ = w.store.updateSessionAttachedRepos(cleanCtx, latest.ID, origAttachedRepos, time.Now())
+		cancel()
 		rollbackNewlyAttached()
 		return nil, nil, fmt.Errorf("refresh session manifest: %w", err)
 	}

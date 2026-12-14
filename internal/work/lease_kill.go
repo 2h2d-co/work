@@ -210,6 +210,8 @@ func wrapExecCommandForProcessGroupWithWatchdog(execID string, command []string)
 	const script = `exec 3<&0
 pidfile=$1
 shift
+wdflag="${pidfile}.eof"
+rm -f "$wdflag" 2>/dev/null || true
 if command -v setsid >/dev/null 2>&1; then
 	setsid sh -c 'echo $$ > "$1" 2>/dev/null || true; shift; exec "$@"' _ "$pidfile" "$@" </dev/null 3<&- &
 else
@@ -218,6 +220,7 @@ fi
 child=$!
 (
 	while IFS= read -r _ <&3; do :; done
+	: > "$wdflag" 2>/dev/null || true
 	p=$(cat "$pidfile" 2>/dev/null || echo "$child")
 	case "$p" in ""|*[!0-9]*) p=$child ;; esac
 	kill -TERM -- -"$p" 2>/dev/null || kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
@@ -230,8 +233,11 @@ wd=$!
 exec 3<&-
 wait "$child"
 rc=$?
-kill "$wd" 2>/dev/null || true
+if [ ! -f "$wdflag" ]; then
+	kill "$wd" 2>/dev/null || true
+fi
 wait "$wd" 2>/dev/null || true
+rm -f "$wdflag" 2>/dev/null || true
 exit "$rc"`
 	wrapped := make([]string, 0, len(command)+5)
 	wrapped = append(wrapped, "sh", "-c", script, "_", pidFile)
@@ -280,6 +286,20 @@ func buildCheckProcessGroupAliveCommand(pid int) []string {
 	return []string{"sh", "-c", script}
 }
 
+func isConfirmedProcessAbsentError(callCtx context.Context, execErr error) bool {
+	if execErr == nil {
+		return false
+	}
+	if callCtx != nil && callCtx.Err() != nil {
+		return false
+	}
+	if errors.Is(execErr, context.DeadlineExceeded) || errors.Is(execErr, context.Canceled) {
+		return false
+	}
+	var exitErr ExitError
+	return errors.As(execErr, &exitErr) && exitErr.Code == 1
+}
+
 // checkNoLiveTrackedExecPIDs inspects tracked PID files in execPIDsDir against
 // a running container before granting a new --lease. Dead or stale PID files
 // are removed automatically; any live tracked process group from a prior
@@ -317,6 +337,7 @@ func checkNoLiveTrackedExecPIDs(
 			ContainerName: containerName,
 			Command:       buildCheckProcessGroupAliveCommand(entry.PID),
 		}, nil, io.Discard, io.Discard)
+		confirmedAbsent := isConfirmedProcessAbsentError(checkCtx, execErr)
 		cancel()
 		if execErr == nil {
 			live = append(live, entry)
@@ -325,7 +346,16 @@ func checkNoLiveTrackedExecPIDs(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_ = os.Remove(entry.Path)
+		if confirmedAbsent {
+			_ = os.Remove(entry.Path)
+			continue
+		}
+		return newCLIError(
+			ExitRuntimeUnavailable,
+			ErrCodeRuntimeUnavailable,
+			fmt.Sprintf("unable to verify liveness of tracked exec %s (pid %d) in %s: %v", entry.ExecID, entry.PID, containerName, execErr),
+			execErr,
+		)
 	}
 	if len(live) == 0 {
 		return nil
@@ -567,9 +597,20 @@ func (a *App) newKillCommand() *cobra.Command {
 						Command:       buildSignalProcessGroupCommand(entry.PID, sig),
 					}, nil, io.Discard, io.Discard)
 					if execErr != nil {
-						_ = os.Remove(entry.Path)
-						stale = append(stale, entry.ExecID)
-						continue
+						if isConfirmedProcessAbsentError(cmd.Context(), execErr) {
+							_ = os.Remove(entry.Path)
+							stale = append(stale, entry.ExecID)
+							continue
+						}
+						if cmd.Context().Err() != nil {
+							return cmd.Context().Err()
+						}
+						return newCLIError(
+							ExitRuntimeUnavailable,
+							ErrCodeRuntimeUnavailable,
+							fmt.Sprintf("failed to signal tracked exec %s (pid %d) with SIG%s: %v", entry.ExecID, entry.PID, sig, execErr),
+							execErr,
+						)
 					}
 					killed = append(killed, killExecResult{
 						ExecID: entry.ExecID,

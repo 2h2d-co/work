@@ -477,7 +477,7 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if !slices.Equal(calls[0].args, prependClientProtocolArgs([]string{"on", "fix-bug", "--repos", "work", "--detach", "--json"})) {
 		t.Fatalf("call[0].args = %#v", calls[0].args)
 	}
-	if !slices.Equal(calls[1].args, prependClientProtocolArgs([]string{"exec", "sess-1", "--", "git", "status", "-s"})) {
+	if !slices.Equal(calls[1].args, prependClientProtocolArgs([]string{"exec", "sess-1", "--remote-json-errors", "--", "git", "status", "-s"})) {
 		t.Fatalf("call[1].args = %#v", calls[1].args)
 	}
 	if !slices.Equal(calls[2].args, prependClientProtocolArgs([]string{"stop", "sess-1"})) {

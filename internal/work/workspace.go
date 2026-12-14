@@ -261,8 +261,8 @@ func populateSessionWorkspace(
 	var attached []attachedRepo
 	cleanupWorktrees := func(cause error) error {
 		cleanupSession := sessionRecord{IsolationMode: isolationMode, RepoPath: workspacePath}
-		for _, repo := range attached {
-			_ = removeAttachedRepo(ctx, cleanupSession, repo)
+		for i := len(attached) - 1; i >= 0; i-- {
+			rollbackAttachedRepo(ctx, cleanupSession, attached[i])
 		}
 		return cause
 	}
@@ -472,11 +472,11 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 		}
 		repoCopied, copyErr := copyIgnoredFilesTracked(sourceRepo, repo.WorktreePath, copyEnv, nil)
 		if copyErr != nil {
-			_ = removeAttachedRepo(ctx, *session, repo)
+			rollbackAttachedRepo(ctx, *session, repo)
 			return newlyAttached, copyErr
 		}
 		if recErr := recordCopiedIgnoredFiles(filepath.Dir(filepath.Clean(session.RepoPath)), relRepo, repoCopied); recErr != nil {
-			_ = removeAttachedRepo(ctx, *session, repo)
+			rollbackAttachedRepo(ctx, *session, repo)
 			return newlyAttached, recErr
 		}
 		session.AttachedRepos = append(session.AttachedRepos, repo)
@@ -1552,13 +1552,15 @@ func buildContainerStartSpec(
 	}
 	mounts = append(mounts, identityMounts...)
 
-	sshRelayDir, err := prepareLinuxSSHRelayDir(runtime.GOOS, rtName, sshEnabled, sessionDir)
+	sshRelayDir, err := prepareLinuxSSHRelayDir(runtime.GOOS, rtName, sshEnabled, stateRoot, session)
 	if err != nil {
 		return containerStartSpec{}, err
 	}
 
-	hasActiveSSHAgent := sshEnabled && strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")) != ""
-	gitOverrides = appendUnsignedCommitOverrides(gitOverrides, hasActiveSSHAgent)
+	if !isLinuxDockerSSHRelay(runtime.GOOS, rtName, sshEnabled) {
+		hasActiveSSHAgent := sshEnabled && strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")) != ""
+		gitOverrides = appendUnsignedCommitOverrides(gitOverrides, hasActiveSSHAgent)
+	}
 
 	sessionMiseDataDir := path.Join(containerHome, ".local", "share", "mise")
 	env := []string{

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -215,11 +216,23 @@ func TestV051ConditionalCommitGPGSign(t *testing.T) {
 		return spec, session.HomePath
 	}
 
-	// 1. SSH enabled, but no SSH_AUTH_SOCK -> commit.gpgsign=false and tag.gpgsign=false, preserving user.name/email.
+	// 1. SSH enabled, but no SSH_AUTH_SOCK -> on macOS Docker, commit.gpgsign=false and
+	//    tag.gpgsign=false are set at container creation; on Linux Docker, they are computed
+	//    dynamically per-exec via GIT_CONFIG_PARAMETERS instead of frozen at creation.
 	noSockSpec, noSockHome := buildSpec(true, "")
 	noSockGit := parseGitConfigEnvPairs(noSockSpec.Env)
-	if !slices.Contains(noSockGit["commit.gpgsign"], "false") || !slices.Contains(noSockGit["tag.gpgsign"], "false") {
-		t.Fatalf("expected commit.gpgsign=false and tag.gpgsign=false when SSH_AUTH_SOCK is empty, got %+v", noSockGit)
+	if runtime.GOOS == "linux" {
+		if _, frozen := noSockGit["commit.gpgsign"]; frozen {
+			t.Fatalf("Linux Docker must not freeze commit.gpgsign at container creation when SSH is enabled: %+v", noSockGit)
+		}
+		execNoRelay := appendExecSSHEnvForOS("linux", runtimeDocker, true, nil, "")
+		if !slices.Contains(execNoRelay, "GIT_CONFIG_PARAMETERS="+linuxUnsignedGitConfigParameters) {
+			t.Fatalf("expected dynamic Linux unsigned commit override when relay is absent, got %v", execNoRelay)
+		}
+	} else {
+		if !slices.Contains(noSockGit["commit.gpgsign"], "false") || !slices.Contains(noSockGit["tag.gpgsign"], "false") {
+			t.Fatalf("expected commit.gpgsign=false and tag.gpgsign=false when SSH_AUTH_SOCK is empty, got %+v", noSockGit)
+		}
 	}
 	copiedCfg, err := os.ReadFile(filepath.Clean(filepath.Join(noSockHome, ".gitconfig")))
 	if err != nil {

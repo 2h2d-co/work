@@ -694,8 +694,8 @@ func TestDockerHardeningAndLinuxSSHRelayArgs(t *testing.T) {
 	if !containsFlagPair(args, "-v", "/state/proj/s1/run:/run/work-ssh") {
 		t.Fatalf("missing Linux SSH relay dir mount: %v", args)
 	}
-	if !containsFlagPair(args, "-e", "SSH_AUTH_SOCK=/run/work-ssh/agent.sock") {
-		t.Fatalf("missing container SSH_AUTH_SOCK relay env: %v", args)
+	if containsFlagPair(args, "-e", "SSH_AUTH_SOCK=/run/work-ssh/agent.sock") {
+		t.Fatalf("must not inject dangling static SSH_AUTH_SOCK=/run/work-ssh/agent.sock env: %v", args)
 	}
 	for _, a := range args {
 		if strings.Contains(a, "ssh-ephemeral") {

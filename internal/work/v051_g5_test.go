@@ -218,7 +218,8 @@ func TestV051RemoteJSONErrorNoDoubleEnvelope(t *testing.T) {
 		t.Fatalf("ExitCodeForError(cmdErr) = %d, want %d", ExitCodeForError(cmdErr), ExitNotFound)
 	}
 
-	// Verify plain transport failure (no remote ErrorEnvelope) still emits a JSON envelope.
+	// Verify plain SSH transport failure (exit 255, no remote ErrorEnvelope) exits 5
+	// with a single strictly valid JSON ErrorEnvelope and no raw SSH noise on stderr.
 	out.Reset()
 	errOut.Reset()
 	appTransport := newTestAppWithFakes(&out, &errOut, nil, func(_ context.Context, _ string, _ bool, _ []string, _ io.Reader, _, stderr io.Writer) error {
@@ -226,10 +227,17 @@ func TestV051RemoteJSONErrorNoDoubleEnvelope(t *testing.T) {
 		return ExitError{Code: 255, Err: errors.New("ssh exited with exit status 255")}
 	})
 	transportCode := appTransport.execute([]string{"list", "--host", "remote-box", "--json"})
-	if transportCode != 255 {
-		t.Fatalf("transportCode = %d, want 255", transportCode)
+	if transportCode != ExitRuntimeUnavailable {
+		t.Fatalf("transportCode = %d, want %d", transportCode, ExitRuntimeUnavailable)
 	}
-	if !strings.Contains(errOut.String(), `"error":{`) {
-		t.Fatalf("expected WriteCLIError JSON envelope on plain ssh failure, got %q", errOut.String())
+	var transportEnv ErrorEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(errOut.String())), &transportEnv); err != nil {
+		t.Fatalf("expected strictly valid single JSON ErrorEnvelope on SSH 255 (%v), got %q", err, errOut.String())
+	}
+	if transportEnv.Error.Code != ErrCodeTransportError || transportEnv.Error.ExitCode != ExitRuntimeUnavailable {
+		t.Fatalf("unexpected transport ErrorEnvelope: %+v", transportEnv)
+	}
+	if !strings.Contains(transportEnv.Error.Message, "Connection refused") {
+		t.Fatalf("expected SSH diagnostic in transport ErrorEnvelope message, got %q", transportEnv.Error.Message)
 	}
 }

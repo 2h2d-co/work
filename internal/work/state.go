@@ -50,6 +50,7 @@ type attachedRepo struct {
 	BranchCreated bool   `json:"branch_created,omitempty"`
 	BaseCommit    string `json:"base_commit,omitempty"`
 	GitDir        string `json:"git_dir"`
+	PendingPrep   bool   `json:"pending_prep,omitempty"`
 }
 
 type sessionRecord struct {

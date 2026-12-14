@@ -253,13 +253,16 @@ func (a *App) runForkLocal(
 
 	containerStarted := false
 	cleanupOnFailure := func(cause error) error {
+		cleanCtx, cancel := newRollbackContext(ctx)
+		defer cancel()
 		if containerStarted {
-			a.unregisterSessionPitchfork(ctx, cfg, newSession)
-			_ = rt.Remove(ctx, newSession.ContainerName)
+			a.unregisterSessionPitchfork(cleanCtx, cfg, newSession)
+			_ = rt.Remove(cleanCtx, newSession.ContainerName)
 		}
-		_ = store.deleteSession(ctx, newSession.ID)
+		_ = store.deleteSession(cleanCtx, newSession.ID)
 		unlockNew()
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		cleanupSessionArtifacts(cleanCtx, newSession, newSessionRoot)
+		cleanupSessionSSHRelayDir(stateRoot, newSession)
 		return cause
 	}
 
@@ -273,6 +276,10 @@ func (a *App) runForkLocal(
 	if err != nil {
 		unlockSrc()
 		return cleanupOnFailure(formatSessionLookupError(opts.SrcRef, err))
+	}
+	if srcSession.Status == sessionStatusRemoving {
+		unlockSrc()
+		return cleanupOnFailure(formatSessionLookupError(opts.SrcRef, errSessionNotFound))
 	}
 
 	if err := populateForkedWorkspace(ctx, projectCfg, srcSession, opts, &newSession); err != nil {
@@ -420,7 +427,7 @@ func (a *App) finishForkSession(
 	return rt.Exec(ctx, containerExecSpec{
 		ContainerName: newSession.ContainerName,
 		Workdir:       newSession.ContainerProjectPath,
-		Env:           appendSSHAuthSockEnv(nil, relaySock),
+		Env:           appendExecSSHEnv(cfg, rt, newSession, nil, relaySock),
 		Command:       []string{newSession.Shell, "-l"},
 		Interactive:   true,
 		TTY:           isTerminalReader(a.stdin),
@@ -543,8 +550,8 @@ func populateForkedWorkspace(
 	var attached []attachedRepo
 	cleanupWorktrees := func(cause error) error {
 		cleanupSession := sessionRecord{IsolationMode: isolationMode, RepoPath: workspacePath}
-		for _, repo := range attached {
-			_ = removeAttachedRepo(ctx, cleanupSession, repo)
+		for i := len(attached) - 1; i >= 0; i-- {
+			rollbackAttachedRepo(ctx, cleanupSession, attached[i])
 		}
 		return cause
 	}

@@ -17,6 +17,7 @@ const (
 	sessionStatusStarting = "starting"
 	sessionStatusRunning  = "running"
 	sessionStatusStopped  = "stopped"
+	sessionStatusRemoving = "removing"
 )
 
 var skippedWorkspaceDirs = map[string]struct{}{
