@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.5.2] - 2026-12-14
+
 ### Changed
 
 - Default the built-in `restricted` profile to `isolation = "private"` (still overridable via `--isolation worktree`), isolate `~/.codex` and `~/.gemini/antigravity-cli` into the disposable session home with zero host bind mounts in `restricted` and `review` profiles, mount discovered host package caches read-only in `review` profiles (with writable per-session `XDG_CACHE_HOME` and `GOCACHE`), and skip host-home cache discovery in `restricted` profiles in favor of `<state.root>/cache` or `state.cache_root`.
