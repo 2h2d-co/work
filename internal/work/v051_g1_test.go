@@ -322,6 +322,7 @@ func TestSessionHomeAllowlistsPiAndClaude(t *testing.T) {
 		hostHome,
 		[]string{"/dev/ws"},
 		nil,
+		false,
 	)
 	if err != nil {
 		t.Fatalf("prepareSessionHomeAndMounts failed: %v", err)

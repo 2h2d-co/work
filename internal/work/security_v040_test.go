@@ -273,7 +273,7 @@ func TestBuiltinProfilesOverridesExtendsAndCycles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restricted.SSH || restricted.Network != networkDefault || restricted.ReadOnlyWorkspace {
+	if restricted.SSH || restricted.Network != networkDefault || restricted.ReadOnlyWorkspace || restricted.Isolation != isolationPrivate {
 		t.Fatalf("restricted profile = %+v", restricted)
 	}
 	if !restricted.Tools.PiEnabled() || !restricted.Tools.AgyEnabled() || !restricted.Tools.CodexEnabled() || !restricted.Tools.ClaudeEnabled() {

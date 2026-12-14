@@ -116,7 +116,7 @@ func TestV051WritableCacheMountWithoutCacheRoot(t *testing.T) {
 	emptyHome := t.TempDir()
 	stateRoot := filepath.Join(t.TempDir(), "state")
 
-	mounts, env := discoverHostCacheMounts(emptyHome, "", stateRoot, "linux")
+	mounts, env := discoverHostCacheMounts(cacheMountOptions{HostHome: emptyHome, StateRoot: stateRoot, GOOS: "linux"})
 	wantRoot := filepath.Join(stateRoot, "cache")
 	if !slices.Contains(mounts, mountSpec{Source: wantRoot, Target: "/cache", ReadOnly: false}) {
 		t.Fatalf("expected writable /cache mount from %s, got %+v", wantRoot, mounts)
@@ -149,7 +149,7 @@ func TestV051WritableCacheMountWithoutCacheRoot(t *testing.T) {
 		}
 	}
 	stateRoot2 := filepath.Join(t.TempDir(), "state2")
-	mounts2, env2 := discoverHostCacheMounts(popHome, "", stateRoot2, "linux")
+	mounts2, env2 := discoverHostCacheMounts(cacheMountOptions{HostHome: popHome, StateRoot: stateRoot2, GOOS: "linux"})
 	if len(mounts2) == 0 || mounts2[0].Target != "/cache" || mounts2[0].ReadOnly {
 		t.Fatalf("expected writable /cache root mount first, got %+v", mounts2)
 	}

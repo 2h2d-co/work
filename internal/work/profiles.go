@@ -49,18 +49,26 @@ type ProfileConfig struct {
 }
 
 type resolvedProfile struct {
-	Name              string
-	SSH               bool
-	SSHExplicit       bool
-	Network           string
-	Isolation         string
-	ReadOnlyRoot      *bool
-	ReadOnlyWorkspace bool
-	Tools             ToolsConfig
-	ToolsAllowlist    []string
-	ToolsExplicit     bool
-	EnvPassthrough    []string
-	PidsLimit         int
+	Name                  string
+	SSH                   bool
+	SSHExplicit           bool
+	Network               string
+	Isolation             string
+	ReadOnlyRoot          *bool
+	ReadOnlyWorkspace     bool
+	IsolateHostAgentState bool
+	Tools                 ToolsConfig
+	ToolsAllowlist        []string
+	ToolsExplicit         bool
+	EnvPassthrough        []string
+	PidsLimit             int
+}
+
+func profileIsolatesHostAgentState(profile resolvedProfile) bool {
+	return profile.IsolateHostAgentState ||
+		profile.ReadOnlyWorkspace ||
+		profile.Name == profileRestricted ||
+		profile.Name == profileReview
 }
 
 func builtinProfileBase(name string) (resolvedProfile, bool) {
@@ -75,23 +83,26 @@ func builtinProfileBase(name string) (resolvedProfile, bool) {
 		}, true
 	case profileRestricted:
 		return resolvedProfile{
-			Name:              profileRestricted,
-			SSH:               false,
-			SSHExplicit:       true,
-			Network:           networkDefault,
-			ReadOnlyWorkspace: false,
-			ToolsAllowlist:    slices.Clone(codingAgentToolNames),
-			ToolsExplicit:     false,
+			Name:                  profileRestricted,
+			SSH:                   false,
+			SSHExplicit:           true,
+			Network:               networkDefault,
+			Isolation:             isolationPrivate,
+			ReadOnlyWorkspace:     false,
+			IsolateHostAgentState: true,
+			ToolsAllowlist:        slices.Clone(codingAgentToolNames),
+			ToolsExplicit:         false,
 		}, true
 	case profileReview:
 		return resolvedProfile{
-			Name:              profileReview,
-			SSH:               false,
-			SSHExplicit:       true,
-			Network:           networkNone,
-			ReadOnlyWorkspace: true,
-			ToolsAllowlist:    slices.Clone(codingAgentToolNames),
-			ToolsExplicit:     false,
+			Name:                  profileReview,
+			SSH:                   false,
+			SSHExplicit:           true,
+			Network:               networkNone,
+			ReadOnlyWorkspace:     true,
+			IsolateHostAgentState: true,
+			ToolsAllowlist:        slices.Clone(codingAgentToolNames),
+			ToolsExplicit:         false,
 		}, true
 	default:
 		return resolvedProfile{}, false

@@ -228,7 +228,7 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"}, nil)
+	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatalf("missing scoped Pi notes-telemetry mount: %+v", mounts)
 	}
 
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, "", "", "linux")
+	cacheMounts, cacheEnv := discoverHostCacheMounts(cacheMountOptions{HostHome: hostHome, GOOS: "linux"})
 	if len(cacheMounts) < 2 {
 		t.Fatalf("expected npm and uv cache mounts, got %+v", cacheMounts)
 	}

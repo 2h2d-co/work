@@ -28,7 +28,7 @@ func TestDiscoverHostCacheMountsNeverMountsHostMiseDataDir(t *testing.T) {
 	}
 
 	stateRoot := filepath.Join(t.TempDir(), "state")
-	mounts, env := discoverHostCacheMounts(home, "", stateRoot, "darwin")
+	mounts, env := discoverHostCacheMounts(cacheMountOptions{HostHome: home, StateRoot: stateRoot, GOOS: "darwin"})
 	for _, m := range mounts {
 		if strings.Contains(m.Source, filepath.Join(".local", "share", "mise")) {
 			t.Fatalf("host MISE_DATA_DIR must never be mounted into Linux containers: %+v", m)
@@ -50,7 +50,7 @@ func TestDiscoverHostCacheMountsNeverMountsHostMiseDataDir(t *testing.T) {
 
 func TestDiscoverHostCacheMountsUsesExplicitCacheRoot(t *testing.T) {
 	cacheRoot := filepath.Join(t.TempDir(), "srv-cache")
-	mounts, env := discoverHostCacheMounts("/ignored", cacheRoot, "", "linux")
+	mounts, env := discoverHostCacheMounts(cacheMountOptions{HostHome: "/ignored", CacheRootOverride: cacheRoot, GOOS: "linux"})
 	if len(mounts) != 1 || mounts[0].Source != cacheRoot || mounts[0].Target != containerCacheMountPoint || mounts[0].ReadOnly {
 		t.Fatalf("expected writable root cache mount at %s, got %+v", containerCacheMountPoint, mounts)
 	}
@@ -215,7 +215,7 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 
 	enable := true
 	tools := ToolsConfig{Azure: &enable, Cloudflare: &enable}
-	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"}, nil)
+	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

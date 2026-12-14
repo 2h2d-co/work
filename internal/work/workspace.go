@@ -21,6 +21,8 @@ const (
 	maxControlFileSizeBytes  = 16 * 1024 * 1024
 	containerCacheMountPoint = "/cache"
 	containerMiseDataDir     = "/mise"
+	maxGitModulesWalkDepth   = 16
+	maxGitModulesWalkEntries = 4096
 )
 
 type workspaceTarget struct {
@@ -711,12 +713,29 @@ var codexReadOnlyOverlays = []string{
 	"automations",
 }
 
+var codexIsolatedFiles = []string{
+	"auth.json",
+	"config.toml",
+	"AGENTS.md",
+	"models_cache.json",
+}
+
 var agyReadOnlyOverlays = []string{
 	"settings.json",
 	"statusline.sh",
 	"bin",
 	"builtin",
 	"updater",
+}
+
+var agyIsolatedGeminiFiles = []string{
+	"oauth_creds.json",
+	"google_accounts.json",
+	"settings.json",
+}
+
+var agyIsolatedCLIFiles = []string{
+	"settings.json",
 }
 
 // claudeProjectKeyForPath encodes a canonical project path the same way Claude
@@ -783,6 +802,7 @@ func prepareSessionHomeAndMounts(
 	hostHome string,
 	safeDirectories []string,
 	childRepoNames []string,
+	isolateAgentState bool,
 ) ([]mountSpec, []gitConfigOverride, error) {
 	var mounts []mountSpec
 
@@ -850,76 +870,95 @@ func prepareSessionHomeAndMounts(
 		}
 	}
 
-	// Antigravity CLI (agy): mount ~/.gemini/antigravity-cli writable so shared
-	// SQLite WAL/SHM DBs, conversations/, and brain/ stay intact, overlay
-	// host-executed config/scripts read-only, and copy oauth_creds.json into the
-	// disposable session home instead of single-file bind-mounting it.
+	// Antigravity CLI (agy): in isolated profiles (restricted/review), copy only safe
+	// auth/config files into the disposable session home with zero host mounts. In
+	// trusted mode, mount ~/.gemini/antigravity-cli writable so shared SQLite WAL/SHM
+	// DBs, conversations/, and brain/ stay intact while overlaying host-executed
+	// config/scripts read-only and copying oauth_creds.json into the session home.
 	if tools.AgyEnabled() {
 		hostGeminiDir := filepath.Join(hostHome, ".gemini")
 		hostAgyDir := filepath.Join(hostGeminiDir, "antigravity-cli")
 		if info, err := os.Stat(hostAgyDir); err == nil && info.IsDir() {
 			destGeminiDir := filepath.Join(sessionHome, ".gemini")
-			if err := os.MkdirAll(filepath.Join(destGeminiDir, "antigravity-cli"), 0o700); err != nil {
+			destAgyDir := filepath.Join(destGeminiDir, "antigravity-cli")
+			if err := os.MkdirAll(destAgyDir, 0o700); err != nil {
 				return nil, nil, err
 			}
-			containerAgyDir := path.Join(containerHome, ".gemini", "antigravity-cli")
-			mounts = append(mounts, mountSpec{
-				Source: hostAgyDir,
-				Target: containerAgyDir,
-			})
-			mounts = appendReadOnlyOverlays(mounts, hostAgyDir, containerAgyDir, agyReadOnlyOverlays)
+			if isolateAgentState {
+				if err := copyAllowedRegularFiles(hostGeminiDir, destGeminiDir, agyIsolatedGeminiFiles); err != nil {
+					return nil, nil, fmt.Errorf("copy Antigravity gemini config: %w", err)
+				}
+				if err := copyAllowedRegularFiles(hostAgyDir, destAgyDir, agyIsolatedCLIFiles); err != nil {
+					return nil, nil, fmt.Errorf("copy Antigravity CLI config: %w", err)
+				}
+			} else {
+				containerAgyDir := path.Join(containerHome, ".gemini", "antigravity-cli")
+				mounts = append(mounts, mountSpec{
+					Source: hostAgyDir,
+					Target: containerAgyDir,
+				})
+				mounts = appendReadOnlyOverlays(mounts, hostAgyDir, containerAgyDir, agyReadOnlyOverlays)
 
-			hostOAuth := filepath.Join(hostGeminiDir, "oauth_creds.json")
-			if oInfo, oErr := os.Stat(hostOAuth); oErr == nil && oInfo.Mode().IsRegular() {
-				if err := copyFile(hostOAuth, filepath.Join(destGeminiDir, "oauth_creds.json"), 0o600); err != nil {
-					return nil, nil, fmt.Errorf("copy Antigravity oauth_creds.json: %w", err)
-				}
-			}
-			for _, extra := range []struct {
-				name  string
-				isDir bool
-			}{
-				{name: "google_accounts.json"},
-				{name: "settings.json"},
-				{name: "skills", isDir: true},
-			} {
-				src := filepath.Join(hostGeminiDir, extra.name)
-				eInfo, eErr := os.Stat(src)
-				if eErr != nil {
-					continue
-				}
-				if extra.isDir && !eInfo.IsDir() || !extra.isDir && !eInfo.Mode().IsRegular() {
-					continue
-				}
-				if extra.isDir {
-					if err := os.MkdirAll(filepath.Join(destGeminiDir, extra.name), 0o700); err != nil {
-						return nil, nil, err
+				hostOAuth := filepath.Join(hostGeminiDir, "oauth_creds.json")
+				if oInfo, oErr := os.Stat(hostOAuth); oErr == nil && oInfo.Mode().IsRegular() {
+					if err := copyFile(hostOAuth, filepath.Join(destGeminiDir, "oauth_creds.json"), 0o600); err != nil {
+						return nil, nil, fmt.Errorf("copy Antigravity oauth_creds.json: %w", err)
 					}
 				}
-				mounts = append(mounts, mountSpec{
-					Source:   src,
-					Target:   path.Join(containerHome, ".gemini", extra.name),
-					ReadOnly: true,
-				})
+				for _, extra := range []struct {
+					name  string
+					isDir bool
+				}{
+					{name: "google_accounts.json"},
+					{name: "settings.json"},
+					{name: "skills", isDir: true},
+				} {
+					src := filepath.Join(hostGeminiDir, extra.name)
+					eInfo, eErr := os.Stat(src)
+					if eErr != nil {
+						continue
+					}
+					if extra.isDir && !eInfo.IsDir() || !extra.isDir && !eInfo.Mode().IsRegular() {
+						continue
+					}
+					if extra.isDir {
+						if err := os.MkdirAll(filepath.Join(destGeminiDir, extra.name), 0o700); err != nil {
+							return nil, nil, err
+						}
+					}
+					mounts = append(mounts, mountSpec{
+						Source:   src,
+						Target:   path.Join(containerHome, ".gemini", extra.name),
+						ReadOnly: true,
+					})
+				}
 			}
 		}
 	}
 
-	// OpenAI Codex CLI: mount ~/.codex writable so SQLite WAL/SHM databases and
-	// sessions/ stay consistent, while overlaying host-executed config, hooks,
-	// skills, plugins, rules, and automations read-only.
+	// OpenAI Codex CLI: in isolated profiles (restricted/review), copy only safe
+	// auth/config files into the disposable session home with zero host mounts. In
+	// trusted mode, mount ~/.codex writable so SQLite WAL/SHM databases and sessions/
+	// stay consistent while overlaying host-executed entries read-only.
 	if tools.CodexEnabled() {
 		hostCodexDir := filepath.Join(hostHome, ".codex")
 		if info, err := os.Stat(hostCodexDir); err == nil && info.IsDir() {
-			if err := os.MkdirAll(filepath.Join(sessionHome, ".codex"), 0o700); err != nil {
-				return nil, nil, err
+			destCodexDir := filepath.Join(sessionHome, ".codex")
+			if isolateAgentState {
+				if err := copyAllowedRegularFiles(hostCodexDir, destCodexDir, codexIsolatedFiles); err != nil {
+					return nil, nil, fmt.Errorf("copy Codex config: %w", err)
+				}
+			} else {
+				if err := os.MkdirAll(destCodexDir, 0o700); err != nil {
+					return nil, nil, err
+				}
+				containerCodexDir := path.Join(containerHome, ".codex")
+				mounts = append(mounts, mountSpec{
+					Source: hostCodexDir,
+					Target: containerCodexDir,
+				})
+				mounts = appendReadOnlyOverlays(mounts, hostCodexDir, containerCodexDir, codexReadOnlyOverlays)
 			}
-			containerCodexDir := path.Join(containerHome, ".codex")
-			mounts = append(mounts, mountSpec{
-				Source: hostCodexDir,
-				Target: containerCodexDir,
-			})
-			mounts = appendReadOnlyOverlays(mounts, hostCodexDir, containerCodexDir, codexReadOnlyOverlays)
 		}
 	}
 
@@ -1019,19 +1058,43 @@ func prepareSessionHomeAndMounts(
 	return mounts, gitOverrides, nil
 }
 
+type cacheMountOptions struct {
+	HostHome          string
+	CacheRootOverride string
+	StateRoot         string
+	GOOS              string
+	Profile           resolvedProfile
+	SessionHome       string
+	ContainerHome     string
+}
+
+var sharedCacheRootEntries = []struct {
+	sub    string
+	target string
+	envKey string
+}{
+	{sub: "mise", target: path.Join(containerCacheMountPoint, "mise"), envKey: "MISE_CACHE_DIR"},
+	{sub: filepath.Join("pnpm", "store"), target: path.Join(containerCacheMountPoint, "pnpm", "store"), envKey: "PNPM_STORE_DIR"},
+	{sub: "uv", target: path.Join(containerCacheMountPoint, "uv"), envKey: "UV_CACHE_DIR"},
+	{sub: "npm", target: path.Join(containerCacheMountPoint, "npm"), envKey: "NPM_CONFIG_CACHE"},
+	{sub: filepath.Join("go", "pkg", "mod"), target: path.Join(containerCacheMountPoint, "go", "pkg", "mod"), envKey: "GOMODCACHE"},
+	{sub: filepath.Join("go", "build"), target: path.Join(containerCacheMountPoint, "go", "build"), envKey: "GOCACHE"},
+}
+
 // discoverHostCacheMounts returns OS-safe package/download cache bind mounts.
 // It deliberately never mounts host MISE_DATA_DIR (~/.local/share/mise) because
 // installed tool binaries are OS/architecture-specific (e.g. macOS Mach-O vs Linux ELF).
-func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoot string, goos string) ([]mountSpec, []string) {
+// In review profiles (ReadOnlyWorkspace), discovered host caches are mounted read-only
+// and XDG_CACHE_HOME/GOCACHE point into a per-session writable directory inside sessionHome.
+// In restricted profiles, host-home cache discovery is skipped in favor of isolated
+// <state.root>/cache (or an explicitly configured cache_root).
+func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
+	readOnlyCaches := opts.Profile.ReadOnlyWorkspace
+	isolateHostHomeCaches := !readOnlyCaches && profileIsolatesHostAgentState(opts.Profile)
+
 	var mounts []mountSpec
-	env := []string{
-		"XDG_CACHE_HOME=" + containerCacheMountPoint,
-		"UV_LINK_MODE=copy",
-	}
-	envKeys := map[string]struct{}{
-		"XDG_CACHE_HOME": {},
-		"UV_LINK_MODE":   {},
-	}
+	var env []string
+	envKeys := make(map[string]struct{}, 8)
 	addEnv := func(key string, val string) {
 		if key == "" {
 			return
@@ -1043,25 +1106,38 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 		env = append(env, key+"="+val)
 	}
 
-	if strings.TrimSpace(cacheRootOverride) != "" {
-		root := filepath.Clean(strings.TrimSpace(cacheRootOverride))
+	if readOnlyCaches {
+		containerHome := strings.TrimSpace(opts.ContainerHome)
+		if containerHome == "" {
+			containerHome = defaultContainerHome
+		}
+		sessionCacheDir := path.Join(path.Clean(containerHome), ".cache")
+		sessionGoBuildDir := path.Join(sessionCacheDir, "go-build")
+		if strings.TrimSpace(opts.SessionHome) != "" {
+			_ = os.MkdirAll(filepath.Join(opts.SessionHome, ".cache", "go-build"), 0o700)
+		}
+		addEnv("XDG_CACHE_HOME", sessionCacheDir)
+		addEnv("GOCACHE", sessionGoBuildDir)
+		addEnv("UV_LINK_MODE", "copy")
+	} else {
+		addEnv("XDG_CACHE_HOME", containerCacheMountPoint)
+		addEnv("UV_LINK_MODE", "copy")
+	}
+
+	if strings.TrimSpace(opts.CacheRootOverride) != "" {
+		root := filepath.Clean(strings.TrimSpace(opts.CacheRootOverride))
 		if err := os.MkdirAll(root, 0o750); err != nil {
 			return mounts, env
 		}
-		mounts = append(mounts, mountSpec{Source: root, Target: containerCacheMountPoint})
-		entries := []struct {
-			sub    string
-			target string
-			envKey string
-		}{
-			{sub: "mise", target: path.Join(containerCacheMountPoint, "mise"), envKey: "MISE_CACHE_DIR"},
-			{sub: filepath.Join("pnpm", "store"), target: path.Join(containerCacheMountPoint, "pnpm", "store"), envKey: "PNPM_STORE_DIR"},
-			{sub: "uv", target: path.Join(containerCacheMountPoint, "uv"), envKey: "UV_CACHE_DIR"},
-			{sub: "npm", target: path.Join(containerCacheMountPoint, "npm"), envKey: "NPM_CONFIG_CACHE"},
-			{sub: filepath.Join("go", "pkg", "mod"), target: path.Join(containerCacheMountPoint, "go", "pkg", "mod"), envKey: "GOMODCACHE"},
-			{sub: filepath.Join("go", "build"), target: path.Join(containerCacheMountPoint, "go", "build"), envKey: "GOCACHE"},
-		}
-		for _, e := range entries {
+		mounts = append(mounts, mountSpec{
+			Source:   root,
+			Target:   containerCacheMountPoint,
+			ReadOnly: readOnlyCaches,
+		})
+		for _, e := range sharedCacheRootEntries {
+			if readOnlyCaches && e.envKey == "GOCACHE" {
+				continue
+			}
 			src := filepath.Join(root, e.sub)
 			if err := os.MkdirAll(src, 0o750); err != nil {
 				continue
@@ -1073,22 +1149,32 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 
 	// Provision a writable container cache root under stateRoot so $XDG_CACHE_HOME (/cache),
 	// Mise downloads, and Linux Go build caches stay writable under --read-only even without cache_root.
+	// In review mode, XDG_CACHE_HOME and GOCACHE already point inside the disposable session home,
+	// so we never mount <state.root>/cache writable.
 	var stateCacheRoot string
-	if strings.TrimSpace(stateRoot) != "" {
-		candidateRoot := filepath.Join(filepath.Clean(stateRoot), "cache")
+	if !readOnlyCaches && strings.TrimSpace(opts.StateRoot) != "" {
+		candidateRoot := filepath.Join(filepath.Clean(opts.StateRoot), "cache")
 		if err := os.MkdirAll(candidateRoot, 0o750); err == nil {
 			stateCacheRoot = candidateRoot
 			mounts = append(mounts, mountSpec{Source: stateCacheRoot, Target: containerCacheMountPoint})
-			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "mise"), 0o750); err == nil {
-				addEnv("MISE_CACHE_DIR", path.Join(containerCacheMountPoint, "mise"))
-			}
-			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "go", "build"), 0o750); err == nil {
-				addEnv("GOCACHE", path.Join(containerCacheMountPoint, "go", "build"))
+			if isolateHostHomeCaches {
+				for _, e := range sharedCacheRootEntries {
+					if err := os.MkdirAll(filepath.Join(stateCacheRoot, e.sub), 0o750); err == nil {
+						addEnv(e.envKey, e.target)
+					}
+				}
+			} else {
+				if err := os.MkdirAll(filepath.Join(stateCacheRoot, "mise"), 0o750); err == nil {
+					addEnv("MISE_CACHE_DIR", path.Join(containerCacheMountPoint, "mise"))
+				}
+				if err := os.MkdirAll(filepath.Join(stateCacheRoot, "go", "build"), 0o750); err == nil {
+					addEnv("GOCACHE", path.Join(containerCacheMountPoint, "go", "build"))
+				}
 			}
 		}
 	}
 
-	if strings.TrimSpace(hostHome) == "" {
+	if isolateHostHomeCaches || strings.TrimSpace(opts.HostHome) == "" {
 		return mounts, env
 	}
 
@@ -1108,8 +1194,9 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 					_ = os.MkdirAll(filepath.Join(stateCacheRoot, filepath.FromSlash(relSubpath)), 0o750)
 				}
 				mounts = append(mounts, mountSpec{
-					Source: cleaned,
-					Target: target,
+					Source:   cleaned,
+					Target:   target,
+					ReadOnly: readOnlyCaches,
 				})
 				addEnv(envKey, target)
 				return
@@ -1118,25 +1205,25 @@ func discoverHostCacheMounts(hostHome string, cacheRootOverride string, stateRoo
 	}
 
 	var miseCacheCandidates []string
-	if goos == "darwin" {
-		miseCacheCandidates = append(miseCacheCandidates, filepath.Join(hostHome, "Library", "Caches", "mise"))
+	if opts.GOOS == "darwin" {
+		miseCacheCandidates = append(miseCacheCandidates, filepath.Join(opts.HostHome, "Library", "Caches", "mise"))
 	}
-	miseCacheCandidates = append(miseCacheCandidates, filepath.Join(hostHome, ".cache", "mise"))
+	miseCacheCandidates = append(miseCacheCandidates, filepath.Join(opts.HostHome, ".cache", "mise"))
 
 	var pnpmCandidates []string
-	if goos == "darwin" {
-		pnpmCandidates = append(pnpmCandidates, filepath.Join(hostHome, "Library", "pnpm", "store"))
+	if opts.GOOS == "darwin" {
+		pnpmCandidates = append(pnpmCandidates, filepath.Join(opts.HostHome, "Library", "pnpm", "store"))
 	}
-	pnpmCandidates = append(pnpmCandidates, filepath.Join(hostHome, ".local", "share", "pnpm", "store"))
+	pnpmCandidates = append(pnpmCandidates, filepath.Join(opts.HostHome, ".local", "share", "pnpm", "store"))
 
 	var uvCandidates []string
-	if goos == "darwin" {
-		uvCandidates = append(uvCandidates, filepath.Join(hostHome, "Library", "Caches", "uv"))
+	if opts.GOOS == "darwin" {
+		uvCandidates = append(uvCandidates, filepath.Join(opts.HostHome, "Library", "Caches", "uv"))
 	}
-	uvCandidates = append(uvCandidates, filepath.Join(hostHome, ".cache", "uv"))
+	uvCandidates = append(uvCandidates, filepath.Join(opts.HostHome, ".cache", "uv"))
 
-	npmCandidates := []string{filepath.Join(hostHome, ".npm")}
-	goModCandidates := []string{filepath.Join(hostHome, "go", "pkg", "mod")}
+	npmCandidates := []string{filepath.Join(opts.HostHome, ".npm")}
+	goModCandidates := []string{filepath.Join(opts.HostHome, "go", "pkg", "mod")}
 
 	addDirMount(miseCacheCandidates, "mise", "MISE_CACHE_DIR")
 	addDirMount(pnpmCandidates, "pnpm/store", "PNPM_STORE_DIR")
@@ -1299,24 +1386,10 @@ func buildContainerStartSpec(
 			Target:   gitDir,
 			ReadOnly: readOnlyWorkspace,
 		})
-		// Protect host Git hooks and repo config from in-container modification.
-		if rtName == runtimeDocker && !readOnlyWorkspace {
-			hooksDir := filepath.Join(gitDir, "hooks")
-			if info, err := os.Stat(hooksDir); err == nil && info.IsDir() {
-				mounts = append(mounts, mountSpec{
-					Source:   hooksDir,
-					Target:   hooksDir,
-					ReadOnly: true,
-				})
-			}
-			configFile := filepath.Join(gitDir, "config")
-			if info, err := os.Stat(configFile); err == nil && info.Mode().IsRegular() {
-				mounts = append(mounts, mountSpec{
-					Source:   configFile,
-					Target:   configFile,
-					ReadOnly: true,
-				})
-			}
+		// Protect host Git hooks and repo/worktree/submodule config from in-container
+		// modification across both Docker and Apple container runtimes.
+		if !readOnlyWorkspace {
+			mounts = appendGitDirReadOnlyOverlays(mounts, gitDir)
 		}
 	}
 
@@ -1329,6 +1402,7 @@ func buildContainerStartSpec(
 		hostHome,
 		safeDirs,
 		childRepoNames,
+		profileIsolatesHostAgentState(profile),
 	)
 	if err != nil {
 		return containerStartSpec{}, err
@@ -1343,7 +1417,15 @@ func buildContainerStartSpec(
 	if err != nil {
 		return containerStartSpec{}, err
 	}
-	cacheMounts, cacheEnv := discoverHostCacheMounts(hostHome, cacheRoot, stateRoot, runtime.GOOS)
+	cacheMounts, cacheEnv := discoverHostCacheMounts(cacheMountOptions{
+		HostHome:          hostHome,
+		CacheRootOverride: cacheRoot,
+		StateRoot:         stateRoot,
+		GOOS:              runtime.GOOS,
+		Profile:           profile,
+		SessionHome:       session.HomePath,
+		ContainerHome:     containerHome,
+	})
 	mounts = append(mounts, cacheMounts...)
 
 	var controlMounted bool
@@ -1473,6 +1555,110 @@ func buildContainerStartSpec(
 		Env:          env,
 		Command:      []string{"sleep", "infinity"},
 	}, nil
+}
+
+func appendGitDirReadOnlyOverlays(mounts []mountSpec, gitDir string) []mountSpec {
+	addDirOverlay := func(p string) {
+		info, err := os.Lstat(p)
+		if err == nil && info.IsDir() {
+			mounts = append(mounts, mountSpec{Source: p, Target: p, ReadOnly: true})
+		}
+	}
+	addFileOverlay := func(p string) {
+		info, err := os.Lstat(p)
+		if err == nil && info.Mode().IsRegular() {
+			mounts = append(mounts, mountSpec{Source: p, Target: p, ReadOnly: true})
+		}
+	}
+
+	addDirOverlay(filepath.Join(gitDir, "hooks"))
+	addFileOverlay(filepath.Join(gitDir, "config"))
+	addFileOverlay(filepath.Join(gitDir, "config.worktree"))
+
+	worktreesDir := filepath.Join(gitDir, "worktrees")
+	if info, err := os.Lstat(worktreesDir); err == nil && info.IsDir() {
+		if entries, readErr := os.ReadDir(worktreesDir); readErr == nil {
+			for _, entry := range entries {
+				wtDir := filepath.Join(worktreesDir, entry.Name())
+				wtInfo, lerr := os.Lstat(wtDir)
+				if lerr != nil || !wtInfo.IsDir() {
+					continue
+				}
+				addFileOverlay(filepath.Join(wtDir, "config.worktree"))
+			}
+		}
+	}
+
+	modulesDir := filepath.Join(gitDir, "modules")
+	if info, err := os.Lstat(modulesDir); err == nil && info.IsDir() {
+		visited := 0
+		walkGitModulesForOverlays(modulesDir, 0, &visited, &mounts)
+	}
+
+	return mounts
+}
+
+func walkGitModulesForOverlays(dir string, depth int, visited *int, out *[]mountSpec) {
+	if depth > maxGitModulesWalkDepth || *visited >= maxGitModulesWalkEntries {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	_, headErr := os.Lstat(filepath.Join(dir, "HEAD"))
+	inSubmoduleGitDir := headErr == nil
+
+	for _, entry := range entries {
+		if *visited >= maxGitModulesWalkEntries {
+			return
+		}
+		*visited++
+		name := entry.Name()
+		full := filepath.Join(dir, name)
+		info, lerr := os.Lstat(full)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if (name == "config" || name == "config.worktree") && info.Mode().IsRegular() {
+			*out = append(*out, mountSpec{Source: full, Target: full, ReadOnly: true})
+			continue
+		}
+		if name == "hooks" && info.IsDir() {
+			*out = append(*out, mountSpec{Source: full, Target: full, ReadOnly: true})
+			continue
+		}
+		if !info.IsDir() {
+			continue
+		}
+		if inSubmoduleGitDir && (name == "objects" || name == "refs" || name == "logs" || name == "info") {
+			continue
+		}
+		walkGitModulesForOverlays(full, depth+1, visited, out)
+	}
+}
+
+func copyAllowedRegularFiles(srcDir string, dstDir string, allowed []string) error {
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range allowed {
+		srcPath := filepath.Join(srcDir, name)
+		info, err := os.Lstat(srcPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := copyFile(srcPath, filepath.Join(dstDir, name), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func copyAllowedEntries(srcDir string, dstDir string, allowed []string) error {

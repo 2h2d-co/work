@@ -10,8 +10,14 @@ import (
 )
 
 var (
-	ghMiseShimPattern = regexp.MustCompile(`(?i)[^\s"'!]*mise/shims/gh\b`)
-	localBinMisePat   = regexp.MustCompile(`~/\.local/bin/mise\b`)
+	ghMiseShimPattern     = regexp.MustCompile(`(?i)[^\s"'!]*mise/shims/gh\b`)
+	localBinMisePat       = regexp.MustCompile(`~/\.local/bin/mise\b`)
+	allowedGitConfigFiles = []string{
+		"config",
+		"ignore",
+		"attributes",
+		"allowed_signers",
+	}
 )
 
 type gitConfigOverride struct {
@@ -123,19 +129,15 @@ func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome s
 		}
 	}
 
-	// Copy and sanitize ~/.config/git/* when present.
+	// Copy and sanitize allowlisted ~/.config/git/* files when present.
+	// Never copy credentials or other non-allowlisted files into the session home.
 	hostGitConfigDir := filepath.Join(hostHome, ".config", "git")
 	if info, err := os.Stat(hostGitConfigDir); err == nil && info.IsDir() {
 		destGitDir := filepath.Join(sessionHome, ".config", "git")
 		if err := os.MkdirAll(destGitDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create session .config/git: %w", err)
 		}
-		entries, readErr := os.ReadDir(hostGitConfigDir)
-		if readErr != nil {
-			return nil, fmt.Errorf("read host .config/git: %w", readErr)
-		}
-		for _, entry := range entries {
-			name := entry.Name()
+		for _, name := range allowedGitConfigFiles {
 			srcPath := filepath.Join(hostGitConfigDir, name)
 			linfo, lerr := os.Lstat(srcPath)
 			if lerr != nil || !linfo.Mode().IsRegular() {
