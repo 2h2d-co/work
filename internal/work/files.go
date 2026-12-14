@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -157,4 +158,182 @@ func removeAllWithRetry(path string) error {
 		err = os.RemoveAll(path)
 	}
 	return err
+}
+
+func validateRealDirRoot(root string) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(root))
+	if cleaned == "" {
+		return "", errors.New("root directory path must not be empty")
+	}
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("root directory %s must not be a symlink", root)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("root path %s is not a directory", root)
+	}
+	return filepath.EvalSymlinks(cleaned)
+}
+
+// validateSubpathNoSymlinks checks every existing path component of relPath
+// beneath root using an FD-pinned os.Root and Lstat, rejecting any symlink
+// component (intermediate or leaf) and any non-directory intermediate component.
+//
+// When requireLeafDir is true, the final component must exist and be a real
+// directory (missing paths return a wrapped os.ErrNotExist). When false, missing
+// intermediate or leaf components are allowed.
+func validateSubpathNoSymlinks(root string, relPath string, requireLeafDir bool) (string, error) {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+	cleanedRel := filepath.Clean(filepath.FromSlash(trimmed))
+	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+
+	canonicalRoot, err := validateRealDirRoot(root)
+	if err != nil {
+		return "", err
+	}
+	rootFS, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return "", fmt.Errorf("open root %s: %w", canonicalRoot, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	parts := strings.Split(cleanedRel, string(filepath.Separator))
+	curRel := ""
+	for i, part := range parts {
+		if i == 0 {
+			curRel = part
+		} else {
+			curRel = filepath.Join(curRel, part)
+		}
+		info, lstatErr := rootFS.Lstat(curRel)
+		isLeaf := i == len(parts)-1
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			if requireLeafDir {
+				return "", fmt.Errorf("path %q under %s: %w", relPath, root, lstatErr)
+			}
+			break
+		}
+		if lstatErr != nil {
+			return "", fmt.Errorf("stat %q under %s: %w", curRel, root, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("path %q under %s traverses symlink component %q", relPath, root, part)
+		}
+		if !isLeaf && !info.IsDir() {
+			return "", fmt.Errorf("path %q under %s has non-directory component %q", relPath, root, part)
+		}
+		if isLeaf && requireLeafDir && !info.IsDir() {
+			return "", fmt.Errorf("path %q under %s is not a directory", relPath, root)
+		}
+	}
+	return filepath.Join(canonicalRoot, cleanedRel), nil
+}
+
+func mkdirAllInRoot(rootDir string, relDir string, perm os.FileMode) error {
+	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relDir)))
+	if cleanedRel == "" || cleanedRel == "." {
+		return nil
+	}
+	canonicalRoot, err := validateRealDirRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	rootFS, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return fmt.Errorf("open root %s: %w", canonicalRoot, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+	return rootFS.MkdirAll(cleanedRel, perm)
+}
+
+func removeAllInRootWithRetry(rootDir string, relPath string) error {
+	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
+	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("invalid relative path %q for root removal", relPath)
+	}
+	canonicalRoot, err := validateRealDirRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	rootFS, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return fmt.Errorf("open root %s: %w", canonicalRoot, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	backoffs := []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		600 * time.Millisecond,
+		800 * time.Millisecond,
+	}
+	err = rootFS.RemoveAll(cleanedRel)
+	for _, wait := range backoffs {
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, os.ErrPermission) &&
+			!errors.Is(err, syscall.EACCES) &&
+			!errors.Is(err, syscall.EBUSY) &&
+			!errors.Is(err, syscall.ENOTEMPTY) {
+			return err
+		}
+		time.Sleep(wait)
+		err = rootFS.RemoveAll(cleanedRel)
+	}
+	return err
+}
+
+// resolveSessionWorktreeRel verifies that worktreePath is lexically inside
+// sessionRoot and has no symlink components anywhere between sessionRoot and
+// worktreePath (inclusive). Returns canonicalSessionRoot and the relative path
+// ("." when worktreePath is sessionRoot itself).
+func resolveSessionWorktreeRel(sessionRoot string, worktreePath string) (string, string, error) {
+	canonicalRoot, err := validateRealDirRoot(sessionRoot)
+	if err != nil {
+		return "", "", err
+	}
+	cleanSession := filepath.Clean(strings.TrimSpace(sessionRoot))
+	cleanWT := filepath.Clean(strings.TrimSpace(worktreePath))
+
+	rel, relErr := filepath.Rel(cleanSession, cleanWT)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		rel, relErr = filepath.Rel(canonicalRoot, cleanWT)
+	}
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", fmt.Errorf("worktree path %s is outside session workspace %s", worktreePath, sessionRoot)
+	}
+	if rel == "." {
+		return canonicalRoot, ".", nil
+	}
+	if _, err := validateSubpathNoSymlinks(canonicalRoot, rel, false); err != nil {
+		return "", "", err
+	}
+	return canonicalRoot, rel, nil
+}
+
+func rejectSymlinkPathOrParent(targetPath string) error {
+	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
+	if cleaned == "" {
+		return errors.New("path must not be empty")
+	}
+	if parent := filepath.Dir(cleaned); parent != cleaned {
+		if info, err := os.Lstat(parent); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("parent path %s must not be a symlink", parent)
+		}
+	}
+	if info, err := os.Lstat(cleaned); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("path %s must not be a symlink", cleaned)
+	}
+	return nil
 }

@@ -537,7 +537,7 @@ func populateForkedWorkspace(
 
 	var attached []attachedRepo
 	cleanupWorktrees := func(cause error) error {
-		cleanupSession := sessionRecord{IsolationMode: isolationMode}
+		cleanupSession := sessionRecord{IsolationMode: isolationMode, RepoPath: workspacePath}
 		for _, repo := range attached {
 			_ = removeAttachedRepo(ctx, cleanupSession, repo)
 		}
@@ -585,6 +585,11 @@ func populateForkedWorkspace(
 			destRepo, destErr := resolveWorktreePathFromRel(workspacePath, rel)
 			if destErr != nil {
 				return cleanupWorktrees(destErr)
+			}
+			if rel != "." {
+				if _, subErr := validateSubpathNoSymlinks(workspacePath, rel, false); subErr != nil {
+					return cleanupWorktrees(fmt.Errorf("refuse forked repo path %q: %w", rel, subErr))
+				}
 			}
 			newRepo, matErr := materializeForkedRepo(ctx, isolationMode, srcRepo, destRepo, branch)
 			if matErr != nil {

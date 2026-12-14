@@ -284,6 +284,9 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 	if err != nil {
 		return attachedRepo{}, err
 	}
+	if err := rejectSymlinkPathOrParent(worktreePath); err != nil {
+		return attachedRepo{}, fmt.Errorf("refuse worktree path %s: %w", worktreePath, err)
+	}
 	parentDir := filepath.Dir(worktreePath)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return attachedRepo{}, fmt.Errorf("create worktree parent %s: %w", parentDir, err)
@@ -293,6 +296,9 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 		return attachedRepo{}, err
 	}
 	canonicalWorktree := filepath.Join(canonicalParent, filepath.Base(worktreePath))
+	if err := rejectSymlinkPathOrParent(canonicalWorktree); err != nil {
+		return attachedRepo{}, fmt.Errorf("refuse worktree path %s: %w", canonicalWorktree, err)
+	}
 
 	var baseCommit string
 	var args []string
@@ -327,20 +333,58 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 }
 
 func removeLinkedWorktree(ctx context.Context, sourceRepo string, worktreePath string) error {
-	if strings.TrimSpace(sourceRepo) == "" || strings.TrimSpace(worktreePath) == "" {
+	return removeLinkedWorktreeInRoot(ctx, sourceRepo, "", worktreePath)
+}
+
+func removeLinkedWorktreeInRoot(ctx context.Context, sourceRepo string, sessionRoot string, worktreePath string) error {
+	cleanSource := strings.TrimSpace(sourceRepo)
+	trimmedWT := strings.TrimSpace(worktreePath)
+	if cleanSource == "" || trimmedWT == "" {
 		return nil
 	}
-	if _, err := os.Stat(sourceRepo); errors.Is(err, os.ErrNotExist) {
-		return os.RemoveAll(worktreePath)
+	cleanWT := filepath.Clean(trimmedWT)
+
+	var canonicalRoot string
+	var relPath string
+	if strings.TrimSpace(sessionRoot) != "" {
+		var err error
+		canonicalRoot, relPath, err = resolveSessionWorktreeRel(sessionRoot, cleanWT)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Stat(cleanSource); statErr == nil {
+				_, _ = runGit(ctx, cleanSource, "worktree", "prune")
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("refuse to remove worktree %s: %w", cleanWT, err)
+		}
+		if relPath == "." {
+			cleanWT = canonicalRoot
+		} else {
+			cleanWT = filepath.Join(canonicalRoot, relPath)
+		}
+	} else if err := rejectSymlinkPathOrParent(cleanWT); err != nil {
+		return fmt.Errorf("refuse to remove worktree %s: %w", cleanWT, err)
+	}
+
+	removeFallback := func() error {
+		if canonicalRoot != "" && relPath != "" && relPath != "." {
+			return removeAllInRootWithRetry(canonicalRoot, relPath)
+		}
+		return os.RemoveAll(cleanWT)
+	}
+
+	if _, err := os.Stat(cleanSource); errors.Is(err, os.ErrNotExist) {
+		return removeFallback()
 	}
 	// Unlock first so locked worktrees ("managed by work") can be removed cleanly.
-	_, _ = runGit(ctx, sourceRepo, "worktree", "unlock", worktreePath)
-	_, err := runGit(ctx, sourceRepo, "worktree", "remove", "--force", worktreePath)
+	_, _ = runGit(ctx, cleanSource, "worktree", "unlock", cleanWT)
+	_, err := runGit(ctx, cleanSource, "worktree", "remove", "--force", cleanWT)
 	if err == nil {
 		return nil
 	}
-	removeErr := os.RemoveAll(worktreePath)
-	_, pruneErr := runGit(ctx, sourceRepo, "worktree", "prune")
+	removeErr := removeFallback()
+	_, pruneErr := runGit(ctx, cleanSource, "worktree", "prune")
 	if removeErr == nil && pruneErr == nil {
 		return nil
 	}

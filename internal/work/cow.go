@@ -59,11 +59,20 @@ func supportsCoW(dir string) bool {
 func cloneFileCoW(srcPath string, dstPath string, perm os.FileMode) error {
 	cleanSrc := filepath.Clean(srcPath)
 	cleanDst := filepath.Clean(dstPath)
+	srcInfo, err := os.Lstat(cleanSrc)
+	if err != nil {
+		return err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %s is not a regular file", cleanSrc)
+	}
 	if err := os.Remove(cleanDst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := cloneFileNative(cleanSrc, cleanDst, perm); err == nil {
 		return nil
+	} else if errors.Is(err, syscall.ELOOP) {
+		return err
 	} else if !isCoWUnsupportedErr(err) {
 		// Retry with a standard copy if native clone failed on an edge case
 		// (e.g. non-regular source or cross-filesystem rename).
@@ -78,6 +87,13 @@ func cloneFileCoW(srcPath string, dstPath string, perm os.FileMode) error {
 func cloneTreeCoW(srcDir string, dstDir string) error {
 	cleanSrc := filepath.Clean(srcDir)
 	cleanDst := filepath.Clean(dstDir)
+	srcInfo, err := os.Lstat(cleanSrc)
+	if err != nil {
+		return fmt.Errorf("stat source directory %s: %w", cleanSrc, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
+		return fmt.Errorf("source %s must be a real directory", cleanSrc)
+	}
 	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o750); err != nil {
 		return fmt.Errorf("create parent for %s: %w", cleanDst, err)
 	}

@@ -134,6 +134,9 @@ func createPrivateGitRepo(
 		return attachedRepo{}, err
 	}
 
+	if err := rejectSymlinkPathOrParent(destPath); err != nil {
+		return attachedRepo{}, fmt.Errorf("refuse private repo path %s: %w", destPath, err)
+	}
 	parentDir := filepath.Dir(destPath)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return attachedRepo{}, fmt.Errorf("create private repo parent %s: %w", parentDir, err)
@@ -143,6 +146,9 @@ func createPrivateGitRepo(
 		return attachedRepo{}, err
 	}
 	canonicalDest := filepath.Join(canonicalParent, filepath.Base(destPath))
+	if err := rejectSymlinkPathOrParent(canonicalDest); err != nil {
+		return attachedRepo{}, fmt.Errorf("refuse private repo path %s: %w", canonicalDest, err)
+	}
 
 	if err := os.Mkdir(canonicalDest, 0o750); err != nil {
 		return attachedRepo{}, fmt.Errorf("create private repo directory %s: %w", canonicalDest, err)
@@ -227,11 +233,27 @@ func sanitizePrivateGitConfig(ctx context.Context, repoDir string, destGitDir st
 }
 
 func removeAttachedRepo(ctx context.Context, session sessionRecord, repo attachedRepo) error {
+	if strings.TrimSpace(repo.WorktreePath) == "" {
+		return nil
+	}
 	if isPrivateIsolationSession(session) || strings.TrimSpace(repo.GitDir) == "" {
-		if strings.TrimSpace(repo.WorktreePath) == "" {
-			return nil
+		if strings.TrimSpace(session.RepoPath) != "" {
+			canonicalRoot, rel, err := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("refuse to remove attached repo %q: %w", repo.Name, err)
+			}
+			if rel == "." {
+				return removeAllWithRetry(canonicalRoot)
+			}
+			return removeAllInRootWithRetry(canonicalRoot, rel)
+		}
+		if err := rejectSymlinkPathOrParent(filepath.Clean(repo.WorktreePath)); err != nil {
+			return fmt.Errorf("refuse to remove attached repo %q: %w", repo.Name, err)
 		}
 		return removeAllWithRetry(repo.WorktreePath)
 	}
-	return removeLinkedWorktree(ctx, repo.SourcePath, repo.WorktreePath)
+	return removeLinkedWorktreeInRoot(ctx, repo.SourcePath, session.RepoPath, repo.WorktreePath)
 }

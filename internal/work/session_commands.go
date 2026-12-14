@@ -2001,6 +2001,12 @@ func checkSessionSafeToRemove(ctx context.Context, session sessionRecord) error 
 func checkSessionSafeToRemoveInDir(ctx context.Context, sessionDir string, session sessionRecord) error {
 	var reasons []string
 	for _, repo := range session.AttachedRepos {
+		if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
+			if _, _, err := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				reasons = append(reasons, fmt.Sprintf("%s: unsafe worktree path (%v)", repo.Name, err))
+				continue
+			}
+		}
 		if _, err := os.Stat(repo.WorktreePath); errors.Is(err, os.ErrNotExist) {
 			continue
 		}

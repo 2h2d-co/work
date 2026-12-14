@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -473,19 +474,40 @@ func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string
 }
 
 func applyDepCacheToWorktree(entryDir string, manifest depManifest, targetRoot string) error {
+	canonicalTargetRoot, err := validateRealDirRoot(targetRoot)
+	if err != nil {
+		return fmt.Errorf("validate dep target root %s: %w", targetRoot, err)
+	}
+	dstRootFS, err := os.OpenRoot(canonicalTargetRoot)
+	if err != nil {
+		return fmt.Errorf("open dep target root %s: %w", canonicalTargetRoot, err)
+	}
+	defer func() { _ = dstRootFS.Close() }()
+
 	treeRoot := filepath.Join(entryDir, "tree")
 	for _, rel := range manifest.Paths {
 		cleaned := filepath.Clean(filepath.FromSlash(rel))
 		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 			continue
 		}
-		src := filepath.Join(treeRoot, cleaned)
-		if info, err := os.Stat(src); err != nil || !info.IsDir() {
+		src, srcErr := validateSubpathNoSymlinks(treeRoot, cleaned, true)
+		if errors.Is(srcErr, os.ErrNotExist) {
 			continue
 		}
-		dst := filepath.Join(targetRoot, cleaned)
-		if err := os.RemoveAll(dst); err != nil {
+		if srcErr != nil {
+			return fmt.Errorf("invalid cached dep path %s: %w", rel, srcErr)
+		}
+		dst, dstErr := validateSubpathNoSymlinks(canonicalTargetRoot, cleaned, false)
+		if dstErr != nil {
+			return fmt.Errorf("refuse dep target path %s: %w", rel, dstErr)
+		}
+		if err := dstRootFS.RemoveAll(cleaned); err != nil {
 			return fmt.Errorf("clear existing %s: %w", dst, err)
+		}
+		if parentRel := filepath.Dir(cleaned); parentRel != "." {
+			if mkErr := dstRootFS.MkdirAll(parentRel, 0o750); mkErr != nil {
+				return fmt.Errorf("create parent for %s: %w", dst, mkErr)
+			}
 		}
 		if err := cloneTreeCoW(src, dst); err != nil {
 			return fmt.Errorf("clone cached dep path %s: %w", rel, err)
@@ -495,9 +517,13 @@ func applyDepCacheToWorktree(entryDir string, manifest depManifest, targetRoot s
 }
 
 func captureDepCacheFromWorktree(targetCacheDir string, spec depTargetSpec, cacheHash string, targetRoot string) error {
+	canonicalTargetRoot, err := validateRealDirRoot(targetRoot)
+	if err != nil {
+		return fmt.Errorf("validate dep target root %s: %w", targetRoot, err)
+	}
 	relPaths := spec.Paths
 	if len(relPaths) == 0 {
-		discovered, err := discoverNodeModulesPaths(targetRoot, spec.ExcludeSubdirs)
+		discovered, err := discoverNodeModulesPaths(canonicalTargetRoot, spec.ExcludeSubdirs)
 		if err != nil {
 			return fmt.Errorf("discover node_modules in %s: %w", targetRoot, err)
 		}
@@ -528,10 +554,12 @@ func captureDepCacheFromWorktree(targetCacheDir string, spec depTargetSpec, cach
 		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 			continue
 		}
-		src := filepath.Join(targetRoot, cleaned)
-		info, statErr := os.Stat(src)
-		if statErr != nil || !info.IsDir() {
+		src, srcErr := validateSubpathNoSymlinks(canonicalTargetRoot, cleaned, true)
+		if errors.Is(srcErr, os.ErrNotExist) {
 			continue
+		}
+		if srcErr != nil {
+			return fmt.Errorf("refuse dep capture path %s: %w", rel, srcErr)
 		}
 		dst := filepath.Join(treeRoot, cleaned)
 		if err := cloneTreeCoW(src, dst); err != nil {
@@ -790,6 +818,13 @@ func (a *App) prepareHostDepTarget(
 	spec depTargetSpec,
 ) (pendingDepTarget, bool, error) {
 	targetRoot := depTargetRootDir(repo.WorktreePath, spec.Dir)
+	if spec.Dir != "" && spec.Dir != "." {
+		validatedTargetRoot, targetErr := validateSubpathNoSymlinks(repo.WorktreePath, spec.Dir, true)
+		if targetErr != nil {
+			return pendingDepTarget{}, false, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("validate dep target dir %s for %s: %v", spec.Dir, repo.Name, targetErr), targetErr)
+		}
+		targetRoot = validatedTargetRoot
+	}
 	containerWorkdir := containerDepTargetWorkdir(session, repo, spec.Dir)
 	cacheHash, err := computeDepCacheHash(repo.WorktreePath, spec, containerWorkdir, imageKey)
 	if err != nil {
@@ -954,6 +989,14 @@ func (a *App) completeSingleContainerDepTarget(
 		}
 		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", item.repo.Name, item.spec.ID, item.spec.Command, execErr)
 		return nil
+	}
+
+	if item.spec.Dir != "" && item.spec.Dir != "." {
+		validatedTargetRoot, targetErr := validateSubpathNoSymlinks(item.repo.WorktreePath, item.spec.Dir, true)
+		if targetErr != nil {
+			return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("validate dep target dir %s for %s: %v", item.spec.Dir, item.repo.Name, targetErr), targetErr)
+		}
+		item.targetRoot = validatedTargetRoot
 	}
 
 	if capErr := captureDepCacheFromWorktree(item.targetCacheDir, item.spec, item.cacheHash, item.targetRoot); capErr != nil {

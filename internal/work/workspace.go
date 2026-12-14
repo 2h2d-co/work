@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -259,7 +260,7 @@ func populateSessionWorkspace(
 
 	var attached []attachedRepo
 	cleanupWorktrees := func(cause error) error {
-		cleanupSession := sessionRecord{IsolationMode: isolationMode}
+		cleanupSession := sessionRecord{IsolationMode: isolationMode, RepoPath: workspacePath}
 		for _, repo := range attached {
 			_ = removeAttachedRepo(ctx, cleanupSession, repo)
 		}
@@ -296,7 +297,15 @@ func populateSessionWorkspace(
 		}
 		for _, relRepo := range reposToAttach {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
-			destRepo := filepath.Join(workspacePath, filepath.FromSlash(relRepo))
+			destRepo, destErr := validateSubpathNoSymlinks(workspacePath, relRepo, false)
+			if destErr != nil {
+				return cleanupWorktrees(fmt.Errorf("refuse to attach %q: %w", relRepo, destErr))
+			}
+			if parentRel := filepath.Dir(filepath.FromSlash(relRepo)); parentRel != "." {
+				if mkErr := mkdirAllInRoot(workspacePath, parentRel, 0o700); mkErr != nil {
+					return cleanupWorktrees(fmt.Errorf("create parent directory for %q: %w", relRepo, mkErr))
+				}
+			}
 			repo, wtErr := materializeAttachedRepo(ctx, isolationMode, relRepo, sourceRepo, destRepo, branch, opts.BaseRef)
 			if wtErr != nil {
 				return cleanupWorktrees(wtErr)
@@ -368,16 +377,32 @@ func parseRepoList(raw []string) []string {
 }
 
 func validateRelativeRepoPath(workspaceRoot string, rel string) (string, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(rel))
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", fmt.Errorf("invalid child repository path %q", rel)
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
 	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("invalid child repository path %q", rel)
 	}
-	full := filepath.Join(workspaceRoot, cleaned)
+	canonicalRoot, err := evalSymlinksOrAbs(workspaceRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root %s: %w", workspaceRoot, err)
+	}
+	full := filepath.Join(canonicalRoot, cleaned)
 	info, err := os.Stat(full)
 	if err != nil {
 		return "", fmt.Errorf("child repository %q not found under %s: %w", rel, workspaceRoot, err)
 	}
-	if !info.IsDir() || !isGitRepoDir(full) {
+	canonicalFull, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", fmt.Errorf("resolve child repository %q under %s: %w", rel, workspaceRoot, err)
+	}
+	relToRoot, err := filepath.Rel(canonicalRoot, canonicalFull)
+	if err != nil || relToRoot == "." || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("child repository %q resolves outside workspace root %s", rel, workspaceRoot)
+	}
+	if !info.IsDir() || !isGitRepoDir(canonicalFull) {
 		return "", fmt.Errorf("child path %q under %s is not a git repository", rel, workspaceRoot)
 	}
 	return filepath.ToSlash(cleaned), nil
@@ -419,7 +444,15 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 			continue
 		}
 		sourceRepo := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
-		destRepo := filepath.Join(session.RepoPath, filepath.FromSlash(relRepo))
+		destRepo, destErr := validateSubpathNoSymlinks(session.RepoPath, relRepo, false)
+		if destErr != nil {
+			return newlyAttached, fmt.Errorf("refuse to attach %q: %w", relRepo, destErr)
+		}
+		if parentRel := filepath.Dir(filepath.FromSlash(relRepo)); parentRel != "." {
+			if mkErr := mkdirAllInRoot(session.RepoPath, parentRel, 0o700); mkErr != nil {
+				return newlyAttached, fmt.Errorf("create parent directory for %q: %w", relRepo, mkErr)
+			}
+		}
 		repo, err := materializeAttachedRepo(ctx, effectiveSessionIsolationMode(*session), relRepo, sourceRepo, destRepo, branch, "")
 		if err != nil {
 			return newlyAttached, err
@@ -551,9 +584,31 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		patterns = append(patterns, ".env", ".env.local", ".env.development", ".env.test")
 	}
 	patterns = append(patterns, extraPatterns...)
+	if len(patterns) == 0 {
+		return nil
+	}
+
+	canonicalSourceRoot, err := evalSymlinksOrAbs(sourceRoot)
+	if err != nil {
+		return fmt.Errorf("resolve source root %s: %w", sourceRoot, err)
+	}
+	canonicalDestRoot, err := validateRealDirRoot(destRoot)
+	if err != nil {
+		return fmt.Errorf("validate destination root %s: %w", destRoot, err)
+	}
+	destFS, err := os.OpenRoot(canonicalDestRoot)
+	if err != nil {
+		return fmt.Errorf("open destination root %s: %w", canonicalDestRoot, err)
+	}
+	defer func() { _ = destFS.Close() }()
+
 	seen := make(map[string]struct{}, len(patterns))
 	for _, raw := range patterns {
-		cleaned := filepath.Clean(strings.TrimSpace(raw))
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+			continue
+		}
+		cleaned := filepath.Clean(filepath.FromSlash(trimmed))
 		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 			continue
 		}
@@ -561,22 +616,57 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 			continue
 		}
 		seen[cleaned] = struct{}{}
-		src := filepath.Join(sourceRoot, cleaned)
-		info, err := os.Lstat(src)
-		if errors.Is(err, os.ErrNotExist) {
+		if !copyEnv && isEnvSecretFile(filepath.Base(cleaned)) {
 			continue
 		}
-		if err != nil {
-			return err
+
+		// Source side (host-only): allow in-root symlinks, reject escapes outside sourceRoot.
+		joinedSrc, valErr := validatePathInsideRoot(canonicalSourceRoot, cleaned, "copy_ignored")
+		if valErr != nil {
+			return valErr
+		}
+		resolvedSrc, evalErr := filepath.EvalSymlinks(joinedSrc)
+		if errors.Is(evalErr, os.ErrNotExist) {
+			continue
+		}
+		if evalErr != nil {
+			return evalErr
+		}
+		relToSrc, relErr := filepath.Rel(canonicalSourceRoot, resolvedSrc)
+		if relErr != nil || relToSrc == "." || relToSrc == ".." || strings.HasPrefix(relToSrc, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("copy_ignored %q resolves outside the project root", raw)
+		}
+		if !copyEnv && isEnvSecretFile(filepath.Base(resolvedSrc)) {
+			continue
+		}
+		info, lstatErr := os.Lstat(resolvedSrc)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			continue
+		}
+		if lstatErr != nil {
+			return lstatErr
 		}
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		dst := filepath.Join(destRoot, cleaned)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			return err
+
+		// Destination side (container-writable): reject symlinks outright.
+		dst, dstErr := validateSubpathNoSymlinks(canonicalDestRoot, cleaned, false)
+		if dstErr != nil {
+			return fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, dstErr)
 		}
-		if err := cloneFileCoW(src, dst, info.Mode().Perm()); err != nil {
+		if existing, existErr := destFS.Lstat(cleaned); existErr == nil && existing.IsDir() {
+			return fmt.Errorf("refuse copy_ignored destination %q: destination is a directory", cleaned)
+		}
+		if parentRel := filepath.Dir(cleaned); parentRel != "." {
+			if mkErr := destFS.MkdirAll(parentRel, 0o750); mkErr != nil {
+				return mkErr
+			}
+		}
+		if rmErr := destFS.Remove(cleaned); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return rmErr
+		}
+		if err := cloneFileCoW(resolvedSrc, dst, info.Mode().Perm()); err != nil {
 			return err
 		}
 	}
@@ -1464,17 +1554,30 @@ func copyFile(srcPath string, dstPath string, perm os.FileMode) (err error) {
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	inInfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !inInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %s is not a regular file", srcPath)
+	}
 
 	mode := perm
 	if mode == 0 {
 		mode = 0o600
 	}
-	out, err := os.OpenFile(filepath.Clean(dstPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	cleanDst := filepath.Clean(dstPath)
+	if rmErr := os.Remove(cleanDst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+	out, err := os.OpenFile(cleanDst, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return err
 	}
 	if _, copyErr := io.Copy(out, in); copyErr != nil {
-		return errors.Join(copyErr, out.Close())
+		closeErr := out.Close()
+		_ = os.Remove(cleanDst)
+		return errors.Join(copyErr, closeErr)
 	}
 	return out.Close()
 }

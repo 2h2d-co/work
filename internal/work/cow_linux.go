@@ -12,7 +12,7 @@ import (
 )
 
 func cloneFileNative(srcPath string, dstPath string, perm os.FileMode) (err error) {
-	in, err := os.Open(filepath.Clean(srcPath))
+	in, err := os.OpenFile(filepath.Clean(srcPath), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
@@ -26,7 +26,7 @@ func cloneFileNative(srcPath string, dstPath string, perm os.FileMode) (err erro
 	if mode == 0 {
 		mode = 0o600
 	}
-	out, err := os.OpenFile(filepath.Clean(dstPath), os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+	out, err := os.OpenFile(filepath.Clean(dstPath), os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return err
 	}

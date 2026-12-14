@@ -9,7 +9,7 @@ import (
 )
 
 func cloneFileNative(srcPath string, dstPath string, perm os.FileMode) error {
-	if err := unix.Clonefile(srcPath, dstPath, 0); err != nil {
+	if err := unix.Clonefile(srcPath, dstPath, unix.CLONE_NOFOLLOW); err != nil {
 		return err
 	}
 	if perm != 0 {
@@ -19,5 +19,5 @@ func cloneFileNative(srcPath string, dstPath string, perm os.FileMode) error {
 }
 
 func cloneDirNative(srcDir string, dstDir string) error {
-	return unix.Clonefile(srcDir, dstDir, 0)
+	return unix.Clonefile(srcDir, dstDir, unix.CLONE_NOFOLLOW)
 }
