@@ -172,6 +172,25 @@ func (a *App) buildContainerImage(
 	}
 	if strings.TrimSpace(customFile) != "" {
 		cleaned := filepath.Clean(customFile)
+		linfo, lerr := os.Lstat(cleaned)
+		if lerr != nil {
+			return fmt.Errorf("stat Containerfile %s: %w", cleaned, lerr)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			resolved, evalErr := filepath.EvalSymlinks(cleaned)
+			if evalErr != nil {
+				return fmt.Errorf("resolve Containerfile %s: %w", cleaned, evalErr)
+			}
+			sinfo, serr := os.Stat(resolved)
+			if serr != nil {
+				return fmt.Errorf("stat Containerfile %s: %w", resolved, serr)
+			}
+			if !sinfo.Mode().IsRegular() {
+				return fmt.Errorf("containerfile %s must be a regular file", cleaned)
+			}
+		} else if !linfo.Mode().IsRegular() {
+			return fmt.Errorf("containerfile %s must be a regular file", cleaned)
+		}
 		contextDir := filepath.Dir(cleaned)
 		// Never forward host GITHUB_TOKEN BuildKit secrets to untrusted custom Containerfiles.
 		return rt.BuildImage(ctx, buildImageOptions{

@@ -50,6 +50,7 @@ var safeGitStaticOverrides = []gitConfigOverride{
 	{Key: "core.alternateRefsCommand", Value: ""},
 	{Key: "credential.helper", Value: ""},
 	{Key: "protocol.ext.allow", Value: "never"},
+	{Key: "submodule.recurse", Value: "false"},
 }
 
 var submoduleGitInternalDirs = map[string]struct{}{
@@ -71,17 +72,36 @@ func gitArgsNoHooks(args ...string) []string {
 	return out
 }
 
-func safeGitEnv() []string {
-	return safeGitEnvWithOverrides(nil)
+type gitEnvOptions struct {
+	ExtraOverrides []gitConfigOverride
+	NoLazyFetch    bool
+	GitDir         string
+	CommonDir      string
+	WorkTree       string
 }
 
-func safeGitEnvWithOverrides(extra []gitConfigOverride) []string {
-	base := os.Environ()
-	overrides := make([]gitConfigOverride, 0, len(safeGitStaticOverrides)+len(extra))
-	overrides = append(overrides, safeGitStaticOverrides...)
-	overrides = append(overrides, extra...)
+type pinnedSessionGit struct {
+	WorkTree  string
+	GitDir    string
+	CommonDir string
+}
 
-	env := make([]string, 0, len(base)+4+1+len(overrides)*2)
+type gitRunOptions struct {
+	NoLazyFetch bool
+	Pinned      *pinnedSessionGit
+}
+
+func safeGitEnv() []string {
+	return buildSafeGitEnv(gitEnvOptions{})
+}
+
+func buildSafeGitEnv(opts gitEnvOptions) []string {
+	base := os.Environ()
+	overrides := make([]gitConfigOverride, 0, len(safeGitStaticOverrides)+len(opts.ExtraOverrides))
+	overrides = append(overrides, safeGitStaticOverrides...)
+	overrides = append(overrides, opts.ExtraOverrides...)
+
+	env := make([]string, 0, len(base)+8+1+len(overrides)*2)
 	for _, kv := range base {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -105,6 +125,13 @@ func safeGitEnvWithOverrides(extra []gitConfigOverride) []string {
 			key == "GIT_EDITOR",
 			key == "GIT_SEQUENCE_EDITOR",
 			key == "GIT_TERMINAL_PROMPT",
+			key == "GIT_DIR",
+			key == "GIT_COMMON_DIR",
+			key == "GIT_WORK_TREE",
+			key == "GIT_OBJECT_DIRECTORY",
+			key == "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			key == "GIT_INDEX_FILE",
+			key == "GIT_NO_LAZY_FETCH",
 			strings.HasPrefix(key, "GIT_CONFIG_KEY_"),
 			strings.HasPrefix(key, "GIT_CONFIG_VALUE_"):
 			continue
@@ -117,6 +144,18 @@ func safeGitEnvWithOverrides(extra []gitConfigOverride) []string {
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 	)
+	if opts.NoLazyFetch {
+		env = append(env, "GIT_NO_LAZY_FETCH=1")
+	}
+	if opts.GitDir != "" {
+		env = append(env, "GIT_DIR="+opts.GitDir)
+	}
+	if opts.CommonDir != "" {
+		env = append(env, "GIT_COMMON_DIR="+opts.CommonDir)
+	}
+	if opts.WorkTree != "" {
+		env = append(env, "GIT_WORK_TREE="+opts.WorkTree)
+	}
 	env = append(env, formatGitConfigEnv(overrides)...)
 	return env
 }
@@ -151,20 +190,26 @@ func parseNullSeparatedGitConfigKeys(raw string) []string {
 	return keys
 }
 
-func listGitConfigKeys(ctx context.Context, dir string, configFile string) ([]string, error) {
+func listGitConfigKeys(ctx context.Context, dir string, configFile string, opts gitRunOptions) ([]string, error) {
 	var args []string
 	runDir := dir
+	envOpts := gitEnvOptions{NoLazyFetch: opts.NoLazyFetch}
 	if configFile != "" {
 		args = gitArgsNoHooks("config", "--file", configFile, "--includes", "--list", "--name-only", "-z")
 		runDir = filepath.Dir(configFile)
 	} else {
 		args = gitArgsNoHooks("config", "--includes", "--list", "--name-only", "-z")
+		if opts.Pinned != nil {
+			envOpts.GitDir = opts.Pinned.GitDir
+			envOpts.CommonDir = opts.Pinned.CommonDir
+			envOpts.WorkTree = opts.Pinned.WorkTree
+		}
 	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	err := runProcess(ctx, "git", args, processOptions{
 		Dir:    runDir,
-		Env:    safeGitEnv(),
+		Env:    buildSafeGitEnv(envOpts),
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -178,12 +223,15 @@ func listGitConfigKeys(ctx context.Context, dir string, configFile string) ([]st
 	return parseNullSeparatedGitConfigKeys(stdout.String()), nil
 }
 
-func discoverSubmoduleConfigFiles(ctx context.Context, dir string) ([]string, error) {
+func discoverSubmoduleConfigFiles(ctx context.Context, dir string, opts gitRunOptions) ([]string, error) {
+	if opts.Pinned != nil && strings.TrimSpace(opts.Pinned.CommonDir) != "" {
+		return discoverSubmoduleConfigFilesFromCommonDir(opts.Pinned.CommonDir)
+	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	err := runProcess(ctx, "git", gitArgsNoHooks("rev-parse", "--path-format=absolute", "--git-common-dir"), processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    buildSafeGitEnv(gitEnvOptions{NoLazyFetch: opts.NoLazyFetch}),
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -201,11 +249,44 @@ func discoverSubmoduleConfigFiles(ctx context.Context, dir string) ([]string, er
 	if commonDir == "" {
 		return nil, nil
 	}
-	return walkSubmoduleConfigFiles(filepath.Join(commonDir, "modules"))
+	return discoverSubmoduleConfigFilesFromCommonDir(commonDir)
 }
 
-// walkSubmoduleConfigFiles finds all regular `config` files under
-// `<gitCommonDir>/modules/**` without following any symlinks.
+func discoverSubmoduleConfigFilesFromCommonDir(commonDir string) ([]string, error) {
+	configs, err := walkSubmoduleConfigFiles(filepath.Join(commonDir, "modules"))
+	if err != nil {
+		return nil, err
+	}
+	worktreesDir := filepath.Join(commonDir, "worktrees")
+	wtInfo, wtErr := os.Lstat(worktreesDir)
+	if wtErr != nil {
+		if errors.Is(wtErr, os.ErrNotExist) {
+			return configs, nil
+		}
+		return nil, fmt.Errorf("inspect worktrees directory %s: %w", worktreesDir, wtErr)
+	}
+	if wtInfo.Mode()&os.ModeSymlink == 0 && wtInfo.IsDir() {
+		entries, readErr := os.ReadDir(worktreesDir)
+		if readErr != nil {
+			return nil, fmt.Errorf("read worktrees directory %s: %w", worktreesDir, readErr)
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				continue
+			}
+			wtConfigs, subErr := walkSubmoduleConfigFiles(filepath.Join(worktreesDir, entry.Name(), "modules"))
+			if subErr != nil {
+				return nil, subErr
+			}
+			configs = append(configs, wtConfigs...)
+		}
+	}
+	sort.Strings(configs)
+	return configs, nil
+}
+
+// walkSubmoduleConfigFiles finds all regular `config` and `config.worktree`
+// files under `<modulesDir>/**` without following any symlinks.
 func walkSubmoduleConfigFiles(modulesDir string) ([]string, error) {
 	info, err := os.Lstat(modulesDir)
 	if err != nil {
@@ -227,10 +308,10 @@ func walkSubmoduleConfigFiles(modulesDir string) ([]string, error) {
 		}
 		hasConfig := false
 		for _, entry := range entries {
-			if entry.Name() == "config" && entry.Type()&os.ModeSymlink == 0 && entry.Type().IsRegular() {
-				configs = append(configs, filepath.Join(cur, "config"))
+			name := entry.Name()
+			if (name == "config" || name == "config.worktree") && entry.Type()&os.ModeSymlink == 0 && entry.Type().IsRegular() {
+				configs = append(configs, filepath.Join(cur, name))
 				hasConfig = true
-				break
 			}
 		}
 		for _, entry := range entries {
@@ -271,6 +352,7 @@ func collectUnsafeGitConfigOverrides(allKeys []string) []gitConfigOverride {
 	sort.Strings(keys)
 
 	var overrides []gitConfigOverride
+	seenHooks := make(map[string]struct{})
 	for _, key := range keys {
 		firstDot := strings.IndexByte(key, '.')
 		lastDot := strings.LastIndexByte(key, '.')
@@ -295,6 +377,18 @@ func collectUnsafeGitConfigOverrides(allKeys []string) []gitConfigOverride {
 			if varName == "driver" {
 				overrides = append(overrides, gitConfigOverride{Key: key, Value: "false"})
 			}
+		case "hook":
+			hookName := key[firstDot+1 : lastDot]
+			if _, dup := seenHooks[hookName]; dup {
+				continue
+			}
+			seenHooks[hookName] = struct{}{}
+			prefix := "hook." + hookName + "."
+			overrides = append(overrides,
+				gitConfigOverride{Key: prefix + "command", Value: ""},
+				gitConfigOverride{Key: prefix + "enabled", Value: "false"},
+				gitConfigOverride{Key: prefix + "event", Value: ""},
+			)
 		}
 	}
 	return overrides
@@ -302,23 +396,24 @@ func collectUnsafeGitConfigOverrides(allKeys []string) []gitConfigOverride {
 
 // repoUnsafeConfigOverrides inspects a repository's effective local config keys
 // (following [include]/[includeIf]) and any submodule configs under
-// `<gitCommonDir>/modules/**/config`, returning GIT_CONFIG_* overrides that
-// neutralize attacker-controlled filter, diff driver, or merge driver commands.
+// `<gitCommonDir>/modules/**` and `<gitCommonDir>/worktrees/*/modules/**`,
+// returning GIT_CONFIG_* overrides that neutralize attacker-controlled filter,
+// diff driver, merge driver, or Git 2.52+ config hook commands.
 // Fails closed if any repository or submodule config cannot be parsed.
-func repoUnsafeConfigOverrides(ctx context.Context, dir string) ([]gitConfigOverride, error) {
+func repoUnsafeConfigOverrides(ctx context.Context, dir string, opts gitRunOptions) ([]gitConfigOverride, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
 	}
-	allKeys, err := listGitConfigKeys(ctx, dir, "")
+	allKeys, err := listGitConfigKeys(ctx, dir, "", opts)
 	if err != nil {
 		return nil, err
 	}
-	subConfigs, err := discoverSubmoduleConfigFiles(ctx, dir)
+	subConfigs, err := discoverSubmoduleConfigFiles(ctx, dir, opts)
 	if err != nil {
 		return nil, err
 	}
 	for _, subCfg := range subConfigs {
-		subKeys, subErr := listGitConfigKeys(ctx, "", subCfg)
+		subKeys, subErr := listGitConfigKeys(ctx, "", subCfg, opts)
 		if subErr != nil {
 			return nil, fmt.Errorf("submodule config %s: %w", subCfg, subErr)
 		}
@@ -342,21 +437,30 @@ func safeGitArgs(subIdx int, sub string, args ...string) []string {
 	return out
 }
 
-func prepareSafeGitCommand(ctx context.Context, dir string, args ...string) ([]string, []string, error) {
+func prepareSafeGitCommandWithOptions(ctx context.Context, dir string, opts gitRunOptions, args ...string) ([]string, []string, error) {
 	subIdx, sub := gitSubcommandIndex(args)
 	var extra []gitConfigOverride
 	if strings.TrimSpace(dir) != "" && sub != "config" && sub != "init" && sub != "clone" {
 		var err error
-		extra, err = repoUnsafeConfigOverrides(ctx, dir)
+		extra, err = repoUnsafeConfigOverrides(ctx, dir, opts)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	return safeGitArgs(subIdx, sub, args...), safeGitEnvWithOverrides(extra), nil
+	envOpts := gitEnvOptions{
+		ExtraOverrides: extra,
+		NoLazyFetch:    opts.NoLazyFetch,
+	}
+	if opts.Pinned != nil {
+		envOpts.GitDir = opts.Pinned.GitDir
+		envOpts.CommonDir = opts.Pinned.CommonDir
+		envOpts.WorkTree = opts.Pinned.WorkTree
+	}
+	return safeGitArgs(subIdx, sub, args...), buildSafeGitEnv(envOpts), nil
 }
 
-func runGitCapture(ctx context.Context, dir string, args ...string) (string, string, error) {
-	cmdArgs, cmdEnv, err := prepareSafeGitCommand(ctx, dir, args...)
+func runGitCaptureWithOptions(ctx context.Context, dir string, opts gitRunOptions, args ...string) (string, string, error) {
+	cmdArgs, cmdEnv, err := prepareSafeGitCommandWithOptions(ctx, dir, opts, args...)
 	if err != nil {
 		return "", "", err
 	}
@@ -371,8 +475,8 @@ func runGitCapture(ctx context.Context, dir string, args ...string) (string, str
 	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), err
 }
 
-func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	stdout, stderr, err := runGitCapture(ctx, dir, args...)
+func runGitWithOptions(ctx context.Context, dir string, opts gitRunOptions, args ...string) (string, error) {
+	stdout, stderr, err := runGitCaptureWithOptions(ctx, dir, opts, args...)
 	if err != nil {
 		if stderr != "" {
 			return "", fmt.Errorf("git command failed: %w: %s", err, stderr)
@@ -382,11 +486,8 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return stdout, nil
 }
 
-// runGitRaw executes git with host hooks and untrusted repo execution disabled
-// and returns stdout untouched (preserving leading whitespace and NUL bytes
-// needed by porcelain/diff parsers).
-func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
-	cmdArgs, cmdEnv, err := prepareSafeGitCommand(ctx, dir, args...)
+func runGitRawWithOptions(ctx context.Context, dir string, opts gitRunOptions, args ...string) (string, error) {
+	cmdArgs, cmdEnv, err := prepareSafeGitCommandWithOptions(ctx, dir, opts, args...)
 	if err != nil {
 		return "", fmt.Errorf("git command failed: %w", err)
 	}
@@ -406,6 +507,81 @@ func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) 
 		return "", fmt.Errorf("git command failed: %w", err)
 	}
 	return stdout.String(), nil
+}
+
+func (p pinnedSessionGit) runOptions() gitRunOptions {
+	pinnedCopy := p
+	return gitRunOptions{
+		NoLazyFetch: true,
+		Pinned:      &pinnedCopy,
+	}
+}
+
+func (p pinnedSessionGit) runCapture(ctx context.Context, args ...string) (string, string, error) {
+	return runGitCaptureWithOptions(ctx, p.WorkTree, p.runOptions(), args...)
+}
+
+func (p pinnedSessionGit) run(ctx context.Context, args ...string) (string, error) {
+	return runGitWithOptions(ctx, p.WorkTree, p.runOptions(), args...)
+}
+
+func (p pinnedSessionGit) runRaw(ctx context.Context, args ...string) (string, error) {
+	return runGitRawWithOptions(ctx, p.WorkTree, p.runOptions(), args...)
+}
+
+func (p pinnedSessionGit) branchExists(ctx context.Context, branch string) bool {
+	_, _, err := p.runCapture(ctx, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	return err == nil
+}
+
+func (p pinnedSessionGit) resolveCommit(ctx context.Context, ref string) (string, error) {
+	target := strings.TrimSpace(ref)
+	if target == "" {
+		target = "HEAD"
+	}
+	out, err := p.run(ctx, "rev-parse", "--verify", target+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve git ref %q in %s: %w", target, p.WorkTree, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (p pinnedSessionGit) aheadBehind(ctx context.Context, ref string) (behind int, ahead int, ok bool) {
+	out, err := p.run(ctx, "rev-list", "--left-right", "--count", ref+"...HEAD")
+	if err != nil {
+		return 0, 0, false
+	}
+	return parseAheadBehindOutput(out)
+}
+
+func (p pinnedSessionGit) indexPath(ctx context.Context) (string, error) {
+	out, err := p.run(ctx, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", fmt.Errorf("resolve git index path for %s: %w", p.WorkTree, err)
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return "", fmt.Errorf("git returned empty index path for %s", p.WorkTree)
+	}
+	if !filepath.IsAbs(trimmed) {
+		trimmed = filepath.Join(p.WorkTree, trimmed)
+	}
+	return filepath.Clean(trimmed), nil
+}
+
+func runGitCapture(ctx context.Context, dir string, args ...string) (string, string, error) {
+	return runGitCaptureWithOptions(ctx, dir, gitRunOptions{}, args...)
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitWithOptions(ctx, dir, gitRunOptions{}, args...)
+}
+
+// runGitRaw executes git with host hooks and untrusted repo execution disabled
+// and returns stdout untouched (preserving leading whitespace and NUL bytes
+// needed by porcelain/diff parsers).
+func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitRawWithOptions(ctx, dir, gitRunOptions{}, args...)
 }
 
 func gitTopLevel(ctx context.Context, dir string) (string, bool, error) {
@@ -452,50 +628,172 @@ func expectedCommonGitDirForRepo(ctx context.Context, isolation string, repo att
 }
 
 func validateSessionRepoGitBoundary(ctx context.Context, session sessionRecord, repo attachedRepo) error {
-	_, err := resolveValidatedSessionRepoGitDir(ctx, session, repo)
+	_, err := resolveValidatedSessionRepoGit(ctx, session, repo)
 	return err
 }
 
-func resolveValidatedSessionRepoGitDir(ctx context.Context, session sessionRecord, repo attachedRepo) (string, error) {
+func resolveValidatedSessionRepoGit(ctx context.Context, session sessionRecord, repo attachedRepo) (pinnedSessionGit, error) {
+	wtPath := repo.WorktreePath
+	if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(wtPath) != "" {
+		canonicalRoot, rel, err := resolveSessionWorktreeRel(session.RepoPath, wtPath)
+		if err != nil {
+			return pinnedSessionGit{}, err
+		}
+		if rel == "." {
+			wtPath = canonicalRoot
+		} else {
+			wtPath = filepath.Join(canonicalRoot, rel)
+		}
+	}
 	iso := effectiveSessionIsolationMode(session)
 	expectedCommon := expectedCommonGitDirForRepo(ctx, iso, repo)
-	return resolveValidatedWorktreeGitDir(ctx, iso, repo.WorktreePath, expectedCommon)
+	return resolveValidatedWorktreeGit(ctx, iso, wtPath, expectedCommon)
 }
 
-func validateWorktreeGitBoundary(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) error {
-	_, err := resolveValidatedWorktreeGitDir(ctx, isolation, worktreePath, expectedCommonGitDir)
-	return err
+func resolveValidatedWorktreeGitDir(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) (string, error) {
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolation, worktreePath, expectedCommonGitDir)
+	if err != nil {
+		return "", err
+	}
+	return pinned.GitDir, nil
 }
 
-// resolveValidatedWorktreeGitDir verifies that worktreePath's .git metadata has
+func parseGitRevParseTriple(rawOut string, label string, target string) (string, string, string, error) {
+	lines := strings.Split(strings.TrimSpace(rawOut), "\n")
+	if len(lines) != 3 {
+		return "", "", "", fmt.Errorf("unexpected git rev-parse output for %s %s", label, target)
+	}
+	return filepath.Clean(strings.TrimSpace(lines[0])),
+		filepath.Clean(strings.TrimSpace(lines[1])),
+		filepath.Clean(strings.TrimSpace(lines[2])),
+		nil
+}
+
+// validatePrivateGitDirTree walks canonicalGitDir via an FD-pinned *os.Root,
+// rejecting any symlink, any non-regular/non-directory entry (such as a FIFO,
+// socket, or device), and objects/info/alternates or objects/info/http-alternates.
+func validatePrivateGitDirTree(canonicalGitDir string) error {
+	gitRoot, err := openRealDirRoot(canonicalGitDir, "private git directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gitRoot.Close() }()
+	return validatePrivateGitDirRoot(gitRoot, "")
+}
+
+func validatePrivateGitDirRoot(curRoot *os.Root, relDir string) error {
+	entries, err := readDirInRoot(curRoot)
+	if err != nil {
+		return fmt.Errorf("read private git metadata directory %q: %w", relDir, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		info, lstatErr := curRoot.Lstat(name)
+		if lstatErr != nil {
+			return fmt.Errorf("stat private git metadata %q: %w", joinSyncRel(relDir, name), lstatErr)
+		}
+		childRel := joinSyncRel(relDir, name)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("private git metadata %q must not be a symlink", childRel)
+		}
+		if childRel == "objects/info/alternates" || childRel == "objects/info/http-alternates" {
+			return fmt.Errorf("private git metadata must not contain %s", childRel)
+		}
+		switch {
+		case info.IsDir():
+			childRoot, openErr := curRoot.OpenRoot(name)
+			if openErr != nil {
+				return fmt.Errorf("open private git metadata directory %q: %w", childRel, openErr)
+			}
+			walkErr := validatePrivateGitDirRoot(childRoot, childRel)
+			_ = childRoot.Close()
+			if walkErr != nil {
+				return walkErr
+			}
+		case info.Mode().IsRegular():
+			continue
+		default:
+			return fmt.Errorf("private git metadata %q must be a regular file or directory", childRel)
+		}
+	}
+	return nil
+}
+
+// validateWorktreeGitDirBackPointer verifies that <canonicalGitDir>/gitdir is a
+// regular non-symlink file whose canonical target equals <canonicalWT>/.git.
+func validateWorktreeGitDirBackPointer(canonicalGitDir string, canonicalWT string) error {
+	gitDirRoot, err := openRealDirRoot(canonicalGitDir, "worktree git directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gitDirRoot.Close() }()
+
+	info, err := gitDirRoot.Lstat("gitdir")
+	if err != nil {
+		return fmt.Errorf("stat worktree back-pointer %s/gitdir: %w", canonicalGitDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("worktree back-pointer %s/gitdir must not be a symlink", canonicalGitDir)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("worktree back-pointer %s/gitdir must be a regular file", canonicalGitDir)
+	}
+	rawBytes, err := readRegularFileInRoot(gitDirRoot, "gitdir")
+	if err != nil {
+		return fmt.Errorf("read worktree back-pointer %s/gitdir: %w", canonicalGitDir, err)
+	}
+	rawTarget := strings.TrimSpace(string(rawBytes))
+	if rawTarget == "" {
+		return fmt.Errorf("worktree back-pointer %s/gitdir is empty", canonicalGitDir)
+	}
+	if !filepath.IsAbs(rawTarget) {
+		rawTarget = filepath.Join(canonicalGitDir, rawTarget)
+	}
+	canonicalBackPtr, err := filepath.EvalSymlinks(filepath.Clean(rawTarget))
+	if err != nil {
+		return fmt.Errorf("resolve worktree back-pointer %s/gitdir (%q): %w", canonicalGitDir, rawTarget, err)
+	}
+	expectedGitEntry := filepath.Join(canonicalWT, ".git")
+	if canonicalBackPtr != expectedGitEntry {
+		return fmt.Errorf("worktree back-pointer %s/gitdir resolves to %s, want %s", canonicalGitDir, canonicalBackPtr, expectedGitEntry)
+	}
+	return nil
+}
+
+// resolveValidatedWorktreeGit verifies that worktreePath's .git metadata has
 // not been tampered with to redirect host-side Git operations to an unrelated
 // repository (e.g. replacing a private .git directory with a gitdir: file or
-// symlink, pointing a worktree .git file outside <expectedCommonGitDir>/worktrees,
-// or smuggling an external commondir). It returns the canonical resolved git dir.
-func resolveValidatedWorktreeGitDir(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) (string, error) {
+// symlink, planting symlinks or alternates inside private .git, setting
+// core.worktree to another directory, pointing a worktree .git file outside
+// <expectedCommonGitDir>/worktrees or to a sibling worktree, or smuggling an
+// external commondir). It returns the canonical pinned Git paths.
+func resolveValidatedWorktreeGit(ctx context.Context, isolation string, worktreePath string, expectedCommonGitDir string) (pinnedSessionGit, error) {
 	cleanWT := filepath.Clean(strings.TrimSpace(worktreePath))
 	if cleanWT == "" || cleanWT == "." {
-		return "", errors.New("worktree path is required")
+		return pinnedSessionGit{}, errors.New("worktree path is required")
 	}
 	wtInfo, err := os.Lstat(cleanWT)
 	if err != nil {
-		return "", fmt.Errorf("stat worktree %s: %w", cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("stat worktree %s: %w", cleanWT, err)
 	}
 	if wtInfo.Mode()&os.ModeSymlink != 0 || !wtInfo.IsDir() {
-		return "", fmt.Errorf("worktree %s must be a real directory", cleanWT)
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s must be a real directory", cleanWT)
 	}
 	canonicalWT, err := filepath.EvalSymlinks(cleanWT)
 	if err != nil {
-		return "", fmt.Errorf("resolve canonical worktree %s: %w", cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("resolve canonical worktree %s: %w", cleanWT, err)
 	}
 
 	gitEntry := filepath.Join(cleanWT, ".git")
 	gitInfo, err := os.Lstat(gitEntry)
 	if err != nil {
-		return "", fmt.Errorf("stat git entry %s: %w", gitEntry, err)
+		return pinnedSessionGit{}, fmt.Errorf("stat git entry %s: %w", gitEntry, err)
 	}
 	if gitInfo.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("git entry %s must not be a symlink", gitEntry)
+		return pinnedSessionGit{}, fmt.Errorf("git entry %s must not be a symlink", gitEntry)
 	}
 
 	iso := strings.TrimSpace(isolation)
@@ -505,94 +803,122 @@ func resolveValidatedWorktreeGitDir(ctx context.Context, isolation string, workt
 
 	if iso == isolationPrivate {
 		if !gitInfo.IsDir() {
-			return "", fmt.Errorf("private repo %s .git entry must be a directory", cleanWT)
-		}
-		rawOut, err := runGit(ctx, cleanWT, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
-		if err != nil {
-			return "", fmt.Errorf("resolve git dir for private repo %s: %w", cleanWT, err)
-		}
-		lines := strings.Split(strings.TrimSpace(rawOut), "\n")
-		if len(lines) != 2 {
-			return "", fmt.Errorf("unexpected git rev-parse output for private repo %s", cleanWT)
-		}
-		canonicalGitDir, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[0])))
-		if err != nil {
-			return "", fmt.Errorf("resolve canonical git dir for private repo %s: %w", cleanWT, err)
-		}
-		canonicalCommonDir, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[1])))
-		if err != nil {
-			return "", fmt.Errorf("resolve canonical git common dir for private repo %s: %w", cleanWT, err)
+			return pinnedSessionGit{}, fmt.Errorf("private repo %s .git entry must be a directory", cleanWT)
 		}
 		expectedGitDir := filepath.Join(canonicalWT, ".git")
-		if canonicalGitDir != expectedGitDir || canonicalCommonDir != expectedGitDir {
-			return "", fmt.Errorf("private repo %s git dir (%s / %s) escapes expected %s", cleanWT, canonicalGitDir, canonicalCommonDir, expectedGitDir)
+		if err := validatePrivateGitDirTree(expectedGitDir); err != nil {
+			return pinnedSessionGit{}, fmt.Errorf("validate private git metadata for %s: %w", cleanWT, err)
 		}
-		return canonicalGitDir, nil
+		rawOut, err := runGitWithOptions(ctx, canonicalWT, gitRunOptions{NoLazyFetch: true}, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+		if err != nil {
+			return pinnedSessionGit{}, fmt.Errorf("resolve git dir for private repo %s: %w", cleanWT, err)
+		}
+		rawGitDir, rawCommonDir, rawTopLevel, err := parseGitRevParseTriple(rawOut, "private repo", cleanWT)
+		if err != nil {
+			return pinnedSessionGit{}, err
+		}
+		canonicalGitDir, err := filepath.EvalSymlinks(rawGitDir)
+		if err != nil {
+			return pinnedSessionGit{}, fmt.Errorf("resolve canonical git dir for private repo %s: %w", cleanWT, err)
+		}
+		canonicalCommonDir, err := filepath.EvalSymlinks(rawCommonDir)
+		if err != nil {
+			return pinnedSessionGit{}, fmt.Errorf("resolve canonical git common dir for private repo %s: %w", cleanWT, err)
+		}
+		canonicalTopLevel, err := filepath.EvalSymlinks(rawTopLevel)
+		if err != nil {
+			return pinnedSessionGit{}, fmt.Errorf("resolve canonical worktree toplevel for private repo %s: %w", cleanWT, err)
+		}
+		if canonicalGitDir != expectedGitDir || canonicalCommonDir != expectedGitDir {
+			return pinnedSessionGit{}, fmt.Errorf("private repo %s git dir (%s / %s) escapes expected %s", cleanWT, canonicalGitDir, canonicalCommonDir, expectedGitDir)
+		}
+		if canonicalTopLevel != canonicalWT {
+			return pinnedSessionGit{}, fmt.Errorf("private repo %s toplevel %s does not match expected %s", cleanWT, canonicalTopLevel, canonicalWT)
+		}
+		return pinnedSessionGit{
+			WorkTree:  canonicalWT,
+			GitDir:    canonicalGitDir,
+			CommonDir: canonicalCommonDir,
+		}, nil
 	}
 
 	if !gitInfo.Mode().IsRegular() {
-		return "", fmt.Errorf("worktree %s .git entry must be a regular file", cleanWT)
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s .git entry must be a regular file", cleanWT)
 	}
-	rawOut, err := runGit(ctx, cleanWT, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if strings.TrimSpace(expectedCommonGitDir) == "" {
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s requires an expected common git directory", cleanWT)
+	}
+	rawOut, err := runGitWithOptions(ctx, canonicalWT, gitRunOptions{NoLazyFetch: true}, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("resolve git dir for worktree %s: %w", cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("resolve git dir for worktree %s: %w", cleanWT, err)
 	}
-	lines := strings.Split(strings.TrimSpace(rawOut), "\n")
-	if len(lines) != 2 {
-		return "", fmt.Errorf("unexpected git rev-parse output for worktree %s", cleanWT)
+	resolvedGitDir, rawCommonDir, rawTopLevel, err := parseGitRevParseTriple(rawOut, "worktree", cleanWT)
+	if err != nil {
+		return pinnedSessionGit{}, err
 	}
-	resolvedGitDir := filepath.Clean(strings.TrimSpace(lines[0]))
 	gitDirInfo, err := os.Lstat(resolvedGitDir)
 	if err != nil {
-		return "", fmt.Errorf("stat resolved git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("stat resolved git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
 	}
 	if gitDirInfo.Mode()&os.ModeSymlink != 0 || !gitDirInfo.IsDir() {
-		return "", fmt.Errorf("resolved git dir %s for worktree %s must be a real directory", resolvedGitDir, cleanWT)
+		return pinnedSessionGit{}, fmt.Errorf("resolved git dir %s for worktree %s must be a real directory", resolvedGitDir, cleanWT)
 	}
 	canonicalGitDir, err := filepath.EvalSymlinks(resolvedGitDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve canonical git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("resolve canonical git dir %s for worktree %s: %w", resolvedGitDir, cleanWT, err)
 	}
-	canonicalActualCommon, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(lines[1])))
+	canonicalActualCommon, err := filepath.EvalSymlinks(rawCommonDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve canonical git common dir for worktree %s: %w", cleanWT, err)
+		return pinnedSessionGit{}, fmt.Errorf("resolve canonical git common dir for worktree %s: %w", cleanWT, err)
 	}
-	if strings.TrimSpace(expectedCommonGitDir) != "" {
-		canonicalExpectedCommon, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(expectedCommonGitDir)))
-		if err != nil {
-			return "", fmt.Errorf("resolve expected common git dir %s: %w", expectedCommonGitDir, err)
-		}
-		if canonicalActualCommon != canonicalExpectedCommon {
-			return "", fmt.Errorf("worktree %s git common dir %s does not match expected %s", cleanWT, canonicalActualCommon, canonicalExpectedCommon)
-		}
-		worktreesDir := filepath.Join(canonicalExpectedCommon, "worktrees")
-		rel, err := filepath.Rel(worktreesDir, canonicalGitDir)
-		if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return "", fmt.Errorf("worktree %s git dir %s is outside expected worktrees directory %s", cleanWT, canonicalGitDir, worktreesDir)
-		}
+	canonicalTopLevel, err := filepath.EvalSymlinks(rawTopLevel)
+	if err != nil {
+		return pinnedSessionGit{}, fmt.Errorf("resolve canonical toplevel for worktree %s: %w", cleanWT, err)
 	}
-	return canonicalGitDir, nil
+	if canonicalTopLevel != canonicalWT {
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s toplevel %s does not match expected %s", cleanWT, canonicalTopLevel, canonicalWT)
+	}
+	canonicalExpectedCommon, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(expectedCommonGitDir)))
+	if err != nil {
+		return pinnedSessionGit{}, fmt.Errorf("resolve expected common git dir %s: %w", expectedCommonGitDir, err)
+	}
+	if canonicalActualCommon != canonicalExpectedCommon {
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s git common dir %s does not match expected %s", cleanWT, canonicalActualCommon, canonicalExpectedCommon)
+	}
+	worktreesDir := filepath.Join(canonicalExpectedCommon, "worktrees")
+	rel, err := filepath.Rel(worktreesDir, canonicalGitDir)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return pinnedSessionGit{}, fmt.Errorf("worktree %s git dir %s is outside expected worktrees directory %s", cleanWT, canonicalGitDir, worktreesDir)
+	}
+	if err := validateWorktreeGitDirBackPointer(canonicalGitDir, canonicalWT); err != nil {
+		return pinnedSessionGit{}, fmt.Errorf("validate worktree %s back-pointer: %w", cleanWT, err)
+	}
+	return pinnedSessionGit{
+		WorkTree:  canonicalWT,
+		GitDir:    canonicalGitDir,
+		CommonDir: canonicalActualCommon,
+	}, nil
 }
 
-// openValidatedGitIndexRoot verifies that worktreePath's Git index path is the
-// direct child "index" of validatedGitDir, opens validatedGitDir as an *os.Root,
-// and rejects any non-regular or symlinked "index" entry.
-func openValidatedGitIndexRoot(ctx context.Context, worktreePath string, validatedGitDir string) (*os.Root, bool, error) {
-	idxPath, err := gitIndexPath(ctx, worktreePath)
+// openValidatedGitIndexRoot verifies that pinned's Git index path is the direct
+// child "index" of pinned.GitDir, opens pinned.GitDir as an *os.Root, and
+// rejects any non-regular or symlinked "index" entry.
+func openValidatedGitIndexRoot(ctx context.Context, pinned pinnedSessionGit) (*os.Root, bool, error) {
+	idxPath, err := pinned.indexPath(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	if filepath.Base(idxPath) != "index" {
-		return nil, false, fmt.Errorf("git index path %s for %s is not named index", idxPath, worktreePath)
+		return nil, false, fmt.Errorf("git index path %s for %s is not named index", idxPath, pinned.WorkTree)
 	}
 	canonicalIdxParent, err := filepath.EvalSymlinks(filepath.Dir(idxPath))
 	if err != nil {
-		return nil, false, fmt.Errorf("resolve git index parent for %s: %w", worktreePath, err)
+		return nil, false, fmt.Errorf("resolve git index parent for %s: %w", pinned.WorkTree, err)
 	}
-	if canonicalIdxParent != validatedGitDir {
-		return nil, false, fmt.Errorf("git index path %s escapes validated git dir %s", idxPath, validatedGitDir)
+	if canonicalIdxParent != pinned.GitDir {
+		return nil, false, fmt.Errorf("git index path %s escapes validated git dir %s", idxPath, pinned.GitDir)
 	}
-	gitRoot, err := openRealDirRoot(validatedGitDir, "git directory")
+	gitRoot, err := openRealDirRoot(pinned.GitDir, "git directory")
 	if err != nil {
 		return nil, false, err
 	}
@@ -602,7 +928,7 @@ func openValidatedGitIndexRoot(ctx context.Context, worktreePath string, validat
 	}
 	if lstatErr != nil {
 		_ = gitRoot.Close()
-		return nil, false, fmt.Errorf("lstat git index in %s: %w", validatedGitDir, lstatErr)
+		return nil, false, fmt.Errorf("lstat git index in %s: %w", pinned.GitDir, lstatErr)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		_ = gitRoot.Close()
@@ -660,18 +986,36 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 	var baseCommit string
 	var args []string
 	var branchCreated bool
+	trimmedBase := strings.TrimSpace(baseRef)
 	if gitBranchExists(ctx, canonicalSource, branch) {
-		if strings.TrimSpace(baseRef) != "" {
-			baseCommit, err = gitResolveCommit(ctx, canonicalSource, baseRef)
-		} else {
-			baseCommit, err = gitResolveCommit(ctx, canonicalSource, "refs/heads/"+branch)
-		}
+		branchCommit, err := gitResolveCommit(ctx, canonicalSource, "refs/heads/"+branch)
 		if err != nil {
 			return attachedRepo{}, err
 		}
+		if trimmedBase != "" {
+			resolvedBase, err := gitResolveCommit(ctx, canonicalSource, trimmedBase)
+			if err != nil {
+				return attachedRepo{}, err
+			}
+			if branchCommit != resolvedBase {
+				return attachedRepo{}, newCLIError(
+					ExitConflict,
+					ErrCodeConflict,
+					fmt.Sprintf(
+						"branch %q already exists at %s, which conflicts with --base %q (%s)",
+						branch,
+						shortCommitSHA(branchCommit),
+						trimmedBase,
+						shortCommitSHA(resolvedBase),
+					),
+					nil,
+				)
+			}
+		}
+		baseCommit = branchCommit
 		args = []string{"worktree", "add", "--lock", "--reason", "managed by work", canonicalWorktree, branch}
 	} else {
-		baseCommit, err = gitResolveCommit(ctx, canonicalSource, baseRef)
+		baseCommit, err = gitResolveCommit(ctx, canonicalSource, trimmedBase)
 		if err != nil {
 			return attachedRepo{}, err
 		}
@@ -686,10 +1030,74 @@ func createLinkedWorktree(ctx context.Context, repoName string, sourceRepo strin
 		SourcePath:    canonicalSource,
 		WorktreePath:  canonicalWorktree,
 		Branch:        branch,
-		BranchCreated: branchCreated,
+		BranchCreated: boolPtr(branchCreated),
 		BaseCommit:    baseCommit,
 		GitDir:        gitDir,
 	}, nil
+}
+
+// resolveStagedWorktreeAdminDir reads the host-private staged worktree's .git
+// pointer file before it is moved into the live workspace, verifies the admin
+// directory sits inside <expectedCommonGitDir>/worktrees, and ensures the .git
+// file uses an absolute gitdir path so moving the worktree preserves the link.
+func resolveStagedWorktreeAdminDir(stageWorktreePath string, expectedCommonGitDir string) (string, error) {
+	stageRoot, err := openRealDirRoot(stageWorktreePath, "staged worktree")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = stageRoot.Close() }()
+
+	raw, err := readRegularFileInRoot(stageRoot, ".git")
+	if err != nil {
+		return "", fmt.Errorf("read staged worktree .git: %w", err)
+	}
+	line := strings.TrimSpace(string(raw))
+	rawTarget, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return "", fmt.Errorf("staged worktree .git has unexpected format %q", line)
+	}
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return "", errors.New("staged worktree .git has empty gitdir")
+	}
+	wasRelative := !filepath.IsAbs(target)
+	if wasRelative {
+		target = filepath.Clean(filepath.Join(stageWorktreePath, target))
+	}
+	canonicalAdmin, err := validateRealDirRoot(target)
+	if err != nil {
+		return "", fmt.Errorf("resolve staged worktree admin dir %s: %w", target, err)
+	}
+	canonicalCommon, err := validateRealDirRoot(expectedCommonGitDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve common git dir %s: %w", expectedCommonGitDir, err)
+	}
+	worktreesDir := filepath.Join(canonicalCommon, "worktrees")
+	rel, err := filepath.Rel(worktreesDir, canonicalAdmin)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("staged worktree admin dir %s is outside %s", canonicalAdmin, worktreesDir)
+	}
+	if wasRelative {
+		if err := atomicWriteFileInRoot(stageRoot, ".git", []byte("gitdir: "+canonicalAdmin+"\n"), 0o644); err != nil {
+			return "", fmt.Errorf("normalize staged worktree .git pointer: %w", err)
+		}
+	}
+	return canonicalAdmin, nil
+}
+
+// updateWorktreeAdminGitDir atomically updates <adminDir>/gitdir to point at
+// <finalWorktreePath>/.git after moving a staged linked worktree into place.
+func updateWorktreeAdminGitDir(adminDir string, finalWorktreePath string) error {
+	adminRoot, err := openRealDirRoot(adminDir, "worktree admin directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = adminRoot.Close() }()
+	gitFileTarget := filepath.Join(filepath.Clean(finalWorktreePath), ".git") + "\n"
+	if err := atomicWriteFileInRoot(adminRoot, "gitdir", []byte(gitFileTarget), 0o644); err != nil {
+		return fmt.Errorf("update worktree gitdir back-pointer in %s: %w", adminDir, err)
+	}
+	return nil
 }
 
 func removeLinkedWorktree(ctx context.Context, sourceRepo string, worktreePath string) error {
@@ -711,6 +1119,7 @@ func removeLinkedWorktreeInRoot(ctx context.Context, sourceRepo string, sessionR
 		canonicalRoot, relPath, err = resolveSessionWorktreeRel(sessionRoot, cleanWT)
 		if errors.Is(err, os.ErrNotExist) {
 			if _, statErr := os.Stat(cleanSource); statErr == nil {
+				unlockMissingWorktree(ctx, cleanSource, cleanWT)
 				_, _ = runGit(ctx, cleanSource, "worktree", "prune")
 			}
 			return nil
@@ -731,7 +1140,7 @@ func removeLinkedWorktreeInRoot(ctx context.Context, sourceRepo string, sessionR
 		if canonicalRoot != "" && relPath != "" && relPath != "." {
 			return removeAllInRootWithRetry(canonicalRoot, relPath)
 		}
-		return os.RemoveAll(cleanWT)
+		return removeAllWithRetry(cleanWT)
 	}
 
 	if _, err := os.Stat(cleanSource); errors.Is(err, os.ErrNotExist) {
@@ -749,6 +1158,40 @@ func removeLinkedWorktreeInRoot(ctx context.Context, sourceRepo string, sessionR
 		return nil
 	}
 	return errors.Join(err, removeErr, pruneErr)
+}
+
+func unlockMissingWorktree(ctx context.Context, sourceRepo string, worktreePath string) {
+	if _, err := runGit(ctx, sourceRepo, "worktree", "unlock", worktreePath); err == nil {
+		return
+	}
+	if canonical := canonicalizePathWithExistingAncestor(worktreePath); canonical != "" && canonical != worktreePath {
+		_, _ = runGit(ctx, sourceRepo, "worktree", "unlock", canonical)
+	}
+}
+
+func canonicalizePathWithExistingAncestor(target string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(target))
+	if cleaned == "" {
+		return ""
+	}
+	var tail []string
+	cur := cleaned
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 const (
@@ -773,6 +1216,220 @@ type repoGitStatus struct {
 	InspectionError string   `json:"inspection_error,omitempty"`
 }
 
+const maxSubmoduleInspectionDepth = 8
+
+func listGitlinkPaths(ctx context.Context, pinned pinnedSessionGit) ([]string, error) {
+	raw, err := pinned.runRaw(ctx, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("list gitlinks in %s: %w", pinned.WorkTree, err)
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	var gitlinks []string
+	for _, entry := range strings.Split(raw, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, relPath, ok := strings.Cut(entry, "\t")
+		if !ok || relPath == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 0 || fields[0] != "160000" {
+			continue
+		}
+		if _, dup := seen[relPath]; dup {
+			continue
+		}
+		seen[relPath] = struct{}{}
+		gitlinks = append(gitlinks, relPath)
+	}
+	sort.Strings(gitlinks)
+	return gitlinks, nil
+}
+
+func isPathStrictlyUnderDir(parent string, candidate string) bool {
+	rel, err := filepath.Rel(parent, candidate)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func isPathUnderSubmoduleModules(parentCommonDir string, candidate string) bool {
+	if isPathStrictlyUnderDir(filepath.Join(parentCommonDir, "modules"), candidate) {
+		return true
+	}
+	worktreesDir := filepath.Join(parentCommonDir, "worktrees")
+	rel, err := filepath.Rel(worktreesDir, candidate)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	return len(parts) >= 3 && parts[0] != "" && parts[0] != "." && parts[0] != ".." && parts[1] == "modules"
+}
+
+func resolveValidatedSubmoduleGit(ctx context.Context, parentCommonDir string, subPath string) (pinnedSessionGit, bool, error) {
+	canonicalSub, err := filepath.EvalSymlinks(filepath.Clean(subPath))
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical submodule path %s: %w", subPath, err)
+	}
+	subRoot, err := openRealDirRoot(canonicalSub, "submodule directory")
+	if err != nil {
+		return pinnedSessionGit{}, false, err
+	}
+	gitInfo, lstatErr := subRoot.Lstat(".git")
+	_ = subRoot.Close()
+	if errors.Is(lstatErr, os.ErrNotExist) {
+		return pinnedSessionGit{}, false, nil
+	}
+	if lstatErr != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("stat submodule .git in %s: %w", canonicalSub, lstatErr)
+	}
+	if gitInfo.Mode()&os.ModeSymlink != 0 {
+		return pinnedSessionGit{}, false, fmt.Errorf("submodule %s .git must not be a symlink", canonicalSub)
+	}
+
+	if gitInfo.IsDir() {
+		expectedSubGitDir := filepath.Join(canonicalSub, ".git")
+		if err := validatePrivateGitDirTree(expectedSubGitDir); err != nil {
+			return pinnedSessionGit{}, false, fmt.Errorf("validate submodule git metadata for %s: %w", canonicalSub, err)
+		}
+		rawOut, err := runGitWithOptions(ctx, canonicalSub, gitRunOptions{NoLazyFetch: true}, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+		if err != nil {
+			return pinnedSessionGit{}, false, fmt.Errorf("resolve git dir for submodule %s: %w", canonicalSub, err)
+		}
+		rawGitDir, rawCommonDir, rawTopLevel, err := parseGitRevParseTriple(rawOut, "submodule", canonicalSub)
+		if err != nil {
+			return pinnedSessionGit{}, false, err
+		}
+		canonicalGitDir, err := filepath.EvalSymlinks(rawGitDir)
+		if err != nil {
+			return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical git dir for submodule %s: %w", canonicalSub, err)
+		}
+		canonicalCommonDir, err := filepath.EvalSymlinks(rawCommonDir)
+		if err != nil {
+			return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical git common dir for submodule %s: %w", canonicalSub, err)
+		}
+		canonicalTopLevel, err := filepath.EvalSymlinks(rawTopLevel)
+		if err != nil {
+			return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical toplevel for submodule %s: %w", canonicalSub, err)
+		}
+		if canonicalGitDir != expectedSubGitDir || canonicalCommonDir != expectedSubGitDir {
+			return pinnedSessionGit{}, false, fmt.Errorf("submodule %s git dir (%s / %s) escapes expected %s", canonicalSub, canonicalGitDir, canonicalCommonDir, expectedSubGitDir)
+		}
+		if canonicalTopLevel != canonicalSub {
+			return pinnedSessionGit{}, false, fmt.Errorf("submodule %s toplevel %s does not match expected %s", canonicalSub, canonicalTopLevel, canonicalSub)
+		}
+		return pinnedSessionGit{
+			WorkTree:  canonicalSub,
+			GitDir:    canonicalGitDir,
+			CommonDir: canonicalCommonDir,
+		}, true, nil
+	}
+
+	if !gitInfo.Mode().IsRegular() {
+		return pinnedSessionGit{}, false, fmt.Errorf("submodule %s .git must be a directory or regular file", canonicalSub)
+	}
+	rawOut, err := runGitWithOptions(ctx, canonicalSub, gitRunOptions{NoLazyFetch: true}, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("resolve git dir for submodule %s: %w", canonicalSub, err)
+	}
+	resolvedGitDir, rawCommonDir, rawTopLevel, err := parseGitRevParseTriple(rawOut, "submodule", canonicalSub)
+	if err != nil {
+		return pinnedSessionGit{}, false, err
+	}
+	gitDirInfo, err := os.Lstat(resolvedGitDir)
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("stat submodule git dir %s: %w", resolvedGitDir, err)
+	}
+	if gitDirInfo.Mode()&os.ModeSymlink != 0 || !gitDirInfo.IsDir() {
+		return pinnedSessionGit{}, false, fmt.Errorf("submodule git dir %s must be a real directory", resolvedGitDir)
+	}
+	canonicalGitDir, err := filepath.EvalSymlinks(resolvedGitDir)
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical git dir %s for submodule %s: %w", resolvedGitDir, canonicalSub, err)
+	}
+	canonicalCommonDir, err := filepath.EvalSymlinks(rawCommonDir)
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical common dir for submodule %s: %w", canonicalSub, err)
+	}
+	canonicalTopLevel, err := filepath.EvalSymlinks(rawTopLevel)
+	if err != nil {
+		return pinnedSessionGit{}, false, fmt.Errorf("resolve canonical toplevel for submodule %s: %w", canonicalSub, err)
+	}
+	if canonicalTopLevel != canonicalSub {
+		return pinnedSessionGit{}, false, fmt.Errorf("submodule %s toplevel %s does not match expected %s", canonicalSub, canonicalTopLevel, canonicalSub)
+	}
+	if !isPathUnderSubmoduleModules(parentCommonDir, canonicalGitDir) || !isPathUnderSubmoduleModules(parentCommonDir, canonicalCommonDir) {
+		return pinnedSessionGit{}, false, fmt.Errorf("submodule %s git dir (%s / %s) escapes expected modules under %s", canonicalSub, canonicalGitDir, canonicalCommonDir, parentCommonDir)
+	}
+	return pinnedSessionGit{
+		WorkTree:  canonicalSub,
+		GitDir:    canonicalGitDir,
+		CommonDir: canonicalCommonDir,
+	}, true, nil
+}
+
+func inspectGitlinkSubmodules(ctx context.Context, pinned pinnedSessionGit, depth int) ([]string, error) {
+	if depth >= maxSubmoduleInspectionDepth {
+		return nil, fmt.Errorf("nested submodule depth exceeds maximum %d in %s", maxSubmoduleInspectionDepth, pinned.WorkTree)
+	}
+	gitlinks, err := listGitlinkPaths(ctx, pinned)
+	if err != nil {
+		return nil, err
+	}
+	if len(gitlinks) == 0 {
+		return nil, nil
+	}
+	var dirty []string
+	for _, rel := range gitlinks {
+		subPath, pathErr := validateSubpathNoSymlinks(pinned.WorkTree, rel, false)
+		if pathErr != nil {
+			return nil, fmt.Errorf("submodule %q path validation failed: %w", rel, pathErr)
+		}
+		info, statErr := os.Lstat(subPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return nil, fmt.Errorf("stat submodule %q: %w", rel, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("submodule %q must not be a symlink", rel)
+		}
+		if !info.IsDir() {
+			continue
+		}
+		subPinned, initialized, subErr := resolveValidatedSubmoduleGit(ctx, pinned.CommonDir, subPath)
+		if subErr != nil {
+			return nil, fmt.Errorf("submodule %q boundary validation failed: %w", rel, subErr)
+		}
+		if !initialized {
+			continue
+		}
+		porcelain, statusErr := subPinned.runRaw(ctx, "status", "--porcelain=v1", "-z", "--ignore-submodules=dirty")
+		if statusErr != nil {
+			return nil, fmt.Errorf("inspect submodule %q status: %w", rel, statusErr)
+		}
+		staged, unstaged, untracked, _ := parsePorcelainZ(porcelain)
+		if staged > 0 || unstaged > 0 || untracked > 0 {
+			dirty = append(dirty, rel)
+			continue
+		}
+		nestedDirty, nestedErr := inspectGitlinkSubmodules(ctx, subPinned, depth+1)
+		if nestedErr != nil {
+			return nil, fmt.Errorf("submodule %q: %w", rel, nestedErr)
+		}
+		if len(nestedDirty) > 0 {
+			dirty = append(dirty, rel)
+		}
+	}
+	return dirty, nil
+}
+
 func inspectRepoGitStatus(ctx context.Context, isolationMode string, repo attachedRepo, fallbackBase string) (repoGitStatus, error) {
 	status := repoGitStatus{
 		Name:         repo.Name,
@@ -788,28 +1445,57 @@ func inspectRepoGitStatus(ctx context.Context, isolationMode string, repo attach
 		status.InspectionError = err.Error()
 		return status, err
 	}
-	if err := validateWorktreeGitBoundary(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo)); err != nil {
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo))
+	if err != nil {
 		status.InspectionError = err.Error()
 		return status, err
 	}
 
-	if branchOut, err := runGit(ctx, repo.WorktreePath, "branch", "--show-current"); err == nil && branchOut != "" {
+	dirtySubmodules, subErr := inspectGitlinkSubmodules(ctx, pinned, 0)
+	if subErr != nil {
+		status.Dirty = true
+		status.Status = repoStatusUnknown
+		status.InspectionError = subErr.Error()
+		return status, subErr
+	}
+
+	if branchOut, err := pinned.run(ctx, "branch", "--show-current"); err == nil && branchOut != "" {
 		status.Branch = branchOut
 	}
-	if headOut, err := runGit(ctx, repo.WorktreePath, "rev-parse", "HEAD"); err == nil {
+	if headOut, err := pinned.run(ctx, "rev-parse", "HEAD"); err == nil {
 		status.HeadCommit = strings.TrimSpace(headOut)
 	}
 
-	porcelain, err := runGitRaw(ctx, repo.WorktreePath, "status", "--porcelain=v1", "-z")
+	porcelain, err := pinned.runRaw(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty")
 	if err != nil {
 		status.InspectionError = err.Error()
 		return status, err
 	}
 	staged, unstaged, untracked, changed := parsePorcelainZ(porcelain)
+	if len(dirtySubmodules) > 0 {
+		seenChanged := make(map[string]struct{}, len(changed))
+		for _, f := range changed {
+			seenChanged[f] = struct{}{}
+		}
+		addedAny := false
+		for _, subRel := range dirtySubmodules {
+			if _, exists := seenChanged[subRel]; !exists {
+				seenChanged[subRel] = struct{}{}
+				changed = append(changed, subRel)
+				unstaged++
+				addedAny = true
+			} else if unstaged == 0 {
+				unstaged++
+			}
+		}
+		if addedAny {
+			sort.Strings(changed)
+		}
+	}
 	status.Staged = staged
 	status.Unstaged = unstaged
 	status.Untracked = untracked
-	status.Dirty = staged > 0 || unstaged > 0 || untracked > 0
+	status.Dirty = staged > 0 || unstaged > 0 || untracked > 0 || len(dirtySubmodules) > 0
 	if status.Dirty {
 		status.Status = repoStatusDirty
 	} else {
@@ -818,7 +1504,7 @@ func inspectRepoGitStatus(ctx context.Context, isolationMode string, repo attach
 	status.ChangedFiles = changed
 
 	// Compute ahead/behind relative to upstream if configured, else relative to base commit.
-	behind, ahead, hasCounts := gitAheadBehind(ctx, repo.WorktreePath, "@{u}")
+	behind, ahead, hasCounts := pinned.aheadBehind(ctx, "@{u}")
 	if !hasCounts {
 		compareBase := status.BaseCommit
 		if compareBase == "" && strings.TrimSpace(repo.SourcePath) != "" {
@@ -827,7 +1513,7 @@ func inspectRepoGitStatus(ctx context.Context, isolationMode string, repo attach
 			}
 		}
 		if compareBase != "" {
-			behind, ahead, _ = gitAheadBehind(ctx, repo.WorktreePath, compareBase)
+			behind, ahead, _ = pinned.aheadBehind(ctx, compareBase)
 		}
 	}
 	status.Ahead = ahead
@@ -882,11 +1568,7 @@ func parsePorcelainZ(raw string) (staged, unstaged, untracked int, changedFiles 
 	return staged, unstaged, untracked, changedFiles
 }
 
-func gitAheadBehind(ctx context.Context, repoPath string, ref string) (behind int, ahead int, ok bool) {
-	out, err := runGit(ctx, repoPath, "rev-list", "--left-right", "--count", ref+"...HEAD")
-	if err != nil {
-		return 0, 0, false
-	}
+func parseAheadBehindOutput(out string) (behind int, ahead int, ok bool) {
 	fields := strings.Fields(out)
 	if len(fields) != 2 {
 		return 0, 0, false
@@ -907,15 +1589,15 @@ func shortCommitSHA(sha string) string {
 	return trimmed
 }
 
-func isPrivateCommitSaved(ctx context.Context, repo attachedRepo, baseCommit string, sha string) bool {
+func isPrivateCommitSaved(ctx context.Context, pinned pinnedSessionGit, repo attachedRepo, baseCommit string, sha string) bool {
 	trimmedSHA := strings.TrimSpace(sha)
 	if trimmedSHA == "" {
 		return true
 	}
 	if strings.TrimSpace(repo.SourcePath) != "" {
 		if _, statErr := os.Stat(repo.SourcePath); statErr == nil {
-			_, _, err := runGitCapture(ctx, repo.SourcePath, "cat-file", "-e", trimmedSHA+"^{commit}")
-			return err == nil
+			stdout, _, err := runGitCapture(ctx, repo.SourcePath, "for-each-ref", "--count=1", "--contains", trimmedSHA)
+			return err == nil && strings.TrimSpace(stdout) != ""
 		}
 	}
 	trimmedBase := strings.TrimSpace(baseCommit)
@@ -925,7 +1607,7 @@ func isPrivateCommitSaved(ctx context.Context, repo attachedRepo, baseCommit str
 	if trimmedSHA == trimmedBase {
 		return true
 	}
-	_, _, err := runGitCapture(ctx, repo.WorktreePath, "merge-base", "--is-ancestor", trimmedSHA, trimmedBase)
+	_, _, err := pinned.runCapture(ctx, "merge-base", "--is-ancestor", trimmedSHA, trimmedBase)
 	return err == nil
 }
 
@@ -936,17 +1618,50 @@ func inspectPrivateRepoUnsavedRefs(ctx context.Context, repo attachedRepo, fallb
 		baseCommit = strings.TrimSpace(fallbackBase)
 	}
 
-	if _, _, stashErr := runGitCapture(ctx, repo.WorktreePath, "rev-parse", "--verify", "-q", "refs/stash"); stashErr == nil {
-		reasons = append(reasons, "stashed changes present")
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolationPrivate, repo.WorktreePath, "")
+	if err != nil {
+		return []string{fmt.Sprintf("unable to validate private git boundary (%v)", err)}
 	}
 
-	curBranchOut, curBranchErr := runGit(ctx, repo.WorktreePath, "branch", "--show-current")
+	if stashTip, _, stashErr := pinned.runCapture(ctx, "rev-parse", "--verify", "-q", "refs/stash"); stashErr == nil {
+		hasUnsavedStash := false
+		checked := make(map[string]struct{})
+		checkStashSHA := func(sha string) {
+			trimmed := strings.TrimSpace(sha)
+			if trimmed == "" {
+				return
+			}
+			if _, seen := checked[trimmed]; seen {
+				return
+			}
+			checked[trimmed] = struct{}{}
+			if !isPrivateCommitSaved(ctx, pinned, repo, baseCommit, trimmed) {
+				hasUnsavedStash = true
+			}
+		}
+		if stashListOut, _, listErr := pinned.runCapture(ctx, "rev-list", "-g", "refs/stash"); listErr == nil {
+			for _, line := range strings.Split(stashListOut, "\n") {
+				checkStashSHA(line)
+				if hasUnsavedStash {
+					break
+				}
+			}
+		}
+		if !hasUnsavedStash {
+			checkStashSHA(stashTip)
+		}
+		if hasUnsavedStash {
+			reasons = append(reasons, "stashed changes present")
+		}
+	}
+
+	curBranchOut, curBranchErr := pinned.run(ctx, "branch", "--show-current")
 	curBranch := ""
 	if curBranchErr == nil {
 		curBranch = strings.TrimSpace(curBranchOut)
 	}
 
-	refsOut, refsErr := runGitRaw(ctx, repo.WorktreePath, "for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads/")
+	refsOut, refsErr := pinned.runRaw(ctx, "for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads/")
 	if refsErr != nil {
 		reasons = append(reasons, fmt.Sprintf("unable to inspect local branches (%v)", refsErr))
 	} else {
@@ -968,7 +1683,7 @@ func inspectPrivateRepoUnsavedRefs(ctx context.Context, repo attachedRepo, fallb
 			if branchName == curBranch && st.Ahead > 0 {
 				continue
 			}
-			if !isPrivateCommitSaved(ctx, repo, baseCommit, commitSHA) {
+			if !isPrivateCommitSaved(ctx, pinned, repo, baseCommit, commitSHA) {
 				unsavedBranches = append(unsavedBranches, branchName)
 			}
 		}
@@ -978,8 +1693,51 @@ func inspectPrivateRepoUnsavedRefs(ctx context.Context, repo attachedRepo, fallb
 		}
 	}
 
+	tagsOut, tagsErr := pinned.runRaw(
+		ctx,
+		"for-each-ref",
+		"--format=%(refname:short)\t%(objecttype)\t%(objectname)\t%(*objecttype)\t%(*objectname)",
+		"refs/tags/",
+	)
+	if tagsErr != nil {
+		reasons = append(reasons, fmt.Sprintf("unable to inspect local tags (%v)", tagsErr))
+	} else {
+		var unsavedTags []string
+		for _, rawLine := range strings.Split(tagsOut, "\n") {
+			if strings.TrimSpace(rawLine) == "" {
+				continue
+			}
+			fields := strings.Split(rawLine, "\t")
+			if len(fields) != 5 {
+				continue
+			}
+			tagName := strings.TrimSpace(fields[0])
+			objType := strings.TrimSpace(fields[1])
+			objSHA := strings.TrimSpace(fields[2])
+			derefType := strings.TrimSpace(fields[3])
+			derefSHA := strings.TrimSpace(fields[4])
+			var commitSHA string
+			switch {
+			case derefType == "commit" && derefSHA != "":
+				commitSHA = derefSHA
+			case derefType == "" && objType == "commit" && objSHA != "":
+				commitSHA = objSHA
+			}
+			if tagName == "" || commitSHA == "" {
+				continue
+			}
+			if !isPrivateCommitSaved(ctx, pinned, repo, baseCommit, commitSHA) {
+				unsavedTags = append(unsavedTags, tagName)
+			}
+		}
+		if len(unsavedTags) > 0 {
+			sort.Strings(unsavedTags)
+			reasons = append(reasons, fmt.Sprintf("unsaved tag(s): %s", strings.Join(unsavedTags, ", ")))
+		}
+	}
+
 	if curBranchErr == nil && curBranch == "" && strings.TrimSpace(st.HeadCommit) != "" {
-		if !isPrivateCommitSaved(ctx, repo, baseCommit, st.HeadCommit) {
+		if !isPrivateCommitSaved(ctx, pinned, repo, baseCommit, st.HeadCommit) {
 			reasons = append(reasons, fmt.Sprintf("detached HEAD at %s not in host repository", shortCommitSHA(st.HeadCommit)))
 		}
 	}
@@ -1002,10 +1760,11 @@ func computeRepoGitDiff(ctx context.Context, isolationMode string, repo attached
 	if out.BaseCommit == "" {
 		out.BaseCommit = fallbackBase
 	}
-	if err := validateWorktreeGitBoundary(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo)); err != nil {
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolationMode, repo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, repo))
+	if err != nil {
 		return out, fmt.Errorf("validate git boundary for %s: %w", repo.Name, err)
 	}
-	if branchOut, err := runGit(ctx, repo.WorktreePath, "branch", "--show-current"); err == nil && branchOut != "" {
+	if branchOut, err := pinned.run(ctx, "branch", "--show-current"); err == nil && branchOut != "" {
 		out.Branch = branchOut
 	}
 	diffBase := out.BaseCommit
@@ -1013,14 +1772,14 @@ func computeRepoGitDiff(ctx context.Context, isolationMode string, repo attached
 		diffBase = "HEAD"
 	}
 
-	statOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", "--no-ext-diff", "--no-textconv", "--stat", diffBase)
+	statOut, err := pinned.runRaw(ctx, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short", "--stat", diffBase)
 	if err != nil {
 		return out, fmt.Errorf("git diff --stat for %s: %w", repo.Name, err)
 	}
 	out.Stat = statOut
 
 	if !statOnly {
-		diffOut, err := runGitRaw(ctx, repo.WorktreePath, "diff", "--no-ext-diff", "--no-textconv", diffBase)
+		diffOut, err := pinned.runRaw(ctx, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short", diffBase)
 		if err != nil {
 			return out, fmt.Errorf("git diff for %s: %w", repo.Name, err)
 		}

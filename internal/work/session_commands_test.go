@@ -83,6 +83,12 @@ func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec)
 	}
 	f.containerImageIDs[spec.Name] = f.imageID
 	f.mounts[spec.Name] = slices.Clone(spec.Mounts)
+	if spec.SSH && strings.TrimSpace(spec.SSHRelayDir) != "" {
+		f.mounts[spec.Name] = append(f.mounts[spec.Name], mountSpec{
+			Source: strings.TrimSpace(spec.SSHRelayDir),
+			Target: containerSSHRelayDir,
+		})
+	}
 	if len(spec.Ports) > 0 {
 		published := make([]publishedPort, 0, len(spec.Ports))
 		for _, p := range spec.Ports {

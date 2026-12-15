@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -24,6 +25,7 @@ const (
 	sessionExecPIDsDirName = "exec-pids"
 	containerExecPIDsDir   = "/run/work-exec"
 	execCleanupTimeout     = 5 * time.Second
+	maxTrackedPIDFileBytes = 64
 )
 
 type execLeaseMetadata struct {
@@ -245,38 +247,82 @@ exit "$rc"`
 	return wrapped
 }
 
-func readTrackedPIDFile(pidPath string) (int, error) {
-	data, err := os.ReadFile(filepath.Clean(pidPath))
+func readTrackedPIDFileInRoot(execRoot *os.Root, name string) (int, error) {
+	if err := validateRootEntryName(name); err != nil {
+		return 0, err
+	}
+	file, err := execRoot.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, err
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("pid file %q is not a regular file", name)
+	}
+	if info.Size() > maxTrackedPIDFileBytes {
+		return 0, fmt.Errorf("pid file %q exceeds %d bytes", name, maxTrackedPIDFileBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxTrackedPIDFileBytes+1))
+	if err != nil {
+		return 0, err
+	}
+	if len(data) > maxTrackedPIDFileBytes {
+		return 0, fmt.Errorf("pid file %q exceeds %d bytes", name, maxTrackedPIDFileBytes)
 	}
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" {
 		return 0, errors.New("empty pid file")
 	}
 	pid, err := strconv.Atoi(trimmed)
-	if err != nil || pid <= 0 {
+	if err != nil || pid <= 1 {
 		return 0, fmt.Errorf("invalid pid %q", trimmed)
 	}
 	return pid, nil
 }
 
+func readTrackedPIDFile(pidPath string) (int, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(pidPath))
+	execRoot, err := openRealDirRoot(filepath.Dir(cleanPath), "exec pids directory")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = execRoot.Close() }()
+	return readTrackedPIDFileInRoot(execRoot, filepath.Base(cleanPath))
+}
+
+func removeTrackedPIDFileInDir(execPIDsDir string, name string) {
+	if err := validateRootEntryName(name); err != nil {
+		return
+	}
+	execRoot, err := openRealDirRoot(execPIDsDir, "exec pids directory")
+	if err != nil {
+		return
+	}
+	defer func() { _ = execRoot.Close() }()
+	_ = execRoot.Remove(name)
+}
+
 func buildCleanupProcessGroupCommand(pid int) []string {
 	p := strconv.Itoa(pid)
 	script := fmt.Sprintf(
-		"kill -TERM -- -%s 2>/dev/null || kill -TERM %s 2>/dev/null || true; "+
-			"if kill -0 -- -%s 2>/dev/null || kill -0 %s 2>/dev/null; then "+
+		"kill -TERM -- -%s 2>/dev/null || kill -TERM -%s 2>/dev/null || kill -TERM %s 2>/dev/null || true; "+
+			"if kill -0 -- -%s 2>/dev/null || kill -0 -%s 2>/dev/null || kill -0 %s 2>/dev/null; then "+
 			"sleep 0.5 2>/dev/null || sleep 1; "+
-			"kill -KILL -- -%s 2>/dev/null || kill -KILL %s 2>/dev/null || true; "+
+			"kill -KILL -- -%s 2>/dev/null || kill -KILL -%s 2>/dev/null || kill -KILL %s 2>/dev/null || true; "+
 			"fi",
-		p, p, p, p, p, p,
+		p, p, p, p, p, p, p, p, p,
 	)
 	return []string{"sh", "-c", script}
 }
 
 func buildSignalProcessGroupCommand(pid int, sig string) []string {
 	p := strconv.Itoa(pid)
-	script := fmt.Sprintf("kill -%s -- -%s 2>/dev/null || kill -%s %s 2>/dev/null", sig, p, sig, p)
+	script := fmt.Sprintf("kill -%s -- -%s 2>/dev/null || kill -%s -%s 2>/dev/null || kill -%s %s 2>/dev/null", sig, p, sig, p, sig, p)
 	return []string{"sh", "-c", script}
 }
 
@@ -325,7 +371,7 @@ func checkNoLiveTrackedExecPIDs(
 	}
 	if state != containerStateRunning {
 		for _, entry := range tracked {
-			_ = os.Remove(entry.Path)
+			removeTrackedPIDFileInDir(execPIDsDir, entry.Name)
 		}
 		return nil
 	}
@@ -347,7 +393,7 @@ func checkNoLiveTrackedExecPIDs(
 			return ctx.Err()
 		}
 		if confirmedAbsent {
-			_ = os.Remove(entry.Path)
+			removeTrackedPIDFileInDir(execPIDsDir, entry.Name)
 			continue
 		}
 		return newCLIError(
@@ -382,21 +428,26 @@ func checkNoLiveTrackedExecPIDs(
 	)
 }
 
-func cleanupContainerProcessGroup(rt containerRuntime, containerName string, pid int) {
+func cleanupContainerProcessGroup(rt containerRuntime, containerName string, pid int) error {
 	if rt == nil || strings.TrimSpace(containerName) == "" || pid <= 0 {
-		return
+		return nil
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), execCleanupTimeout)
 	defer cancel()
-	_ = rt.Exec(cleanupCtx, containerExecSpec{
+	err := rt.Exec(cleanupCtx, containerExecSpec{
 		ContainerName: containerName,
 		Command:       buildCleanupProcessGroupCommand(pid),
 	}, nil, io.Discard, io.Discard)
+	if err != nil && isConfirmedProcessAbsentError(cleanupCtx, err) {
+		return nil
+	}
+	return err
 }
 
 type trackedExecPID struct {
 	ExecID string
 	PID    int
+	Name   string
 	Path   string
 }
 
@@ -439,8 +490,8 @@ func validateExecIDFilter(raw string) (string, error) {
 	return trimmed, nil
 }
 
-func readValidTrackedPID(pidPath string) (int, bool) {
-	pid, err := readTrackedPIDFile(pidPath)
+func readValidTrackedPIDInRoot(execRoot *os.Root, name string) (int, bool) {
+	pid, err := readTrackedPIDFileInRoot(execRoot, name)
 	if err != nil {
 		return 0, false
 	}
@@ -448,29 +499,39 @@ func readValidTrackedPID(pidPath string) (int, bool) {
 }
 
 func scanTrackedExecPIDs(dir string, filterExecID string) ([]trackedExecPID, []string, error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if _, err := os.Lstat(cleanDir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	execRoot, err := openRealDirRoot(cleanDir, "exec pids directory")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = execRoot.Close() }()
+
 	if filterExecID != "" {
-		fullPath := filepath.Join(dir, filterExecID+".pid")
-		info, err := os.Stat(fullPath)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil
-		}
-		if err != nil {
+		name := filterExecID + ".pid"
+		if err := validateRootEntryName(name); err != nil {
 			return nil, nil, err
 		}
-		if info.IsDir() {
+		info, lstatErr := execRoot.Lstat(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
 			return nil, nil, nil
 		}
-		if pid, ok := readValidTrackedPID(fullPath); ok {
-			return []trackedExecPID{{ExecID: filterExecID, PID: pid, Path: fullPath}}, nil, nil
+		if lstatErr != nil {
+			return nil, nil, lstatErr
 		}
-		_ = os.Remove(fullPath)
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			return nil, nil, nil
+		}
+		if pid, ok := readValidTrackedPIDInRoot(execRoot, name); ok {
+			return []trackedExecPID{{ExecID: filterExecID, PID: pid, Name: name, Path: filepath.Join(cleanDir, name)}}, nil, nil
+		}
+		_ = execRoot.Remove(name)
 		return nil, []string{filterExecID}, nil
 	}
 
-	dirEntries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
-	}
+	dirEntries, err := readDirInRoot(execRoot)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -478,21 +539,35 @@ func scanTrackedExecPIDs(dir string, filterExecID string) ([]trackedExecPID, []s
 	var tracked []trackedExecPID
 	var stale []string
 	for _, entry := range dirEntries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".pid") {
 			continue
 		}
-		execID := strings.TrimSuffix(entry.Name(), ".pid")
-		fullPath := filepath.Join(dir, entry.Name())
-		pid, ok := readValidTrackedPID(fullPath)
+		if err := validateRootEntryName(name); err != nil {
+			continue
+		}
+		info, lstatErr := execRoot.Lstat(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			continue
+		}
+		if lstatErr != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			continue
+		}
+		execID := strings.TrimSuffix(name, ".pid")
+		pid, ok := readValidTrackedPIDInRoot(execRoot, name)
 		if !ok {
-			_ = os.Remove(fullPath)
+			_ = execRoot.Remove(name)
 			stale = append(stale, execID)
 			continue
 		}
 		tracked = append(tracked, trackedExecPID{
 			ExecID: execID,
 			PID:    pid,
-			Path:   fullPath,
+			Name:   name,
+			Path:   filepath.Join(cleanDir, name),
 		})
 	}
 	return tracked, stale, nil
@@ -522,14 +597,10 @@ func (a *App) newKillCommand() *cobra.Command {
 			}
 
 			if isRemoteHost(host) {
-				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
-				effectiveRuntime := runtimeFlag
-				if effectiveRuntime == "" {
-					effectiveRuntime = hostRuntime
-				}
+				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
 				remoteArgs := []string{"kill", args[0]}
-				if effectiveRuntime != "" {
-					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
+				if runtimeFlag != "" {
+					remoteArgs = append(remoteArgs, "--runtime", runtimeFlag)
 				}
 				if cmd.Flags().Changed("signal") || sig != "TERM" {
 					remoteArgs = append(remoteArgs, "--signal", sig)
@@ -587,7 +658,7 @@ func (a *App) newKillCommand() *cobra.Command {
 			killed := make([]killExecResult, 0, len(tracked))
 			if state != containerStateRunning {
 				for _, entry := range tracked {
-					_ = os.Remove(entry.Path)
+					removeTrackedPIDFileInDir(execPIDsDir, entry.Name)
 					stale = append(stale, entry.ExecID)
 				}
 			} else {
@@ -598,7 +669,7 @@ func (a *App) newKillCommand() *cobra.Command {
 					}, nil, io.Discard, io.Discard)
 					if execErr != nil {
 						if isConfirmedProcessAbsentError(cmd.Context(), execErr) {
-							_ = os.Remove(entry.Path)
+							removeTrackedPIDFileInDir(execPIDsDir, entry.Name)
 							stale = append(stale, entry.ExecID)
 							continue
 						}
@@ -618,7 +689,7 @@ func (a *App) newKillCommand() *cobra.Command {
 						Signal: sig,
 					})
 					if sig == "KILL" {
-						_ = os.Remove(entry.Path)
+						removeTrackedPIDFileInDir(execPIDsDir, entry.Name)
 					}
 				}
 			}

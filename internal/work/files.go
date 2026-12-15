@@ -2,6 +2,7 @@ package work
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -135,9 +136,69 @@ func ensurePrivateInfo(path string, label string, info os.FileInfo, wantDir bool
 	return nil
 }
 
+// makeDirsWritable walks path without following symlinks and ensures every
+// directory has owner rwx (0700) bits so read-only trees (such as Go module
+// caches with 0555 directories) can be removed cleanly.
+func makeDirsWritable(path string) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	if info.Mode().Perm()&0o700 != 0o700 {
+		_ = os.Chmod(path, info.Mode().Perm()|0o700)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		makeDirsWritable(filepath.Join(path, entry.Name()))
+	}
+}
+
+func makeDirsWritableInRoot(rootFS *os.Root, relPath string) {
+	info, err := rootFS.Lstat(relPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	if info.Mode().Perm()&0o700 != 0o700 {
+		_ = rootFS.Chmod(relPath, info.Mode().Perm()|0o700)
+	}
+	subRoot, err := rootFS.OpenRoot(relPath)
+	if err != nil {
+		return
+	}
+	defer func() { _ = subRoot.Close() }()
+	makeOpenRootDirsWritable(subRoot)
+}
+
+func makeOpenRootDirsWritable(dirRoot *os.Root) {
+	entries, err := readDirInRoot(dirRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		info, lstatErr := dirRoot.Lstat(name)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		if info.Mode().Perm()&0o700 != 0o700 {
+			_ = dirRoot.Chmod(name, info.Mode().Perm()|0o700)
+		}
+		child, openErr := dirRoot.OpenRoot(name)
+		if openErr != nil {
+			continue
+		}
+		makeOpenRootDirsWritable(child)
+		_ = child.Close()
+	}
+}
+
 // removeAllWithRetry removes path and retries briefly on transient permission/busy
 // errors caused by macOS Docker/VirtioFS releasing nested bind-mount points
-// asynchronously after container removal.
+// asynchronously after container removal, making read-only subdirectories
+// user-writable when permission errors occur.
 func removeAllWithRetry(path string) error {
 	backoffs := []time.Duration{
 		50 * time.Millisecond,
@@ -148,6 +209,10 @@ func removeAllWithRetry(path string) error {
 		800 * time.Millisecond,
 	}
 	err := os.RemoveAll(path)
+	if err != nil && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES)) {
+		makeDirsWritable(path)
+		err = os.RemoveAll(path)
+	}
 	for _, wait := range backoffs {
 		if err == nil {
 			return nil
@@ -159,6 +224,9 @@ func removeAllWithRetry(path string) error {
 			return err
 		}
 		time.Sleep(wait)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
+			makeDirsWritable(path)
+		}
 		err = os.RemoveAll(path)
 	}
 	return err
@@ -282,6 +350,10 @@ func removeAllInRootWithRetry(rootDir string, relPath string) error {
 		800 * time.Millisecond,
 	}
 	err = rootFS.RemoveAll(cleanedRel)
+	if err != nil && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES)) {
+		makeDirsWritableInRoot(rootFS, cleanedRel)
+		err = rootFS.RemoveAll(cleanedRel)
+	}
 	for _, wait := range backoffs {
 		if err == nil {
 			return nil
@@ -293,6 +365,9 @@ func removeAllInRootWithRetry(rootDir string, relPath string) error {
 			return err
 		}
 		time.Sleep(wait)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
+			makeDirsWritableInRoot(rootFS, cleanedRel)
+		}
 		err = rootFS.RemoveAll(cleanedRel)
 	}
 	return err
@@ -398,12 +473,22 @@ func openRealSubdirRoot(parent *os.Root, name string, label string) (*os.Root, e
 // with mode 0700, verifying every component is a real directory and never
 // following a symlink. The caller must close the returned *os.Root.
 func ensureDirInRoot(root *os.Root, relDir string) (*os.Root, error) {
+	return ensureDirInRootMode(root, relDir, 0o700)
+}
+
+// ensureDirInRootMode creates (if missing) and opens a nested subdirectory under
+// root with perm, verifying every component is a real directory and never
+// following a symlink. The caller must close the returned *os.Root.
+func ensureDirInRootMode(root *os.Root, relDir string, perm os.FileMode) (*os.Root, error) {
 	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
 	if cleaned == "" || cleaned == "." {
 		return root.OpenRoot(".")
 	}
 	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return nil, fmt.Errorf("invalid relative directory %q", relDir)
+	}
+	if perm == 0 {
+		perm = 0o700
 	}
 
 	cur := root
@@ -421,7 +506,7 @@ func ensureDirInRoot(root *os.Root, relDir string) (*os.Root, error) {
 		info, err := cur.Lstat(comp)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			if mkErr := cur.Mkdir(comp, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			if mkErr := cur.Mkdir(comp, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 				closeCur()
 				return nil, fmt.Errorf("create directory %q: %w", comp, mkErr)
 			}
@@ -441,6 +526,100 @@ func ensureDirInRoot(root *os.Root, relDir string) (*os.Root, error) {
 		ownsCur = true
 	}
 	return cur, nil
+}
+
+// openRealSubpathRoot opens an existing nested subdirectory under root
+// component-by-component, rejecting any symlink or non-directory component.
+// The caller must close the returned *os.Root.
+func openRealSubpathRoot(root *os.Root, relDir string, label string) (*os.Root, error) {
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
+	if cleaned == "" || cleaned == "." {
+		return root.OpenRoot(".")
+	}
+	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return nil, fmt.Errorf("invalid %s relative path %q", label, relDir)
+	}
+
+	cur := root
+	ownsCur := false
+	closeCur := func() {
+		if ownsCur && cur != nil {
+			_ = cur.Close()
+		}
+	}
+	for _, comp := range strings.Split(cleaned, "/") {
+		next, err := openRealSubdirRoot(cur, comp, label)
+		closeCur()
+		if err != nil {
+			return nil, err
+		}
+		cur = next
+		ownsCur = true
+	}
+	return cur, nil
+}
+
+// openSubpathRegularFileInRoot walks parent components under root without
+// following any symlink, opens the final component with O_NOFOLLOW|O_NONBLOCK,
+// and verifies via fstat that the opened descriptor is a regular file.
+func openSubpathRegularFileInRoot(root *os.Root, relPath string, label string) (*os.File, os.FileInfo, error) {
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relPath)))
+	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return nil, nil, fmt.Errorf("invalid %s relative path %q", label, relPath)
+	}
+	parentRel := path.Dir(cleaned)
+	leaf := path.Base(cleaned)
+	if err := validateRootEntryName(leaf); err != nil {
+		return nil, nil, err
+	}
+
+	parentRoot := root
+	if parentRel != "." {
+		sub, err := openRealSubpathRoot(root, parentRel, label)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = sub.Close() }()
+		parentRoot = sub
+	}
+
+	f, err := parentRoot.OpenFile(leaf, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s %q is not a regular file", label, relPath)
+	}
+	return f, info, nil
+}
+
+func sha256RegularFileInRoot(root *os.Root, name string) (string, error) {
+	if err := validateRootEntryName(name); err != nil {
+		return "", err
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", name)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func readDirInRoot(root *os.Root) ([]os.DirEntry, error) {

@@ -410,7 +410,7 @@ dir = "box"
 
 	// Age cached entry mtime so we can verify exact hit touches mtime!
 	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
-	uvTargetDir := depsTargetCacheDir(stateRoot, linuxPlatform, sourceRepo, "auto-uv")
+	uvTargetDir := depsTargetCacheDir(stateRoot, depCacheTierUntrusted, linuxPlatform, sourceRepo, "auto-uv")
 	entries, err := os.ReadDir(uvTargetDir)
 	if err != nil {
 		t.Fatal(err)

@@ -33,6 +33,7 @@ const (
 	maxControlAttachRepos           = 128
 	controlSpoolPollInterval        = 100 * time.Millisecond
 	controlWatcherHeartbeatInterval = 2 * time.Second
+	controlWatcherStopGraceTimeout  = 30 * time.Second
 )
 
 var (
@@ -409,6 +410,8 @@ type controlSpoolWatcher struct {
 	watcherMarkerPath string
 	pollInterval      time.Duration
 	heartbeatInterval time.Duration
+	stopGraceTimeout  time.Duration
+	stopCh            chan struct{}
 	cancel            context.CancelFunc
 	done              chan struct{}
 	stopOnce          sync.Once
@@ -480,7 +483,7 @@ func startControlSpoolWatcher(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	watchCtx, cancel := context.WithCancel(ctx)
+	reqCtx, cancel := context.WithCancel(ctx)
 	w := &controlSpoolWatcher{
 		app:               watcherApp,
 		cfg:               cfg,
@@ -495,10 +498,12 @@ func startControlSpoolWatcher(
 		watcherMarkerPath: filepath.Join(controlDir, controlWatchersDirName, markerName),
 		pollInterval:      controlSpoolPollInterval,
 		heartbeatInterval: controlWatcherHeartbeatInterval,
+		stopGraceTimeout:  controlWatcherStopGraceTimeout,
+		stopCh:            make(chan struct{}),
 		cancel:            cancel,
 		done:              make(chan struct{}),
 	}
-	go w.loop(watchCtx)
+	go w.loop(reqCtx)
 	return w, nil
 }
 
@@ -523,14 +528,46 @@ func (w *controlSpoolWatcher) closeRoots() {
 	}
 }
 
-// Stop cancels the watcher goroutine, waits for any in-flight request to finish,
-// and removes this watcher's .alive marker file.
+func (w *controlSpoolWatcher) stopping() bool {
+	if w == nil || w.stopCh == nil {
+		return false
+	}
+	select {
+	case <-w.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop stops polling for new requests immediately, waits (up to a bounded grace
+// timeout) for any already-claimed in-flight request to finish under the parent
+// context, and removes this watcher's .alive marker file.
 func (w *controlSpoolWatcher) Stop() {
 	if w == nil {
 		return
 	}
 	w.stopOnce.Do(func() {
-		w.cancel()
+		if w.stopCh != nil {
+			close(w.stopCh)
+			grace := w.stopGraceTimeout
+			if grace <= 0 {
+				grace = controlWatcherStopGraceTimeout
+			}
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-w.done:
+				if w.cancel != nil {
+					w.cancel()
+				}
+				return
+			case <-timer.C:
+			}
+		}
+		if w.cancel != nil {
+			w.cancel()
+		}
 		<-w.done
 	})
 }
@@ -564,38 +601,65 @@ func (w *controlSpoolWatcher) refreshWatcherMarker(now time.Time) {
 	_ = w.watchersRoot.Chtimes(w.watcherMarkerName, now, now)
 }
 
-func (w *controlSpoolWatcher) loop(ctx context.Context) {
+func (w *controlSpoolWatcher) loop(reqCtx context.Context) {
+	heartbeatStop := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		heartbeatInterval := w.heartbeatInterval
+		if heartbeatInterval <= 0 {
+			heartbeatInterval = controlWatcherHeartbeatInterval
+		}
+		heartbeatTicker := time.NewTicker(heartbeatInterval)
+		defer heartbeatTicker.Stop()
+		for {
+			select {
+			case <-heartbeatStop:
+				return
+			case <-reqCtx.Done():
+				return
+			case now := <-heartbeatTicker.C:
+				w.refreshWatcherMarker(now)
+			}
+		}
+	}()
+
 	defer func() {
+		close(heartbeatStop)
+		<-heartbeatDone
 		w.removeWatcherMarker()
 		w.closeRoots()
 		close(w.done)
 	}()
 
-	w.pollOnce(ctx)
-	ticker := time.NewTicker(w.pollInterval)
-	defer ticker.Stop()
-
-	heartbeatInterval := w.heartbeatInterval
-	if heartbeatInterval <= 0 {
-		heartbeatInterval = controlWatcherHeartbeatInterval
+	if w.stopping() || reqCtx.Err() != nil {
+		return
 	}
-	heartbeatTicker := time.NewTicker(heartbeatInterval)
-	defer heartbeatTicker.Stop()
+	w.pollOnce(reqCtx)
+	if w.stopping() || reqCtx.Err() != nil {
+		return
+	}
+	pollInterval := w.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = controlSpoolPollInterval
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-w.stopCh:
+			return
+		case <-reqCtx.Done():
 			return
 		case <-ticker.C:
-			w.pollOnce(ctx)
-		case now := <-heartbeatTicker.C:
-			w.refreshWatcherMarker(now)
+			w.pollOnce(reqCtx)
 		}
 	}
 }
 
 func (w *controlSpoolWatcher) pollOnce(ctx context.Context) {
-	if ctx.Err() != nil || w.controlRoot == nil {
+	if w.stopping() || ctx.Err() != nil || w.controlRoot == nil {
 		return
 	}
 	requestsRoot, err := openRealSubdirRoot(w.controlRoot, controlRequestsDirName, "session control requests directory")
@@ -609,7 +673,7 @@ func (w *controlSpoolWatcher) pollOnce(ctx context.Context) {
 		return
 	}
 	for _, entry := range entries {
-		if ctx.Err() != nil {
+		if w.stopping() || ctx.Err() != nil {
 			return
 		}
 		name := entry.Name()
@@ -621,6 +685,9 @@ func (w *controlSpoolWatcher) pollOnce(ctx context.Context) {
 }
 
 func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, requestsRoot *os.Root, name string) {
+	if w.stopping() || ctx.Err() != nil {
+		return
+	}
 	if err := validateRootEntryName(name); err != nil {
 		return
 	}
@@ -629,6 +696,10 @@ func (w *controlSpoolWatcher) processRequestFile(ctx context.Context, requestsRo
 		return
 	}
 	defer unlockSession()
+
+	if w.stopping() || ctx.Err() != nil {
+		return
+	}
 
 	if info, lstatErr := w.controlRoot.Lstat(controlRequestsDirName); lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
@@ -791,15 +862,66 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 					relRepo, latest.ContainerName, commonDir, latest.Name, relRepo,
 				)
 			}
+			if gitDirHasWorktreeConfigEnabled(ctx, commonDir) {
+				return nil, nil, fmt.Errorf(
+					"cannot attach %q in-container without restarting %s: %s has extensions.worktreeConfig enabled (run `work attach %s %s` on the host or use isolation = \"private\")",
+					relRepo, latest.ContainerName, commonDir, latest.Name, relRepo,
+				)
+			}
 		}
+	}
+
+	// For both worktree and private isolation, verify required Pi/Claude
+	// transcript mounts are present on the running container so agent
+	// transcript persistence cannot silently break without a restart.
+	hostHome, _ := os.UserHomeDir()
+	for _, relRepo := range toAttach {
+		transcriptTargets := requiredTranscriptMountTargetsForRepos(w.cfg, latest, hostHome, []string{relRepo})
+		if len(transcriptTargets) == 0 {
+			continue
+		}
+		if attachRT == nil {
+			return nil, nil, errors.New("container runtime unavailable to verify mounted agent transcript directories")
+		}
+		for _, target := range transcriptTargets {
+			mounted, mountErr := attachRT.HasMount(ctx, latest.ContainerName, target)
+			if mountErr != nil {
+				return nil, nil, fmt.Errorf("check transcript mount for %q in %s: %w", relRepo, latest.ContainerName, mountErr)
+			}
+			if !mounted {
+				return nil, nil, fmt.Errorf(
+					"cannot attach %q in-container without restarting %s: transcript directory %s is not mounted (run `work attach %s %s` on the host)",
+					relRepo, latest.ContainerName, target, latest.Name, relRepo,
+				)
+			}
+		}
+	}
+
+	for _, relRepo := range toAttach {
+		sourceRepo := filepath.Join(latest.SourcePath, filepath.FromSlash(relRepo))
+		repoCfg, repoRaw, _, cfgErr := loadProjectConfigWithRaw(sourceRepo)
+		if cfgErr != nil {
+			return nil, nil, cfgErr
+		}
+		if err := enforceChildRepoConfigTrustIfNeeded(ctx, w.store, w.cfg, sourceRepo, repoCfg, repoRaw); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	copiedIgnoredSnap, snapErr := snapshotCopiedIgnoredManifest(filepath.Dir(filepath.Clean(latest.RepoPath)))
+	if snapErr != nil {
+		return nil, nil, snapErr
 	}
 
 	origAttachedRepos := slices.Clone(latest.AttachedRepos)
 	newlyAttached, attachErr := attachReposToSession(ctx, &latest, toAttach, "", false)
 	rollbackNewlyAttached := func() {
+		cleanCtx, cancel := newRollbackContext(ctx)
+		defer cancel()
 		for i := len(newlyAttached) - 1; i >= 0; i-- {
-			rollbackAttachedRepo(ctx, latest, newlyAttached[i])
+			rollbackAttachedRepo(cleanCtx, latest, newlyAttached[i])
 		}
+		_ = copiedIgnoredSnap.restore()
 		latest.AttachedRepos = slices.Clone(origAttachedRepos)
 	}
 	if attachErr != nil {
@@ -820,7 +942,7 @@ func (w *controlSpoolWatcher) executeControlAttachLocked(ctx context.Context, ra
 	}
 
 	if len(pendingDeps) > 0 && attachRT != nil {
-		if err := w.app.completeContainerDepsForSessionWithStore(ctx, w.cfg, w.store, attachRT, latest, pendingDeps); err != nil {
+		if err := w.app.completeContainerDepsForSessionWithStore(ctx, w.cfg, w.store, attachRT, latest, pendingDeps, false); err != nil {
 			rollbackNewlyAttached()
 			return nil, nil, err
 		}
@@ -953,7 +1075,7 @@ func readBoundedControlRequestFileInRoot(requestsRoot *os.Root, name string, lim
 	if err := validateRootEntryName(name); err != nil {
 		return nil, err
 	}
-	file, err := requestsRoot.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, err := requestsRoot.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, errControlRequestSymlink

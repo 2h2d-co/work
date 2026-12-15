@@ -539,26 +539,6 @@ func TestV052Batch7_Item27_DepCacheKeyAndContainerImageID(t *testing.T) {
 	// Simulate rebuilding the mutable image tag to newImageID while container still runs oldImageID.
 	fakeDocker.imageID = newImageID
 
-	// Configure fakeDocker.execHandler to create node_modules during cold dep build.
-	var capturedWorkdir string
-	fakeDocker.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-		capturedWorkdir = spec.Workdir
-		wtNodeModules := filepath.Join(sess.WorkspacePath, "repo-b", "node_modules", "pkg")
-		if err := os.MkdirAll(wtNodeModules, 0o700); err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(wtNodeModules, "index.js"), []byte("ok\n"), 0o600)
-	}
-
-	// Attach repo-b with --no-restart: must cache under oldImageID (NOT newImageID!).
-	code, _, errStr = execCLI("attach", sess.ID, "repo-b", "--no-restart", "--json")
-	if code != ExitSuccess {
-		t.Fatalf("work attach --no-restart failed: code=%d stderr=%q", code, errStr)
-	}
-	if capturedWorkdir != sess.ContainerPath+"/repo-b" {
-		t.Fatalf("expected dep install in %s, got %q", sess.ContainerPath+"/repo-b", capturedWorkdir)
-	}
-
 	pnpmSpec := depTargetSpec{
 		ID:       "auto-pnpm",
 		Manager:  "pnpm",
@@ -574,10 +554,30 @@ func TestV052Batch7_Item27_DepCacheKeyAndContainerImageID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	targetCacheDir := depsTargetCacheDir(stateRoot, currentTargetLinuxPlatform(), repoB, "auto-pnpm")
-	if _, err := os.Stat(filepath.Join(targetCacheDir, oldHash, "manifest.json")); err != nil {
-		t.Fatalf("expected dep cache entry under running container's oldImageID (%s): %v", oldHash, err)
+
+	// Pre-seed a cache entry ONLY under oldImageID (NOT newImageID), so attach --no-restart
+	// proves it resolves the running container's immutable ContainerImageID.
+	seedFakeDepCacheEntry(t, stateRoot, repoB, "auto-pnpm", oldHash, []string{"node_modules"})
+
+	execCount := 0
+	fakeDocker.execHandler = func(_ containerExecSpec, _ io.Reader, _, _ io.Writer) error {
+		execCount++
+		return nil
 	}
+
+	// Attach repo-b with --no-restart: must hit oldImageID cache (0 execs) and NOT look up newImageID!
+	code, _, errStr = execCLI("attach", sess.ID, "repo-b", "--no-restart", "--json")
+	if code != ExitSuccess {
+		t.Fatalf("work attach --no-restart failed: code=%d stderr=%q", code, errStr)
+	}
+	if execCount != 0 {
+		t.Fatalf("expected 0 execs on oldImageID cache hit, got %d", execCount)
+	}
+	gotMarker, err := os.ReadFile(filepath.Clean(filepath.Join(sess.WorkspacePath, "repo-b", "node_modules", "marker.txt")))
+	if err != nil || string(gotMarker) != oldHash {
+		t.Fatalf("expected oldImageID cached marker %q, got %q (%v)", oldHash, string(gotMarker), err)
+	}
+	targetCacheDir := depsTargetCacheDir(stateRoot, depCacheTierTrusted, currentTargetLinuxPlatform(), repoB, "auto-pnpm")
 	if _, err := os.Stat(filepath.Join(targetCacheDir, newHash, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dep cache must NOT be stored under rebuilt tag's newImageID (%s)", newHash)
 	}
@@ -606,8 +606,8 @@ func TestV052Batch7_Item28_CollisionFreeDepsCacheDirPreservingTranscriptKeys(t *
 	}
 
 	stateRoot := "/tmp/work-state"
-	dirA := depsTargetCacheDir(stateRoot, "linux-arm64", pathA, "auto-pnpm")
-	dirB := depsTargetCacheDir(stateRoot, "linux-arm64", pathB, "auto-pnpm")
+	dirA := depsTargetCacheDir(stateRoot, depCacheTierTrusted, "linux-arm64", pathA, "auto-pnpm")
+	dirB := depsTargetCacheDir(stateRoot, depCacheTierTrusted, "linux-arm64", pathB, "auto-pnpm")
 	if dirA == dirB {
 		t.Fatalf("depsTargetCacheDir collided for %q and %q: %q", pathA, pathB, dirA)
 	}

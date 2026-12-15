@@ -67,7 +67,7 @@ func decodeProgressEvents(t *testing.T, raw string) []progressEvent {
 func seedFakeDepCacheEntry(t *testing.T, stateRoot string, sourceRepo string, targetID string, cacheHash string, relPaths []string) {
 	t.Helper()
 	linuxPlatform := currentTargetLinuxPlatform()
-	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, sourceRepo, targetID)
+	targetCacheDir := depsTargetCacheDir(stateRoot, depCacheTierTrusted, linuxPlatform, sourceRepo, targetID)
 	entryDir := filepath.Join(targetCacheDir, cacheHash)
 	for _, rel := range relPaths {
 		dir := filepath.Join(entryDir, "tree", filepath.FromSlash(rel))
@@ -78,11 +78,21 @@ func seedFakeDepCacheEntry(t *testing.T, stateRoot string, sourceRepo string, ta
 			t.Fatal(err)
 		}
 	}
+	lockfile := "pnpm-lock.yaml"
+	command := "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile"
+	switch targetID {
+	case "auto-uv":
+		lockfile = "uv.lock"
+		command = "uv sync --frozen --no-install-project --no-install-workspace --no-build"
+	case "auto-npm":
+		lockfile = "package-lock.json"
+		command = "npm ci --ignore-scripts"
+	}
 	manifest := depManifest{
 		TargetID:  targetID,
 		Dir:       ".",
-		Lockfile:  "pnpm-lock.yaml",
-		Command:   "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+		Lockfile:  lockfile,
+		Command:   command,
 		Hash:      cacheHash,
 		Paths:     relPaths,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -403,7 +413,7 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 	}
 
 	cowSupported := supportsCoWReadOnly(stateRoot)
-	wantInitialDepStatus := depPlanStatusColdMiss
+	wantInitialDepStatus := depPlanStatusReadOnlyWorkspace
 	if !cowSupported {
 		wantInitialDepStatus = depPlanStatusUnsupported
 	}

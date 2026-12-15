@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -145,26 +144,17 @@ func (a *App) logAllHostsTargets(command string, targets []allHostsTarget) {
 
 func (a *App) dispatchRemoteCaptured(ctx context.Context, target allHostsTarget, remoteArgs []string) ([]byte, error) {
 	var stdoutBuf bytes.Buffer
-	var stderrBuf bytes.Buffer
 	hostApp := *a
 	hostApp.verbose = false
 	hostApp.debug = false
 	hostApp.stdin = nil
 	hostApp.out = &stdoutBuf
-	hostApp.errOut = &stderrBuf
+	hostApp.errOut = nil
 
 	if err := hostApp.dispatchRemoteWithOptions(ctx, target.sshTarget, false, target.forwardAgent, remoteArgs); err != nil {
-		return nil, errors.New(formatAllHostsRemoteError(err, stderrBuf.String()))
+		return nil, err
 	}
 	return stdoutBuf.Bytes(), nil
-}
-
-func formatAllHostsRemoteError(err error, stderr string) string {
-	trimmed := strings.TrimSpace(stderr)
-	if trimmed == "" {
-		return err.Error()
-	}
-	return fmt.Sprintf("%v: %s", err, trimmed)
 }
 
 func parseAllHostsListJSON(raw []byte, hostAlias string) ([]sessionJSONOutput, error) {

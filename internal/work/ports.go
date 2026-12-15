@@ -2,6 +2,7 @@ package work
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -225,6 +226,27 @@ func discoverPitchforkPorts(dirs ...string) ([]portSpec, error) {
 	}
 
 	return mergePortSpecs(discovered), nil
+}
+
+func discoverPitchforkPortsFromGitRef(ctx context.Context, repoRoot string, baseRef string) ([]portSpec, error) {
+	trimmedRef := strings.TrimSpace(baseRef)
+	if trimmedRef == "" || strings.TrimSpace(repoRoot) == "" {
+		return nil, nil
+	}
+	commit, err := gitResolveCommit(ctx, repoRoot, trimmedRef)
+	if err != nil {
+		return nil, err
+	}
+	gitSrc := gitRefDepFileSource{ctx: ctx, repoRoot: repoRoot, commit: commit}
+	data, found, err := gitSrc.readRegularFile("pitchfork.toml")
+	if err != nil || !found {
+		return nil, err
+	}
+	ports, err := parsePitchforkTomlPorts(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s:pitchfork.toml: %w", trimmedRef, err)
+	}
+	return mergePortSpecs(ports), nil
 }
 
 func parsePitchforkTomlPorts(data []byte) ([]portSpec, error) {

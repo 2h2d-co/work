@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	snapshotsDirName   = "snapshots"
-	snapshotManifestFN = "manifest.json"
-	snapshotTreeDir    = "tree"
-	snapshotIndexDir   = "git-index"
+	snapshotsDirName              = "snapshots"
+	snapshotManifestFN            = "manifest.json"
+	snapshotTreeDir               = "tree"
+	snapshotIndexDir              = "git-index"
+	snapshotManifestSchemaVersion = 2
 )
 
 var (
@@ -40,6 +41,7 @@ type snapshotRepoRecord struct {
 }
 
 type snapshotManifest struct {
+	SchemaVersion int                  `json:"schema_version,omitempty"`
 	ID            string               `json:"id"`
 	Label         string               `json:"label"`
 	SessionID     string               `json:"session_id"`
@@ -531,41 +533,22 @@ func snapshotRepoIndexFileName(repoName string, worktreeRel string) string {
 	return hex.EncodeToString(sum[:8]) + ".index"
 }
 
-func gitIndexPath(ctx context.Context, repoPath string) (string, error) {
-	out, err := runGit(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-path", "index")
+func resolveSnapshotWorktreeRel(sessionRoot string, worktreePath string) (string, error) {
+	_, rel, err := resolveSessionWorktreeRel(sessionRoot, worktreePath)
 	if err != nil {
-		return "", fmt.Errorf("resolve git index path for %s: %w", repoPath, err)
+		return "", err
 	}
-	trimmed := strings.TrimSpace(out)
-	if trimmed == "" {
-		return "", fmt.Errorf("git returned empty index path for %s", repoPath)
-	}
-	if !filepath.IsAbs(trimmed) {
-		trimmed = filepath.Join(repoPath, trimmed)
-	}
-	return filepath.Clean(trimmed), nil
-}
-
-func resolveSnapshotWorktreeRel(canonicalRepoRoot string, worktreePath string) (string, error) {
-	canonicalWT, err := evalSymlinksOrAbs(worktreePath)
-	if err != nil {
-		return "", fmt.Errorf("resolve worktree path %s: %w", worktreePath, err)
-	}
-	rel, err := filepath.Rel(canonicalRepoRoot, canonicalWT)
-	if err != nil {
-		return "", fmt.Errorf("compute worktree path relative to %s: %w", canonicalRepoRoot, err)
-	}
-	cleaned := filepath.Clean(rel)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
-		return "", fmt.Errorf("worktree %s escapes session workspace %s", worktreePath, canonicalRepoRoot)
-	}
-	return filepath.ToSlash(cleaned), nil
+	return filepath.ToSlash(rel), nil
 }
 
 func resolveWorktreePathFromRel(repoRoot string, worktreeRel string) (string, error) {
+	canonicalRoot, err := validateRealDirRoot(repoRoot)
+	if err != nil {
+		return "", err
+	}
 	trimmed := strings.TrimSpace(worktreeRel)
 	if trimmed == "" || trimmed == "." {
-		return filepath.Clean(repoRoot), nil
+		return canonicalRoot, nil
 	}
 	if strings.ContainsAny(trimmed, "\\\x00") || filepath.IsAbs(trimmed) {
 		return "", fmt.Errorf("invalid worktree relative path %q", worktreeRel)
@@ -574,19 +557,14 @@ func resolveWorktreePathFromRel(repoRoot string, worktreeRel string) (string, er
 	if native == ".." || strings.HasPrefix(native, ".."+string(filepath.Separator)) || filepath.IsAbs(native) {
 		return "", fmt.Errorf("worktree relative path %q escapes session workspace", worktreeRel)
 	}
-	joined := filepath.Join(repoRoot, native)
-	relCheck, err := filepath.Rel(filepath.Clean(repoRoot), joined)
-	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("worktree relative path %q escapes session workspace", worktreeRel)
-	}
-	return joined, nil
+	return validateSubpathNoSymlinks(canonicalRoot, native, false)
 }
 
 func sessionReposForSnapshot(session sessionRecord) []attachedRepo {
 	if len(session.AttachedRepos) > 0 {
 		return session.AttachedRepos
 	}
-	if isGitRepoDir(session.RepoPath) {
+	if session.WorkspaceMode != workspaceModeWorkspace && isGitRepoDir(session.RepoPath) {
 		return []attachedRepo{{
 			Name:         filepath.Base(session.RepoPath),
 			SourcePath:   session.SourcePath,
@@ -630,11 +608,6 @@ func saveSessionSnapshot(
 		return snapshotManifest{}, session, fmt.Errorf("session workspace %s is not a directory", session.RepoPath)
 	}
 
-	canonicalRepoRoot, err := evalSymlinksOrAbs(session.RepoPath)
-	if err != nil {
-		return snapshotManifest{}, session, err
-	}
-
 	snapshotsDir := sessionSnapshotsDir(stateRoot, session)
 	if err := os.MkdirAll(snapshotsDir, 0o700); err != nil {
 		return snapshotManifest{}, session, fmt.Errorf("create snapshots directory %s: %w", snapshotsDir, err)
@@ -666,29 +639,25 @@ func saveSessionSnapshot(
 	indexDir := filepath.Join(stagingDir, snapshotIndexDir)
 
 	for _, repo := range reposToCapture {
-		worktreeRel, relErr := resolveSnapshotWorktreeRel(canonicalRepoRoot, repo.WorktreePath)
+		worktreeRel, relErr := resolveSnapshotWorktreeRel(session.RepoPath, repo.WorktreePath)
 		if relErr != nil {
 			return snapshotManifest{}, session, relErr
 		}
 		repoRels = append(repoRels, worktreeRel)
 
-		if _, statErr := os.Stat(repo.WorktreePath); statErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("attached repo %q worktree %s: %w", repo.Name, repo.WorktreePath, statErr)
-		}
-
-		gitDir, boundaryErr := resolveValidatedSessionRepoGitDir(ctx, session, repo)
+		pinned, boundaryErr := resolveValidatedSessionRepoGit(ctx, session, repo)
 		if boundaryErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("validate git boundary for repo %q: %w", repo.Name, boundaryErr)
 		}
 
-		headSHA, headErr := gitResolveCommit(ctx, repo.WorktreePath, "HEAD")
+		headSHA, headErr := pinned.resolveCommit(ctx, "HEAD")
 		if headErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("resolve HEAD for repo %q: %w", repo.Name, headErr)
 		}
-		branchOut, _ := runGit(ctx, repo.WorktreePath, "branch", "--show-current")
+		branchOut, _ := pinned.run(ctx, "branch", "--show-current")
 		branch := strings.TrimSpace(branchOut)
 
-		gitRoot, hasIndex, idxErr := openValidatedGitIndexRoot(ctx, repo.WorktreePath, gitDir)
+		gitRoot, hasIndex, idxErr := openValidatedGitIndexRoot(ctx, pinned)
 		if idxErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("validate git index for repo %q: %w", repo.Name, idxErr)
 		}
@@ -728,6 +697,7 @@ func saveSessionSnapshot(
 	}
 
 	manifest := snapshotManifest{
+		SchemaVersion: snapshotManifestSchemaVersion,
 		ID:            snapID,
 		Label:         label,
 		SessionID:     session.ID,
@@ -934,10 +904,7 @@ func restoreSessionSnapshot(
 		return snapshotManifest{}, session, err
 	}
 
-	postSnapshotNames, preservePaths, err := detectPostSnapshotAttachedRepos(session, manifest)
-	if err != nil {
-		return snapshotManifest{}, session, err
-	}
+	postSnapshotNames, preservePaths := detectPostSnapshotAttachedRepos(session, manifest)
 	if len(postSnapshotNames) > 0 && !opts.PreserveAttached && !opts.Force {
 		return snapshotManifest{}, session, newCLIError(
 			ExitPolicyRefused,
@@ -970,13 +937,12 @@ func restoreSessionSnapshot(
 
 	type preparedRepo struct {
 		record         snapshotRepoRecord
-		worktreePath   string
-		gitDir         string
+		pinned         pinnedSessionGit
 		savedIndexPath string
 	}
 	prepared := make([]preparedRepo, 0, len(manifest.Repos))
 	for _, repo := range manifest.Repos {
-		wtPath, relErr := resolveWorktreePathFromRel(canonicalRepoRoot, repo.WorktreeRel)
+		wtPath, relErr := resolveWorktreePathFromRel(session.RepoPath, repo.WorktreeRel)
 		if relErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, relErr)
 		}
@@ -992,11 +958,11 @@ func restoreSessionSnapshot(
 				expectedCommon = expectedCommonGitDirForRepo(ctx, isolationMode, attached)
 			}
 		}
-		gitDir, boundaryErr := resolveValidatedWorktreeGitDir(ctx, isolationMode, wtPath, expectedCommon)
+		pinned, boundaryErr := resolveValidatedWorktreeGit(ctx, isolationMode, wtPath, expectedCommon)
 		if boundaryErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git boundary: %w", repo.Name, boundaryErr)
 		}
-		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, wtPath, gitDir)
+		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, pinned)
 		if idxErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git index: %w", repo.Name, idxErr)
 		}
@@ -1005,11 +971,11 @@ func restoreSessionSnapshot(
 		if strings.TrimSpace(repo.HeadSHA) == "" {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot manifest is missing head_sha", repo.Name)
 		}
-		if _, commitErr := gitResolveCommit(ctx, wtPath, repo.HeadSHA); commitErr != nil {
+		if _, commitErr := pinned.resolveCommit(ctx, repo.HeadSHA); commitErr != nil {
 			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot commit %s is unavailable: %w", repo.Name, repo.HeadSHA, commitErr)
 		}
 		if strings.TrimSpace(repo.Branch) != "" {
-			ownerPath, ownerErr := findBranchOwnerWorktree(ctx, wtPath, repo.Branch)
+			ownerPath, ownerErr := findBranchOwnerWorktree(ctx, pinned, repo.Branch)
 			if ownerErr != nil {
 				return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, ownerErr)
 			}
@@ -1022,11 +988,10 @@ func restoreSessionSnapshot(
 				)
 			}
 		}
-		preservePaths[filepath.Join(wtPath, ".git")] = struct{}{}
+		preservePaths[filepath.Join(pinned.WorkTree, ".git")] = struct{}{}
 		item := preparedRepo{
-			record:       repo,
-			worktreePath: wtPath,
-			gitDir:       gitDir,
+			record: repo,
+			pinned: pinned,
 		}
 		if repo.IndexSaved {
 			savedIdx := filepath.Clean(filepath.Join(snapDir, snapshotIndexDir, snapshotRepoIndexFileName(repo.Name, repo.WorktreeRel)))
@@ -1039,11 +1004,21 @@ func restoreSessionSnapshot(
 		prepared = append(prepared, item)
 	}
 
+	if manifest.SchemaVersion < snapshotManifestSchemaVersion {
+		legacyGitPaths, legacyErr := collectLegacyPreservedNestedGitPaths(treeSrc, canonicalRepoRoot)
+		if legacyErr != nil {
+			return snapshotManifest{}, session, fmt.Errorf("inspect legacy snapshot git directories: %w", legacyErr)
+		}
+		for p := range legacyGitPaths {
+			preservePaths[p] = struct{}{}
+		}
+	}
+
 	// Step 1 & 2: Reset each attached repo's HEAD and restore its saved Git index
 	// BEFORE syncing tree/ in-place, so working-tree files end up byte-for-byte
 	// identical to the snapshot while HEAD and staged state match as well.
 	for _, item := range prepared {
-		if err := restoreRepoGitHeadAndIndex(ctx, item.worktreePath, item.gitDir, item.record, item.savedIndexPath); err != nil {
+		if err := restoreRepoGitHeadAndIndex(ctx, item.pinned, item.record, item.savedIndexPath); err != nil {
 			return snapshotManifest{}, session, fmt.Errorf("restore git state for repo %q: %w", item.record.Name, err)
 		}
 	}
@@ -1058,7 +1033,7 @@ func restoreSessionSnapshot(
 	// Step 4: Refresh Git index stat caches against the newly cloned files so
 	// plumbing commands see clean stat entries without altering staged state.
 	for _, item := range prepared {
-		_, _ = runGit(ctx, item.worktreePath, "update-index", "--refresh", "-q")
+		_, _ = item.pinned.run(ctx, "update-index", "--refresh", "-q")
 	}
 
 	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
@@ -1072,18 +1047,14 @@ func restoreSessionSnapshot(
 	return manifest, session, nil
 }
 
-func findBranchOwnerWorktree(ctx context.Context, wtPath string, branch string) (string, error) {
+func findBranchOwnerWorktree(ctx context.Context, pinned pinnedSessionGit, branch string) (string, error) {
 	trimmedBranch := strings.TrimSpace(branch)
 	if trimmedBranch == "" {
 		return "", nil
 	}
-	canonicalWT, err := evalSymlinksOrAbs(wtPath)
+	porcelain, err := pinned.runRaw(ctx, "worktree", "list", "--porcelain")
 	if err != nil {
-		return "", fmt.Errorf("resolve worktree path %s: %w", wtPath, err)
-	}
-	porcelain, err := runGitRaw(ctx, wtPath, "worktree", "list", "--porcelain")
-	if err != nil {
-		return "", fmt.Errorf("inspect git worktrees for %s: %w", wtPath, err)
+		return "", fmt.Errorf("inspect git worktrees for %s: %w", pinned.WorkTree, err)
 	}
 	targetRef := "refs/heads/" + trimmedBranch
 	var curPath string
@@ -1091,7 +1062,7 @@ func findBranchOwnerWorktree(ctx context.Context, wtPath string, branch string) 
 	checkStanza := func() string {
 		if curPath != "" && curBranch == targetRef {
 			canonicalEntry, evalErr := evalSymlinksOrAbs(curPath)
-			if evalErr != nil || canonicalEntry != canonicalWT {
+			if evalErr != nil || canonicalEntry != pinned.WorkTree {
 				return curPath
 			}
 		}
@@ -1125,32 +1096,147 @@ func findBranchOwnerWorktree(ctx context.Context, wtPath string, branch string) 
 	return "", nil
 }
 
+var gitTransientStateEntries = []string{
+	"rebase-merge",
+	"rebase-apply",
+	"sequencer",
+	"REBASE_HEAD",
+	"AUTO_MERGE",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"MERGE_HEAD",
+	"MERGE_MSG",
+	"MERGE_MODE",
+	"BISECT_LOG",
+	"BISECT_NAMES",
+	"BISECT_START",
+	"BISECT_TERMS",
+	"BISECT_ANCESTORS_OK",
+	"BISECT_FIRST_PARENT",
+	"BISECT_EXPECTED_REV",
+	"BISECT_RUN",
+}
+
+func cleanGitTransientStateInRoot(gitRoot *os.Root) error {
+	for _, entry := range gitTransientStateEntries {
+		info, lstatErr := gitRoot.Lstat(entry)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			continue
+		}
+		if lstatErr != nil {
+			return fmt.Errorf("stat git state entry %q: %w", entry, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			if err := removeDirInRootForceWritable(gitRoot, entry); err != nil {
+				return fmt.Errorf("remove git state directory %q: %w", entry, err)
+			}
+			continue
+		}
+		if err := gitRoot.Remove(entry); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove git state file %q: %w", entry, err)
+		}
+	}
+	return nil
+}
+
+func collectLegacyPreservedNestedGitPaths(treeSrc string, dstDir string) (map[string]struct{}, error) {
+	srcRoot, err := openRealDirRoot(treeSrc, "snapshot tree")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = srcRoot.Close() }()
+	dstRoot, err := openRealDirRoot(dstDir, "session workspace")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	preserved := make(map[string]struct{})
+	if err := collectLegacyPreservedNestedGitPathsInRoot(srcRoot, dstRoot, dstDir, "", preserved); err != nil {
+		return nil, err
+	}
+	return preserved, nil
+}
+
+func collectLegacyPreservedNestedGitPathsInRoot(srcRoot *os.Root, dstRoot *os.Root, dstBase string, relDir string, preserved map[string]struct{}) error {
+	dstEntries, err := readDirInRoot(dstRoot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range dstEntries {
+		name := entry.Name()
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		dstInfo, lstatErr := dstRoot.Lstat(name)
+		if lstatErr != nil || dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.IsDir() {
+			continue
+		}
+		childRel := joinSyncRel(relDir, name)
+		if name == ".git" {
+			if _, srcErr := srcRoot.Lstat(name); errors.Is(srcErr, os.ErrNotExist) {
+				preserved[filepath.Join(dstBase, filepath.FromSlash(childRel))] = struct{}{}
+			}
+			continue
+		}
+		srcInfo, srcErr := srcRoot.Lstat(name)
+		if srcErr != nil || srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
+			continue
+		}
+		srcChild, err := openRealSubdirRoot(srcRoot, name, "snapshot tree subdirectory")
+		if err != nil {
+			return err
+		}
+		dstChild, err := openRealSubdirRoot(dstRoot, name, "session workspace subdirectory")
+		if err != nil {
+			_ = srcChild.Close()
+			return err
+		}
+		walkErr := collectLegacyPreservedNestedGitPathsInRoot(srcChild, dstChild, dstBase, childRel, preserved)
+		_ = srcChild.Close()
+		_ = dstChild.Close()
+		if walkErr != nil {
+			return walkErr
+		}
+	}
+	return nil
+}
+
 func restoreRepoGitHeadAndIndex(
 	ctx context.Context,
-	worktreePath string,
-	validatedGitDir string,
+	pinned pinnedSessionGit,
 	record snapshotRepoRecord,
 	savedIndexPath string,
 ) error {
-	curBranchOut, _ := runGit(ctx, worktreePath, "branch", "--show-current")
+	curBranchOut, _ := pinned.run(ctx, "branch", "--show-current")
 	curBranch := strings.TrimSpace(curBranchOut)
 
 	switch {
 	case record.Branch != "" && curBranch != record.Branch:
-		if _, err := runGit(ctx, worktreePath, "update-ref", "refs/heads/"+record.Branch, record.HeadSHA); err != nil {
+		if _, err := pinned.run(ctx, "update-ref", "refs/heads/"+record.Branch, record.HeadSHA); err != nil {
 			return err
 		}
-		if _, err := runGit(ctx, worktreePath, "symbolic-ref", "HEAD", "refs/heads/"+record.Branch); err != nil {
+		if _, err := pinned.run(ctx, "symbolic-ref", "HEAD", "refs/heads/"+record.Branch); err != nil {
 			return err
 		}
 	case record.Branch == "" && curBranch != "":
-		if _, err := runGit(ctx, worktreePath, "update-ref", "--no-deref", "HEAD", record.HeadSHA); err != nil {
+		if _, err := pinned.run(ctx, "update-ref", "--no-deref", "HEAD", record.HeadSHA); err != nil {
 			return err
 		}
 	}
 
-	if _, err := runGit(ctx, worktreePath, "reset", "--mixed", record.HeadSHA); err != nil {
+	if _, err := pinned.run(ctx, "reset", "--mixed", record.HeadSHA); err != nil {
 		return err
+	}
+
+	gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, pinned)
+	if idxErr != nil {
+		return fmt.Errorf("validate live git index: %w", idxErr)
+	}
+	defer func() { _ = gitRoot.Close() }()
+
+	if err := cleanGitTransientStateInRoot(gitRoot); err != nil {
+		return fmt.Errorf("clean transient git state: %w", err)
 	}
 
 	if record.IndexSaved {
@@ -1158,11 +1244,6 @@ func restoreRepoGitHeadAndIndex(
 		if err != nil {
 			return fmt.Errorf("read saved git index: %w", err)
 		}
-		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, worktreePath, validatedGitDir)
-		if idxErr != nil {
-			return fmt.Errorf("validate live git index: %w", idxErr)
-		}
-		defer func() { _ = gitRoot.Close() }()
 		if err := atomicWritePrivateFileInRoot(gitRoot, "index", data); err != nil {
 			return fmt.Errorf("restore git index: %w", err)
 		}
@@ -1310,28 +1391,6 @@ func removeDirInRootForceWritable(parent *os.Root, name string) error {
 	return parent.RemoveAll(name)
 }
 
-func makeDirsWritableInRoot(parent *os.Root, name string) {
-	info, err := parent.Lstat(name)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return
-	}
-	if info.Mode().Perm()&0o700 != 0o700 {
-		_ = parent.Chmod(name, info.Mode().Perm()|0o700)
-	}
-	child, err := parent.OpenRoot(name)
-	if err != nil {
-		return
-	}
-	defer func() { _ = child.Close() }()
-	entries, err := readDirInRoot(child)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		makeDirsWritableInRoot(child, entry.Name())
-	}
-}
-
 func cloneSnapshotTreeWalk(srcDir string, dstDir string, repoRels []string) error {
 	srcRoot, err := openRealDirRoot(srcDir, "snapshot source")
 	if err != nil {
@@ -1434,13 +1493,9 @@ func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string
 	return nil
 }
 
-func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotManifest) ([]string, map[string]struct{}, error) {
+func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotManifest) ([]string, map[string]struct{}) {
 	if len(session.AttachedRepos) == 0 {
-		return nil, nil, nil
-	}
-	canonicalRepoRoot, err := evalSymlinksOrAbs(session.RepoPath)
-	if err != nil {
-		return nil, nil, err
+		return nil, nil
 	}
 	manifestByName := make(map[string]struct{}, len(manifest.Repos))
 	manifestByRel := make(map[string]struct{}, len(manifest.Repos))
@@ -1456,7 +1511,7 @@ func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotMan
 	var postNames []string
 	preservePaths := make(map[string]struct{})
 	for _, repo := range session.AttachedRepos {
-		rel, relErr := resolveSnapshotWorktreeRel(canonicalRepoRoot, repo.WorktreePath)
+		rel, relErr := resolveSnapshotWorktreeRel(session.RepoPath, repo.WorktreePath)
 		if _, inManifest := manifestByName[repo.Name]; inManifest {
 			continue
 		}
@@ -1467,7 +1522,7 @@ func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotMan
 		}
 		postNames = append(postNames, repo.Name)
 		if relErr == nil && rel != "" && rel != "." {
-			if dstPath, dstErr := resolveWorktreePathFromRel(canonicalRepoRoot, rel); dstErr == nil {
+			if dstPath, dstErr := resolveWorktreePathFromRel(session.RepoPath, rel); dstErr == nil {
 				preservePaths[filepath.Clean(dstPath)] = struct{}{}
 				continue
 			}
@@ -1481,7 +1536,7 @@ func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotMan
 		}
 	}
 	sort.Strings(postNames)
-	return postNames, preservePaths, nil
+	return postNames, preservePaths
 }
 
 // syncTreeInPlacePreserving synchronizes the contents of srcDir into existing
@@ -1788,26 +1843,5 @@ func removeTreeForceWritable(dir string) error {
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if !errors.Is(err, os.ErrPermission) {
-		return err
-	}
-	makeDirsWritable(dir)
-	return removeAllWithRetry(dir)
-}
-
-func makeDirsWritable(path string) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return
-	}
-	if info.Mode().Perm()&0o200 == 0 {
-		_ = os.Chmod(path, info.Mode().Perm()|0o700)
-	}
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		makeDirsWritable(filepath.Join(path, entry.Name()))
-	}
+	return err
 }

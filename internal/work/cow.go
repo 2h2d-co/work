@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -149,7 +150,7 @@ func cloneFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, d
 	if err := validateRootEntryName(dstName); err != nil {
 		return err
 	}
-	in, err := srcRoot.OpenFile(srcName, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	in, err := srcRoot.OpenFile(srcName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -208,6 +209,90 @@ func cloneFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, d
 	return nil
 }
 
+func validateInternalRelativeSymlink(relDir string, target string) error {
+	if target == "" || strings.ContainsRune(target, '\x00') || filepath.IsAbs(target) || strings.HasPrefix(target, "/") || strings.HasPrefix(target, `\`) {
+		return fmt.Errorf("symlink target %q must be a relative path", target)
+	}
+	baseDir := ""
+	if trimmed := strings.TrimSpace(relDir); trimmed != "" && trimmed != "." {
+		baseDir = path.Clean(filepath.ToSlash(trimmed))
+	}
+	resolved := path.Clean(path.Join(baseDir, filepath.ToSlash(target)))
+	if resolved == ".." || strings.HasPrefix(resolved, "../") {
+		return fmt.Errorf("symlink target %q escapes root from %q", target, relDir)
+	}
+	return nil
+}
+
+// cloneTreeBetweenRoots recursively clones regular files, directories, and
+// internal relative symlinks from srcRoot into dstRoot strictly through
+// FD-pinned *os.Root handles without ever following symlinks during traversal.
+func cloneTreeBetweenRoots(srcRoot *os.Root, dstRoot *os.Root, relDir string) error {
+	entries, err := readDirInRoot(srcRoot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if err := validateRootEntryName(name); err != nil {
+			return err
+		}
+		info, lstatErr := srcRoot.Lstat(name)
+		if lstatErr != nil {
+			return lstatErr
+		}
+		childRel := name
+		if relDir != "" && relDir != "." {
+			childRel = path.Join(relDir, name)
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, linkErr := srcRoot.Readlink(name)
+			if linkErr != nil {
+				return linkErr
+			}
+			if valErr := validateInternalRelativeSymlink(relDir, target); valErr != nil {
+				return fmt.Errorf("refuse symlink %q: %w", childRel, valErr)
+			}
+			if symErr := dstRoot.Symlink(target, name); symErr != nil {
+				return symErr
+			}
+		case info.IsDir():
+			origMode := info.Mode().Perm()
+			if origMode == 0 {
+				origMode = 0o750
+			}
+			workMode := origMode | 0o700
+			if err := dstRoot.Mkdir(name, workMode); err != nil {
+				return err
+			}
+			srcChild, err := openRealSubdirRoot(srcRoot, name, "source subdirectory")
+			if err != nil {
+				return err
+			}
+			dstChild, err := openRealSubdirRoot(dstRoot, name, "destination subdirectory")
+			if err != nil {
+				_ = srcChild.Close()
+				return err
+			}
+			walkErr := cloneTreeBetweenRoots(srcChild, dstChild, childRel)
+			if walkErr == nil && origMode != workMode {
+				walkErr = dstChild.Chmod(".", origMode)
+			}
+			_ = srcChild.Close()
+			_ = dstChild.Close()
+			if walkErr != nil {
+				return walkErr
+			}
+		case info.Mode().IsRegular():
+			if fileErr := cloneFileBetweenRoots(srcRoot, name, dstRoot, name, info.Mode().Perm()); fileErr != nil {
+				return fileErr
+			}
+		}
+	}
+	return nil
+}
+
 // cloneTreeCoW clones an entire directory tree (preserving symlinks, regular
 // files, and permissions) using native CoW when available. dstDir must not
 // exist yet.
@@ -231,6 +316,25 @@ func cloneTreeCoW(srcDir string, dstDir string) error {
 	return cloneTreeWalk(cleanSrc, cleanDst)
 }
 
+// cloneTreeCoWNoSymlinks clones regular files and directories from srcDir to
+// dstDir using native file-level CoW when available, skipping all symlinks and
+// non-regular entries. dstDir must not exist yet.
+func cloneTreeCoWNoSymlinks(srcDir string, dstDir string) error {
+	cleanSrc := filepath.Clean(srcDir)
+	cleanDst := filepath.Clean(dstDir)
+	srcInfo, err := os.Lstat(cleanSrc)
+	if err != nil {
+		return fmt.Errorf("stat source directory %s: %w", cleanSrc, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
+		return fmt.Errorf("source %s must be a real directory", cleanSrc)
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o750); err != nil {
+		return fmt.Errorf("create parent for %s: %w", cleanDst, err)
+	}
+	return cloneTreeWalkWithOptions(cleanSrc, cleanDst, true)
+}
+
 type cloneFileJob struct {
 	srcPath string
 	dstPath string
@@ -250,7 +354,7 @@ func cloneWorkerCount(jobCount int) int {
 	return min(workers, jobCount)
 }
 
-func collectCloneTreeJobs(srcDir string, dstDir string, jobs *[]cloneFileJob, permFixes *[]dirPermFix) error {
+func collectCloneTreeJobs(srcDir string, dstDir string, skipSymlinks bool, jobs *[]cloneFileJob, permFixes *[]dirPermFix) error {
 	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
 		return err
@@ -281,6 +385,9 @@ func collectCloneTreeJobs(srcDir string, dstDir string, jobs *[]cloneFileJob, pe
 		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
+			if skipSymlinks {
+				continue
+			}
 			target, linkErr := os.Readlink(srcPath)
 			if linkErr != nil {
 				return linkErr
@@ -289,7 +396,7 @@ func collectCloneTreeJobs(srcDir string, dstDir string, jobs *[]cloneFileJob, pe
 				return symErr
 			}
 		case info.IsDir():
-			if dirErr := collectCloneTreeJobs(srcPath, dstPath, jobs, permFixes); dirErr != nil {
+			if dirErr := collectCloneTreeJobs(srcPath, dstPath, skipSymlinks, jobs, permFixes); dirErr != nil {
 				return dirErr
 			}
 		case info.Mode().IsRegular():
@@ -361,9 +468,13 @@ sendLoop:
 }
 
 func cloneTreeWalk(srcDir string, dstDir string) error {
+	return cloneTreeWalkWithOptions(srcDir, dstDir, false)
+}
+
+func cloneTreeWalkWithOptions(srcDir string, dstDir string, skipSymlinks bool) error {
 	var jobs []cloneFileJob
 	var permFixes []dirPermFix
-	if err := collectCloneTreeJobs(srcDir, dstDir, &jobs, &permFixes); err != nil {
+	if err := collectCloneTreeJobs(srcDir, dstDir, skipSymlinks, &jobs, &permFixes); err != nil {
 		return err
 	}
 	if err := runCloneFileJobs(jobs, cloneFileCoW); err != nil {
@@ -408,6 +519,54 @@ func acquireFileLockNonBlocking(lockPath string) (func(), bool, error) {
 	}
 	file, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		return nil, false, fmt.Errorf("open lock file %s: %w", cleaned, err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lock %s: %w", cleaned, err)
+	}
+	return func() {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+	}, true, nil
+}
+
+// acquireFileLockIfParentExists acquires an exclusive advisory flock on
+// lockPath without creating missing parent directories. When the parent
+// directory does not exist (or is not a directory), it returns a no-op unlock.
+func acquireFileLockIfParentExists(lockPath string) (func(), error) {
+	cleaned := filepath.Clean(lockPath)
+	file, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("open lock file %s: %w", cleaned, err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("lock %s: %w", cleaned, err)
+	}
+	return func() {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+	}, nil
+}
+
+// acquireFileLockNonBlockingIfParentExists attempts a non-blocking exclusive
+// advisory flock on lockPath without creating missing parent directories.
+// When the parent directory does not exist (or is not a directory), it returns
+// a no-op unlock with acquired=true.
+func acquireFileLockNonBlockingIfParentExists(lockPath string) (func(), bool, error) {
+	cleaned := filepath.Clean(lockPath)
+	file, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return func() {}, true, nil
+		}
 		return nil, false, fmt.Errorf("open lock file %s: %w", cleaned, err)
 	}
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {

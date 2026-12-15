@@ -37,24 +37,49 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func projectConfigHasCustomDepCommands(cfg ProjectConfig) bool {
-	for _, auto := range cfg.Deps.Auto {
-		if strings.TrimSpace(auto.Command) != "" {
-			return true
-		}
-	}
-	for _, target := range cfg.Deps.Targets {
-		if strings.TrimSpace(target.Command) != "" {
+func hasNonEmptyTrimmedString(items []string) bool {
+	for _, s := range items {
+		if strings.TrimSpace(s) != "" {
 			return true
 		}
 	}
 	return false
 }
 
+func projectConfigHasCustomDepOverrides(cfg ProjectConfig) bool {
+	for _, auto := range cfg.Deps.Auto {
+		if strings.TrimSpace(auto.Command) != "" ||
+			strings.TrimSpace(auto.Lockfile) != "" ||
+			hasNonEmptyTrimmedString(auto.Paths) {
+			return true
+		}
+	}
+	for _, target := range cfg.Deps.Targets {
+		if strings.TrimSpace(target.Command) != "" ||
+			strings.TrimSpace(target.Lockfile) != "" ||
+			hasNonEmptyTrimmedString(target.Paths) {
+			return true
+		}
+	}
+	return false
+}
+
+// childRepoConfigRequiresTrust reports whether a child repository's work.toml
+// defines behavior active for child repos (on_attach hooks or custom [deps]
+// commands, paths, or lockfiles) that requires explicit user trust.
+// Container-level fields (image, containerfile, shell, runtime, ssh, on_create,
+// on_start) are ignored for child repos and do not require trust.
+func childRepoConfigRequiresTrust(cfg ProjectConfig) bool {
+	if len(cfg.effectiveOnAttachHooks()) > 0 {
+		return true
+	}
+	return projectConfigHasCustomDepOverrides(cfg)
+}
+
 // projectConfigRequiresTrust reports whether a project's work.toml defines
 // executable or privileged behavior (lifecycle hooks/init commands, custom
-// [deps] commands, custom container image/containerfile/shell/runtime, or
-// enabling SSH) that requires explicit user trust.
+// [deps] overrides, custom container image/containerfile/shell/runtime/
+// canonical_root/home, or enabling SSH) that requires explicit user trust.
 func projectConfigRequiresTrust(cfg ProjectConfig) bool {
 	if cfg.hasConfiguredHooks() {
 		return true
@@ -62,13 +87,15 @@ func projectConfigRequiresTrust(cfg ProjectConfig) bool {
 	if strings.TrimSpace(cfg.Container.Containerfile) != "" ||
 		strings.TrimSpace(cfg.Container.Image) != "" ||
 		strings.TrimSpace(cfg.Container.Shell) != "" ||
-		strings.TrimSpace(cfg.Container.Runtime) != "" {
+		strings.TrimSpace(cfg.Container.Runtime) != "" ||
+		strings.TrimSpace(cfg.Container.CanonicalRoot) != "" ||
+		strings.TrimSpace(cfg.Container.Home) != "" {
 		return true
 	}
 	if cfg.Container.SSH != nil && *cfg.Container.SSH {
 		return true
 	}
-	return projectConfigHasCustomDepCommands(cfg)
+	return projectConfigHasCustomDepOverrides(cfg)
 }
 
 func canonicalWorkTOMLPath(root string) (string, error) {
@@ -179,6 +206,13 @@ func enforceProjectConfigTrustIfNeeded(ctx context.Context, store *stateStore, c
 	return requireTrustedProjectConfig(ctx, store, cfg, root, rawBytes)
 }
 
+func enforceChildRepoConfigTrustIfNeeded(ctx context.Context, store *stateStore, cfg *Config, root string, repoCfg ProjectConfig, rawBytes []byte) error {
+	if !childRepoConfigRequiresTrust(repoCfg) {
+		return nil
+	}
+	return requireTrustedProjectConfig(ctx, store, cfg, root, rawBytes)
+}
+
 func resolveWorkTOMLTarget(arg string, mustExist bool) (string, error) {
 	target := strings.TrimSpace(arg)
 	if target == "" {
@@ -230,7 +264,7 @@ func (a *App) newTrustCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "trust [PATH]",
 		Short:   "Trust a repository's work.toml configuration or list trusted configs",
-		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, custom dependency commands, or custom container image, shell, runtime, SSH, or Containerfile. Defaults to the current directory.",
+		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, custom dependency commands, or custom container image, shell, runtime, canonical_root, home, SSH, or Containerfile. Defaults to the current directory.",
 		Example: "  work trust\n  work trust ~/dev/my-repo\n  work trust --list --json",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

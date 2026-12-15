@@ -68,13 +68,16 @@ func (a *App) runInit(
 	if strings.TrimSpace(baseImage) == "" {
 		return fmt.Errorf("--base-image is required")
 	}
-	if strings.TrimSpace(shell) == "" {
-		return fmt.Errorf("--shell is required")
+	if err := validateContainerShell("--shell", shell, false); err != nil {
+		return err
 	}
 	if err := validateContainerAbsPath("--canonical-root", canonicalRoot); err != nil {
 		return err
 	}
-	if err := validateContainerAbsPath("--home", containerHome); err != nil {
+	if err := validateContainerHomePath("--home", containerHome); err != nil {
+		return err
+	}
+	if err := validateContainerPathSeparation("--canonical-root", canonicalRoot, "--home", containerHome); err != nil {
 		return err
 	}
 	path, err := resolveConfigPath(a.configPath)

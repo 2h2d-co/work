@@ -801,7 +801,11 @@ func TestSSHRelay(t *testing.T) {
 		}
 	}()
 
-	runDir := filepath.Join(baseDir, "run")
+	parentDir := filepath.Join(baseDir, "p")
+	if err := os.Mkdir(parentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(parentDir, "r")
 	relay, err := startSSHAgentRelay(runDir, upstreamSock)
 	if err != nil {
 		t.Fatalf("startSSHAgentRelay failed: %v", err)

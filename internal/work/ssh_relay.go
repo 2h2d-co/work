@@ -38,10 +38,35 @@ func sessionSSHRelayShortID(sessionID string) string {
 }
 
 func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
-	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create %s %s: %w", label, runDir, err)
+	cleanRunDir := filepath.Clean(strings.TrimSpace(runDir))
+	if cleanRunDir == "" || cleanRunDir == "." {
+		return nil, fmt.Errorf("%s path is required", label)
 	}
-	runRoot, err := openRealDirRoot(runDir, label)
+	parentDir := filepath.Dir(cleanRunDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create ssh relay parent directory %s: %w", parentDir, err)
+	}
+	if err := ensurePrivateDir(parentDir, "ssh relay parent directory"); err != nil {
+		return nil, err
+	}
+	parentRoot, err := openRealDirRoot(parentDir, "ssh relay parent directory")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parentRoot.Close() }()
+
+	leaf := filepath.Base(cleanRunDir)
+	if err := validateRootEntryName(leaf); err != nil {
+		return nil, fmt.Errorf("invalid %s %s: %w", label, runDir, err)
+	}
+	if _, lstatErr := parentRoot.Lstat(leaf); errors.Is(lstatErr, os.ErrNotExist) {
+		if mkErr := parentRoot.Mkdir(leaf, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, fmt.Errorf("create %s %s: %w", label, runDir, mkErr)
+		}
+	} else if lstatErr != nil {
+		return nil, fmt.Errorf("stat %s %s: %w", label, runDir, lstatErr)
+	}
+	runRoot, err := openRealSubdirRoot(parentRoot, leaf, label)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +94,7 @@ func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
 }
 
 func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
-	return sessionSSHRelayDirWithTemp(stateRoot, session, os.TempDir(), os.Getuid())
+	return sessionSSHRelayDirWithTemp(stateRoot, session, string(filepath.Separator)+"tmp", os.Getuid())
 }
 
 func sessionSSHRelayDirWithTemp(stateRoot string, session sessionRecord, tempDir string, uid int) string {
@@ -108,13 +133,6 @@ func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateR
 		return "", nil
 	}
 	runDir := sessionSSHRelayDir(stateRoot, session)
-	parentDir := filepath.Dir(runDir)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return "", fmt.Errorf("create session ssh relay parent dir %s: %w", parentDir, err)
-	}
-	if err := ensurePrivateDir(parentDir, "session ssh relay parent directory"); err != nil {
-		return "", err
-	}
 	runRoot, err := openPrivateSSHRelayRoot(runDir, "session ssh relay directory")
 	if err != nil {
 		return "", err
@@ -141,22 +159,25 @@ func prepareLinuxIdentityMounts(
 	if strings.TrimSpace(sessionDir) == "" {
 		return nil, errors.New("session directory is required for Linux identity mounts")
 	}
-	home := strings.TrimSpace(containerHome)
+	home := containerHome
 	if home == "" {
 		home = defaultContainerHome
 	}
-	sh := strings.TrimSpace(shell)
+	sh := shell
 	if sh == "" {
 		sh = "/bin/bash"
 	}
+
+	passwdContent, err := renderLinuxPasswd(uid, gid, home, sh)
+	if err != nil {
+		return nil, err
+	}
+	groupContent := renderLinuxGroup(gid)
 
 	etcDir := filepath.Join(sessionDir, "etc")
 	if err := os.MkdirAll(etcDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session etc dir %s: %w", etcDir, err)
 	}
-
-	passwdContent := renderLinuxPasswd(uid, gid, home, sh)
-	groupContent := renderLinuxGroup(gid)
 
 	passwdPath := filepath.Join(etcDir, "passwd")
 	if err := atomicWritePrivateFile(passwdPath, []byte(passwdContent)); err != nil {
@@ -173,7 +194,14 @@ func prepareLinuxIdentityMounts(
 	}, nil
 }
 
-func renderLinuxPasswd(uid int, gid int, containerHome string, shell string) string {
+func renderLinuxPasswd(uid int, gid int, containerHome string, shell string) (string, error) {
+	if err := validateContainerHomePath("container.home", containerHome); err != nil {
+		return "", err
+	}
+	if err := validateContainerShell("container.shell", shell, false); err != nil {
+		return "", err
+	}
+	cleanHome := path.Clean(strings.TrimSpace(containerHome))
 	type passwdEntry struct {
 		uid  int
 		line string
@@ -193,8 +221,8 @@ func renderLinuxPasswd(uid int, gid int, containerHome string, shell string) str
 		b.WriteString(entry.line)
 		b.WriteByte('\n')
 	}
-	_, _ = fmt.Fprintf(&b, "work:x:%d:%d::%s:%s\n", uid, gid, containerHome, shell)
-	return b.String()
+	_, _ = fmt.Fprintf(&b, "work:x:%d:%d::%s:%s\n", uid, gid, cleanHome, shell)
+	return b.String(), nil
 }
 
 func renderLinuxGroup(gid int) string {

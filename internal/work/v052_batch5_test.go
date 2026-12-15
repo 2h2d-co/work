@@ -806,7 +806,7 @@ func TestV052Batch5Item14BranchOwnershipAndForkMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recExisting.AttachedRepos) != 1 || recExisting.AttachedRepos[0].BranchCreated {
+	if len(recExisting.AttachedRepos) != 1 || recExisting.AttachedRepos[0].BranchCreated == nil || *recExisting.AttachedRepos[0].BranchCreated {
 		t.Fatalf("expected BranchCreated=false for pre-existing branch, got %+v", recExisting.AttachedRepos)
 	}
 
@@ -836,7 +836,7 @@ func TestV052Batch5Item14BranchOwnershipAndForkMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recNew.AttachedRepos) != 1 || !recNew.AttachedRepos[0].BranchCreated {
+	if len(recNew.AttachedRepos) != 1 || recNew.AttachedRepos[0].BranchCreated == nil || !*recNew.AttachedRepos[0].BranchCreated {
 		t.Fatalf("expected BranchCreated=true for newly created branch, got %+v", recNew.AttachedRepos)
 	}
 	if _, errOut, err := runV051CLI(t, configPath, runtimes, "rm", "sess-new", "--delete-branch"); err != nil {
@@ -891,7 +891,7 @@ func TestV052Batch5Item14BranchOwnershipAndForkMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recOk.AttachedRepos) != 1 || recOk.AttachedRepos[0].BranchCreated {
+	if len(recOk.AttachedRepos) != 1 || recOk.AttachedRepos[0].BranchCreated == nil || *recOk.AttachedRepos[0].BranchCreated {
 		t.Fatalf("expected BranchCreated=false on matching-branch fork, got %+v", recOk.AttachedRepos)
 	}
 }

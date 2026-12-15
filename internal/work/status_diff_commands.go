@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -97,10 +98,26 @@ func buildSessionStatusOutput(ctx context.Context, stateRoot string, session ses
 	if host == "" {
 		host = "local"
 	}
-	isolationMode := effectiveSessionIsolationMode(session)
-	repos := make([]repoGitStatus, 0, len(session.AttachedRepos))
-	for _, repo := range session.AttachedRepos {
-		st, err := inspectRepoGitStatus(ctx, isolationMode, repo, session.BaseCommit)
+	isolationMode := effectiveRepoGitIsolationMode(session)
+	sessionRepos := sessionReposForSnapshot(session)
+	repos := make([]repoGitStatus, 0, len(sessionRepos))
+	for _, repo := range sessionRepos {
+		checkedRepo := repo
+		var st repoGitStatus
+		var err error
+		if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
+			canonicalRoot, rel, relErr := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
+			if relErr != nil {
+				err = relErr
+			} else if rel == "." {
+				checkedRepo.WorktreePath = canonicalRoot
+			} else {
+				checkedRepo.WorktreePath = filepath.Join(canonicalRoot, rel)
+			}
+		}
+		if err == nil {
+			st, err = inspectRepoGitStatus(ctx, isolationMode, checkedRepo, session.BaseCommit)
+		}
 		if err != nil {
 			// Preserve repo metadata and surface inspection failures instead of reporting clean.
 			st = repoGitStatus{
@@ -341,16 +358,28 @@ func (a *App) newDiffCommand() *cobra.Command {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			selected, err := selectReposForDiff(session.AttachedRepos, repoFilter)
+			selected, err := selectReposForDiff(sessionReposForSnapshot(session), repoFilter)
 			if err != nil {
 				return err
 			}
 
-			isolationMode := effectiveSessionIsolationMode(session)
+			isolationMode := effectiveRepoGitIsolationMode(session)
 			result := make(map[string]repoDiffOutput, len(selected)+1)
 			names := make([]string, 0, len(selected)+1)
 			for _, repo := range selected {
-				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), isolationMode, repo, session.BaseCommit, statOnly)
+				checkedRepo := repo
+				if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
+					canonicalRoot, rel, relErr := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
+					if relErr != nil {
+						return fmt.Errorf("validate repo %q path: %w", repo.Name, relErr)
+					}
+					if rel == "." {
+						checkedRepo.WorktreePath = canonicalRoot
+					} else {
+						checkedRepo.WorktreePath = filepath.Join(canonicalRoot, rel)
+					}
+				}
+				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), isolationMode, checkedRepo, session.BaseCommit, statOnly)
 				if diffErr != nil {
 					return diffErr
 				}

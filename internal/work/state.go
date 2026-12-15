@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	stateDBVersion        = 5
-	minSessionIDPrefixLen = 4
+	stateDBVersion              = 5
+	currentContainerSpecVersion = 2
+	minSessionIDPrefixLen       = 4
 )
 
 const (
@@ -32,7 +33,8 @@ var (
 )
 
 type stateStore struct {
-	db *sql.DB
+	db                      *sql.DB
+	hasContainerSpecVersion bool
 }
 
 type projectRecord struct {
@@ -43,14 +45,34 @@ type projectRecord struct {
 }
 
 type attachedRepo struct {
-	Name          string `json:"name"`
-	SourcePath    string `json:"source_path"`
-	WorktreePath  string `json:"worktree_path"`
-	Branch        string `json:"branch"`
-	BranchCreated bool   `json:"branch_created,omitempty"`
-	BaseCommit    string `json:"base_commit,omitempty"`
-	GitDir        string `json:"git_dir"`
-	PendingPrep   bool   `json:"pending_prep,omitempty"`
+	Name              string `json:"name"`
+	SourcePath        string `json:"source_path"`
+	WorktreePath      string `json:"worktree_path"`
+	Branch            string `json:"branch"`
+	BranchCreated     *bool  `json:"branch_created,omitempty"`
+	BaseCommit        string `json:"base_commit,omitempty"`
+	GitDir            string `json:"git_dir"`
+	PendingPrep       bool   `json:"pending_prep,omitempty"`
+	PendingNoDeps     bool   `json:"pending_no_deps,omitempty"`
+	PendingMountCheck bool   `json:"pending_mount_check,omitempty"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+// wasBranchCreated reports whether the attached repository's branch was created
+// by this session. For pre-v0.5.2 sessions where branch_created was omitted
+// (nil), a branch matching the session's generated default work/<name>-<id>
+// name is treated as session-created.
+func (r attachedRepo) wasBranchCreated(session sessionRecord) bool {
+	if r.BranchCreated != nil {
+		return *r.BranchCreated
+	}
+	if strings.TrimSpace(session.Name) == "" || strings.TrimSpace(session.ID) == "" {
+		return false
+	}
+	return strings.TrimSpace(r.Branch) != "" && r.Branch == defaultWorkBranch(session.Name, session.ID)
 }
 
 type sessionRecord struct {
@@ -76,6 +98,7 @@ type sessionRecord struct {
 	Labels               map[string]string
 	Profile              string
 	Offline              bool
+	ContainerSpecVersion int
 	Status               string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
@@ -99,6 +122,7 @@ func openStateStore(root string) (*stateStore, error) {
 	if err := migrateStateDB(store.db); err != nil {
 		return nil, errors.Join(fmt.Errorf("migrate state database %s: %w", stateDBPath(root), err), store.close())
 	}
+	store.hasContainerSpecVersion = true
 	if err := ensurePrivateFile(stateDBPath(root), "state database"); err != nil {
 		return nil, errors.Join(err, store.close())
 	}
@@ -124,6 +148,11 @@ func openStateStoreReadOnly(root string) (*stateStore, int, error) {
 	if version < 1 || version > stateDBVersion {
 		return nil, version, errors.Join(fmt.Errorf("unsupported state database version %d", version), store.close())
 	}
+	hasSpecCol, err := tableHasColumn(store.db, "sessions", "container_spec_version")
+	if err != nil {
+		return nil, version, errors.Join(fmt.Errorf("inspect sessions columns %s: %w", dbPath, err), store.close())
+	}
+	store.hasContainerSpecVersion = hasSpecCol
 	return store, version, nil
 }
 
@@ -232,6 +261,7 @@ func migrateStateDB(db *sql.DB) error {
 	labels_json TEXT NOT NULL DEFAULT '{}',
 	profile TEXT NOT NULL DEFAULT '',
 	offline INTEGER NOT NULL DEFAULT 0,
+	container_spec_version INTEGER NOT NULL DEFAULT 0,
 	status TEXT NOT NULL,
 	created_at_unix INTEGER NOT NULL,
 	updated_at_unix INTEGER NOT NULL,
@@ -353,7 +383,39 @@ func ensureV040SchemaInTx(tx *sql.Tx) error {
 			return err
 		}
 	}
+	if _, ok := cols["container_spec_version"]; !ok {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN container_spec_version INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func tableHasColumn(db *sql.DB, table string, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var cid int
+		var name string
+		var colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func tableColumnsInTx(tx *sql.Tx, table string) (map[string]struct{}, error) {
@@ -478,12 +540,12 @@ ON CONFLICT(project_key) DO UPDATE SET
 	id, project_key, source_path, name, repo_path, home_path, logs_path,
 	container_project_path, container_home, container_name, runtime,
 	workspace_mode, isolation_mode, attached_repos_json, image, shell, branch, base_commit,
-	owner, labels_json, profile, offline, status, created_at_unix, updated_at_unix
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	owner, labels_json, profile, offline, container_spec_version, status, created_at_unix, updated_at_unix
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, project.Key, session.SourcePath, session.Name, session.RepoPath, session.HomePath, session.LogsPath,
 		session.ContainerProjectPath, session.ContainerHome, session.ContainerName, session.Runtime,
 		session.WorkspaceMode, session.IsolationMode, attachedJSON, session.Image, session.Shell, session.Branch, session.BaseCommit,
-		session.Owner, labelsJSON, strings.TrimSpace(session.Profile), boolToSQLiteInt(session.Offline), session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
+		session.Owner, labelsJSON, strings.TrimSpace(session.Profile), boolToSQLiteInt(session.Offline), session.ContainerSpecVersion, session.Status, session.CreatedAt.Unix(), session.UpdatedAt.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -496,13 +558,48 @@ func boolToSQLiteInt(v bool) int {
 	return 0
 }
 
-const sessionSelectColumns = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, COALESCE(NULLIF(s.isolation_mode, ''), 'worktree'), s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.profile, s.offline, s.status, s.created_at_unix, s.updated_at_unix`
+const (
+	sessionSelectColumnsWithSpec = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, COALESCE(NULLIF(s.isolation_mode, ''), 'worktree'), s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.profile, s.offline, s.container_spec_version, s.status, s.created_at_unix, s.updated_at_unix`
+	sessionSelectColumnsLegacy   = `s.id, s.project_key, COALESCE(NULLIF(s.source_path, ''), p.source_path, ''), s.name, s.repo_path, s.home_path, s.logs_path, s.container_project_path, s.container_home, s.container_name, s.runtime, s.workspace_mode, COALESCE(NULLIF(s.isolation_mode, ''), 'worktree'), s.attached_repos_json, s.image, s.shell, s.branch, s.base_commit, s.owner, s.labels_json, s.profile, s.offline, 0, s.status, s.created_at_unix, s.updated_at_unix`
 
-func (s *stateStore) listSessions(ctx context.Context) ([]sessionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionSelectColumns+`
+	listSessionsQueryWithSpec = `SELECT ` + sessionSelectColumnsWithSpec + `
 FROM sessions s
 LEFT JOIN projects p ON p.project_key = s.project_key
-ORDER BY s.updated_at_unix DESC, s.created_at_unix DESC, s.id`)
+ORDER BY s.updated_at_unix DESC, s.created_at_unix DESC, s.id`
+	listSessionsQueryLegacy = `SELECT ` + sessionSelectColumnsLegacy + `
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+ORDER BY s.updated_at_unix DESC, s.created_at_unix DESC, s.id`
+
+	getSessionQueryWithSpec = `SELECT ` + sessionSelectColumnsWithSpec + `
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.id = ?`
+	getSessionQueryLegacy = `SELECT ` + sessionSelectColumnsLegacy + `
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.id = ?`
+
+	findSessionByNameQueryWithSpec = `SELECT ` + sessionSelectColumnsWithSpec + `
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.name = ?
+ORDER BY s.updated_at_unix DESC
+LIMIT 1`
+	findSessionByNameQueryLegacy = `SELECT ` + sessionSelectColumnsLegacy + `
+FROM sessions s
+LEFT JOIN projects p ON p.project_key = s.project_key
+WHERE s.name = ?
+ORDER BY s.updated_at_unix DESC
+LIMIT 1`
+)
+
+func (s *stateStore) listSessions(ctx context.Context) ([]sessionRecord, error) {
+	query := listSessionsQueryLegacy
+	if s.hasContainerSpecVersion {
+		query = listSessionsQueryWithSpec
+	}
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -523,10 +620,11 @@ ORDER BY s.updated_at_unix DESC, s.created_at_unix DESC, s.id`)
 }
 
 func (s *stateStore) getSession(ctx context.Context, id string) (sessionRecord, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+`
-FROM sessions s
-LEFT JOIN projects p ON p.project_key = s.project_key
-WHERE s.id = ?`, id)
+	query := getSessionQueryLegacy
+	if s.hasContainerSpecVersion {
+		query = getSessionQueryWithSpec
+	}
+	row := s.db.QueryRowContext(ctx, query, id)
 	session, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sessionRecord{}, errSessionNotFound
@@ -535,12 +633,11 @@ WHERE s.id = ?`, id)
 }
 
 func (s *stateStore) findSessionByName(ctx context.Context, name string) (sessionRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+`
-FROM sessions s
-LEFT JOIN projects p ON p.project_key = s.project_key
-WHERE s.name = ?
-ORDER BY s.updated_at_unix DESC
-LIMIT 1`, name)
+	query := findSessionByNameQueryLegacy
+	if s.hasContainerSpecVersion {
+		query = findSessionByNameQueryWithSpec
+	}
+	row := s.db.QueryRowContext(ctx, query, name)
 	session, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sessionRecord{}, false, nil
@@ -602,6 +699,21 @@ func (s *stateStore) resolveSession(ctx context.Context, ref string) (sessionRec
 
 func (s *stateStore) updateSessionStatus(ctx context.Context, id string, status string, updatedAt time.Time) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ?, updated_at_unix = ? WHERE id = ?`, status, updatedAt.Unix(), id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errSessionNotFound
+	}
+	return nil
+}
+
+func (s *stateStore) updateSessionContainerSpecVersion(ctx context.Context, id string, specVersion int, updatedAt time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET container_spec_version = ?, updated_at_unix = ? WHERE id = ?`, specVersion, updatedAt.Unix(), id)
 	if err != nil {
 		return err
 	}
@@ -765,6 +877,7 @@ func scanSession(scanner sessionScanner) (sessionRecord, error) {
 		&labelsJSON,
 		&session.Profile,
 		&offlineInt,
+		&session.ContainerSpecVersion,
 		&session.Status,
 		&createdAtUnix,
 		&updatedAtUnix,

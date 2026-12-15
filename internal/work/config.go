@@ -2,13 +2,17 @@ package work
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -425,6 +429,100 @@ func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) 
 	return cfg, data, true, nil
 }
 
+// loadProjectConfigWithRawInWorktree safely reads work.toml directly from a
+// session worktree using an FD-pinned *os.Root and O_NOFOLLOW regular-file read
+// so untrusted refs or symlink attacks in a worktree can never escape or inherit
+// the host branch's work.toml.
+func loadProjectConfigWithRawInWorktree(worktreePath string, fallbackRoot string) (ProjectConfig, []byte, bool, error) {
+	trimmedWT := strings.TrimSpace(worktreePath)
+	if trimmedWT == "" {
+		if strings.TrimSpace(fallbackRoot) == "" {
+			return ProjectConfig{}, nil, false, nil
+		}
+		return loadProjectConfigWithRaw(fallbackRoot)
+	}
+	wtRoot, err := openRealDirRoot(trimmedWT, "repository worktree")
+	if err != nil {
+		return ProjectConfig{}, nil, false, err
+	}
+	defer func() { _ = wtRoot.Close() }()
+
+	data, err := readRegularFileInRoot(wtRoot, "work.toml")
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, nil, false, nil
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", filepath.Join(trimmedWT, "work.toml"))
+	}
+	if err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", filepath.Join(trimmedWT, "work.toml"), err)
+	}
+	cfg, err := parseProjectConfigBytes(trimmedWT, filepath.Join(trimmedWT, "work.toml"), data)
+	if err != nil {
+		return ProjectConfig{}, nil, false, err
+	}
+	return cfg, data, true, nil
+}
+
+// loadAttachedRepoProjectConfigWithRaw loads work.toml from repo.WorktreePath
+// (via *os.Root + O_NOFOLLOW) so checked-out --base refs never inherit main's
+// work.toml. Only when work.toml is absent from the worktree AND the worktree
+// was not created from a different --base commit AND work.toml is untracked at
+// source HEAD does it fall back to an untracked local work.toml in repo.SourcePath.
+func loadAttachedRepoProjectConfigWithRaw(ctx context.Context, repo attachedRepo) (ProjectConfig, []byte, bool, error) {
+	if strings.TrimSpace(repo.WorktreePath) != "" {
+		cfg, raw, found, err := loadProjectConfigWithRawInWorktree(repo.WorktreePath, "")
+		if err != nil || found {
+			return cfg, raw, found, err
+		}
+	}
+	sourceRoot := strings.TrimSpace(repo.SourcePath)
+	if sourceRoot == "" {
+		return ProjectConfig{}, nil, false, nil
+	}
+	if headSHA, headErr := gitResolveCommit(ctx, sourceRoot, "HEAD"); headErr == nil {
+		if baseCommit := strings.TrimSpace(repo.BaseCommit); baseCommit != "" && baseCommit != headSHA {
+			return ProjectConfig{}, nil, false, nil
+		}
+		if (gitRefDepFileSource{ctx: ctx, repoRoot: sourceRoot, commit: headSHA}).hasRegularFile("work.toml") {
+			return ProjectConfig{}, nil, false, nil
+		}
+	}
+	return loadProjectConfigWithRaw(sourceRoot)
+}
+
+func loadProjectConfigFromGitRefWithRaw(ctx context.Context, repoRoot string, baseRef string) (ProjectConfig, []byte, bool, error) {
+	trimmedRef := strings.TrimSpace(baseRef)
+	commit, err := gitResolveCommit(ctx, repoRoot, trimmedRef)
+	if err != nil {
+		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	gitSrc := gitRefDepFileSource{ctx: ctx, repoRoot: repoRoot, commit: commit}
+	raw, found, err := gitSrc.readRegularFile("work.toml")
+	if err != nil {
+		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	if !found {
+		return ProjectConfig{}, nil, false, nil
+	}
+	cfg, err := parseProjectConfigBytes(repoRoot, trimmedRef+":work.toml", raw)
+	if err != nil {
+		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	return cfg, raw, true, nil
+}
+
+func loadProjectConfigForTargetWithRaw(ctx context.Context, target workspaceTarget, baseRef string) (ProjectConfig, []byte, bool, error) {
+	if target.Mode == workspaceModeWorktree && strings.TrimSpace(baseRef) != "" {
+		return loadProjectConfigFromGitRefWithRaw(ctx, target.SourcePath, baseRef)
+	}
+	cfg, raw, found, err := loadProjectConfigWithRaw(target.SourcePath)
+	if err != nil {
+		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	return cfg, raw, found, nil
+}
+
 func parseProjectConfigBytes(root string, label string, data []byte) (ProjectConfig, error) {
 	var cfg ProjectConfig
 	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
@@ -436,11 +534,19 @@ func parseProjectConfigBytes(root string, label string, data []byte) (ProjectCon
 	if err := validateIsolationMode("container.isolation", cfg.Container.Isolation, true); err != nil {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
+	if err := validateContainerShell("container.shell", cfg.Container.Shell, true); err != nil {
+		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
+	}
 	if err := validateContainerAbsPath("container.canonical_root", cfg.Container.CanonicalRoot); err != nil {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
-	if err := validateContainerAbsPath("container.home", cfg.Container.Home); err != nil {
+	if err := validateContainerHomePath("container.home", cfg.Container.Home); err != nil {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
+	}
+	if strings.TrimSpace(cfg.Container.CanonicalRoot) != "" && strings.TrimSpace(cfg.Container.Home) != "" {
+		if err := validateContainerPathSeparation("container.canonical_root", cfg.Container.CanonicalRoot, "container.home", cfg.Container.Home); err != nil {
+			return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
+		}
 	}
 	if cfg.Container.CPUs < 0 {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: container.cpus must be >= 0", label)
@@ -504,13 +610,16 @@ func (c *Config) validate() error {
 	if strings.TrimSpace(c.Container.BaseImage) == "" {
 		return errors.New("container.base_image is required")
 	}
-	if strings.TrimSpace(c.Container.Shell) == "" {
-		return errors.New("container.shell is required")
+	if err := validateContainerShell("container.shell", c.Container.Shell, false); err != nil {
+		return err
 	}
 	if err := validateContainerAbsPath("container.canonical_root", c.Container.CanonicalRoot); err != nil {
 		return err
 	}
-	if err := validateContainerAbsPath("container.home", c.Container.Home); err != nil {
+	if err := validateContainerHomePath("container.home", c.Container.Home); err != nil {
+		return err
+	}
+	if err := validateContainerPathSeparation("container.canonical_root", c.Container.EffectiveCanonicalRoot(), "container.home", c.Container.EffectiveHome()); err != nil {
 		return err
 	}
 	if c.Container.CPUs < 0 {
@@ -637,16 +746,116 @@ func validateRuntimeName(name string, allowEmpty bool) error {
 	}
 }
 
+var reservedContainerRoots = []string{
+	"/bin",
+	"/sbin",
+	"/usr",
+	"/lib",
+	"/lib64",
+	"/etc",
+	"/proc",
+	"/sys",
+	"/run",
+	"/var",
+	"/tmp",
+	"/mise",
+	"/cache",
+	"/root",
+}
+
 func validateContainerAbsPath(field string, value string) error {
+	if value == "" {
+		return nil
+	}
+	for _, r := range value {
+		if r == '\x00' {
+			return fmt.Errorf("%s must not contain NUL", field)
+		}
+		if r == ':' {
+			return fmt.Errorf("%s must not contain ':'", field)
+		}
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", field)
+		}
+	}
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return nil
 	}
-	if strings.ContainsRune(trimmed, '\x00') {
-		return fmt.Errorf("%s must not contain NUL", field)
-	}
 	if !strings.HasPrefix(trimmed, "/") {
 		return fmt.Errorf("%s must be an absolute path starting with /", field)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" {
+		return fmt.Errorf("%s must not be /", field)
+	}
+	for _, reserved := range reservedContainerRoots {
+		if cleaned == reserved || strings.HasPrefix(cleaned, reserved+"/") {
+			return fmt.Errorf("%s %q must not target reserved container path %s", field, value, reserved)
+		}
+	}
+	return nil
+}
+
+func validateContainerHomePath(field string, value string) error {
+	if err := validateContainerAbsPath(field, value); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/dev" || strings.HasPrefix(cleaned, "/dev/") {
+		return fmt.Errorf("%s %q must not target reserved container path /dev", field, value)
+	}
+	return nil
+}
+
+func validateContainerShell(field string, value string, allowEmpty bool) error {
+	if value == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("%s is required", field)
+	}
+	for _, r := range value {
+		if r == '\x00' {
+			return fmt.Errorf("%s must not contain NUL", field)
+		}
+		if r == ':' {
+			return fmt.Errorf("%s must not contain ':'", field)
+		}
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("%s must not contain whitespace or control characters", field)
+		}
+	}
+	if !strings.HasPrefix(value, "/") {
+		return fmt.Errorf("%s must be an absolute path starting with /", field)
+	}
+	return nil
+}
+
+func containerPathsOverlap(a string, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	ca := path.Clean(ta)
+	cb := path.Clean(tb)
+	if ca == "." || cb == "." {
+		return false
+	}
+	if ca == cb || ca == "/" || cb == "/" {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
+}
+
+func validateContainerPathSeparation(aField string, aPath string, bField string, bPath string) error {
+	if containerPathsOverlap(aPath, bPath) {
+		return fmt.Errorf("%s (%s) must not overlap %s (%s)", bField, path.Clean(strings.TrimSpace(bPath)), aField, path.Clean(strings.TrimSpace(aPath)))
 	}
 	return nil
 }
@@ -752,8 +961,11 @@ func validateProjectDepsConfig(root string, deps ProjectDepsConfig) error {
 		if err := validateDepTargetName(name); err != nil {
 			return fmt.Errorf("deps.targets.%s: %w", name, err)
 		}
-		if strings.TrimSpace(target.Dir) != "" {
-			if _, err := validatePathInsideRoot(root, target.Dir, "deps.targets."+name+".dir"); err != nil {
+		if trimmedDir := strings.TrimSpace(target.Dir); trimmedDir != "" && trimmedDir != "." {
+			if hasGitPathSegment(trimmedDir) {
+				return fmt.Errorf("deps.targets.%s.dir %q must not reference .git", name, target.Dir)
+			}
+			if _, err := validatePathInsideRoot(root, trimmedDir, "deps.targets."+name+".dir"); err != nil {
 				return err
 			}
 		}
@@ -785,6 +997,16 @@ func validateDepTargetName(name string) error {
 	return nil
 }
 
+func hasGitPathSegment(relPath string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath))))
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 func validateRelativePathField(field string, value string) error {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
@@ -799,6 +1021,9 @@ func validateRelativePathField(field string, value string) error {
 	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%s %q must stay within the target directory", field, value)
+	}
+	if hasGitPathSegment(cleaned) {
+		return fmt.Errorf("%s %q must not reference .git", field, value)
 	}
 	return nil
 }
@@ -818,7 +1043,7 @@ func validatePathInsideRoot(root string, relPath string, field string) (string, 
 		return "", fmt.Errorf("%s %q must be relative to the project root", field, relPath)
 	}
 	cleanedRel := filepath.Clean(filepath.FromSlash(trimmed))
-	if cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+	if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%s %q must not escape the project root", field, relPath)
 	}
 
@@ -838,7 +1063,7 @@ func validatePathInsideRoot(root string, relPath string, field string) (string, 
 				return "", fmt.Errorf("resolve %s %q: %w", field, relPath, evalErr)
 			}
 			rel, relErr := filepath.Rel(realRoot, realProbe)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || (probe == joined && rel == ".") {
 				return "", fmt.Errorf("%s %q resolves outside the project root", field, relPath)
 			}
 			break

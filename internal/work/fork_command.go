@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -148,6 +150,27 @@ func (a *App) newForkCommand() *cobra.Command {
 	return cmd
 }
 
+func enforceChildReposTrustForSession(ctx context.Context, store *stateStore, cfg *Config, session sessionRecord) error {
+	if session.WorkspaceMode != workspaceModeWorkspace {
+		return nil
+	}
+	rootSource := strings.TrimSpace(session.SourcePath)
+	for _, repo := range session.AttachedRepos {
+		sourceRepo := strings.TrimSpace(repo.SourcePath)
+		if sourceRepo == "" || sourceRepo == rootSource {
+			continue
+		}
+		repoCfg, repoRaw, _, cfgErr := loadProjectConfigWithRaw(sourceRepo)
+		if cfgErr != nil {
+			return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
+		}
+		if err := enforceChildRepoConfigTrustIfNeeded(ctx, store, cfg, sourceRepo, repoCfg, repoRaw); err != nil {
+			return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
+		}
+	}
+	return nil
+}
+
 func (a *App) runForkLocal(
 	ctx context.Context,
 	cfg *Config,
@@ -155,6 +178,9 @@ func (a *App) runForkLocal(
 	detach bool,
 	jsonOutput bool,
 ) error {
+	setupCtx, stopSetupSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopSetupSignals()
+
 	stateRoot, err := cfg.StateRootPath()
 	if err != nil {
 		return err
@@ -166,11 +192,16 @@ func (a *App) runForkLocal(
 	defer func() { _ = store.close() }()
 
 	// Fast-path validation before runtime/image checks.
-	srcSession, err := store.resolveSession(ctx, opts.SrcRef)
+	srcSession, err := store.resolveSession(setupCtx, opts.SrcRef)
 	if err != nil {
 		return formatSessionLookupError(opts.SrcRef, err)
 	}
-	if existing, found, err := store.findSessionByName(ctx, opts.Name); err != nil {
+	if srcSession.Status == sessionStatusRemoving {
+		return formatSessionLookupError(opts.SrcRef, errSessionNotFound)
+	}
+	srcSessionID := srcSession.ID
+
+	if existing, found, err := store.findSessionByName(setupCtx, opts.Name); err != nil {
 		return err
 	} else if found {
 		return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name), nil)
@@ -186,16 +217,19 @@ func (a *App) runForkLocal(
 		if err != nil {
 			return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 		}
-		if err := enforceProjectConfigTrustIfNeeded(ctx, store, cfg, srcSession.SourcePath, projectCfg, rawProjectCfg); err != nil {
+		if err := enforceProjectConfigTrustIfNeeded(setupCtx, store, cfg, srcSession.SourcePath, projectCfg, rawProjectCfg); err != nil {
 			return err
 		}
 	}
+	if err := enforceChildReposTrustForSession(setupCtx, store, cfg, srcSession); err != nil {
+		return err
+	}
 
-	rt, err := a.resolveSessionRuntime(ctx, cfg, srcSession, "")
+	rt, err := a.resolveSessionRuntime(setupCtx, cfg, srcSession, "")
 	if err != nil {
 		return classifyRuntimeResolveError(err)
 	}
-	if err := rt.Available(ctx); err != nil {
+	if err := rt.Available(setupCtx); err != nil {
 		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
 	}
 
@@ -203,7 +237,7 @@ func (a *App) runForkLocal(
 	if jsonOutput {
 		buildOut = a.errOut
 	}
-	if err := a.ensureImageReady(ctx, rt, cfg, srcSession.Image, srcSession.SourcePath, projectCfg, buildOut); err != nil {
+	if err := a.ensureImageReady(setupCtx, rt, cfg, srcSession.Image, srcSession.SourcePath, projectCfg, buildOut); err != nil {
 		return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err)
 	}
 
@@ -216,7 +250,7 @@ func (a *App) runForkLocal(
 		return err
 	}
 
-	if existing, found, err := store.findSessionByName(ctx, opts.Name); err != nil {
+	if existing, found, err := store.findSessionByName(setupCtx, opts.Name); err != nil {
 		unlockSessions()
 		return err
 	} else if found {
@@ -224,10 +258,14 @@ func (a *App) runForkLocal(
 		return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %q already exists (id %s); run `work resume %s` to enter it or `work rm %s` to remove it", opts.Name, existing.ID, opts.Name, opts.Name), nil)
 	}
 
-	srcSession, err = store.resolveSession(ctx, opts.SrcRef)
+	srcSession, err = store.getSession(setupCtx, srcSessionID)
 	if err != nil {
 		unlockSessions()
 		return formatSessionLookupError(opts.SrcRef, err)
+	}
+	if srcSession.Status == sessionStatusRemoving {
+		unlockSessions()
+		return formatSessionLookupError(opts.SrcRef, errSessionNotFound)
 	}
 
 	newSession, project, newSessionRoot, err := prepareForkSessionReservation(stateRoot, srcSession, opts, rt.Name())
@@ -239,21 +277,21 @@ func (a *App) runForkLocal(
 	unlockNew, lockErr := acquireFileLock(filepath.Join(newSessionRoot, ".session.lock"))
 	if lockErr != nil {
 		unlockSessions()
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		cleanupSessionArtifacts(setupCtx, newSession, newSessionRoot)
 		return lockErr
 	}
 
-	if err := store.createSession(ctx, project, newSession); err != nil {
+	if err := store.createSession(setupCtx, project, newSession); err != nil {
 		unlockNew()
 		unlockSessions()
-		cleanupSessionArtifacts(ctx, newSession, newSessionRoot)
+		cleanupSessionArtifacts(setupCtx, newSession, newSessionRoot)
 		return err
 	}
 	unlockSessions()
 
 	containerStarted := false
 	cleanupOnFailure := func(cause error) error {
-		cleanCtx, cancel := newRollbackContext(ctx)
+		cleanCtx, cancel := newRollbackContext(setupCtx)
 		defer cancel()
 		if containerStarted {
 			a.unregisterSessionPitchfork(cleanCtx, cfg, newSession)
@@ -271,8 +309,8 @@ func (a *App) runForkLocal(
 		return cleanupOnFailure(err)
 	}
 
-	// Reload SRC under its per-session lock so AttachedRepos reflects concurrent attaches.
-	srcSession, err = store.getSession(ctx, srcSession.ID)
+	// Reload SRC by pinned UUID under its per-session lock so AttachedRepos reflects concurrent attaches.
+	srcSession, err = store.getSession(setupCtx, srcSessionID)
 	if err != nil {
 		unlockSrc()
 		return cleanupOnFailure(formatSessionLookupError(opts.SrcRef, err))
@@ -281,8 +319,12 @@ func (a *App) runForkLocal(
 		unlockSrc()
 		return cleanupOnFailure(formatSessionLookupError(opts.SrcRef, errSessionNotFound))
 	}
+	if err := enforceChildReposTrustForSession(setupCtx, store, cfg, srcSession); err != nil {
+		unlockSrc()
+		return cleanupOnFailure(err)
+	}
 
-	if err := populateForkedWorkspace(ctx, projectCfg, srcSession, opts, &newSession); err != nil {
+	if err := populateForkedWorkspace(setupCtx, projectCfg, srcSession, opts, &newSession); err != nil {
 		unlockSrc()
 		return cleanupOnFailure(err)
 	}
@@ -319,7 +361,7 @@ func (a *App) runForkLocal(
 		}
 	}
 
-	if err := store.updateSessionWorkspaceMetadata(ctx, newSession); err != nil {
+	if err := store.updateSessionWorkspaceMetadata(setupCtx, newSession); err != nil {
 		unlockSrc()
 		return cleanupOnFailure(err)
 	}
@@ -333,45 +375,49 @@ func (a *App) runForkLocal(
 	// SRC's working tree (including cached node_modules / .venv).
 	var pendingDeps []pendingDepTarget
 	if !opts.Dirty {
-		pendingDeps, err = a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, store, rt, newSession, newSession.AttachedRepos, opts.NoDeps)
+		pendingDeps, err = a.prepareHostDepsForAttachedReposWithStore(setupCtx, cfg, store, rt, newSession, newSession.AttachedRepos, opts.NoDeps)
 		if err != nil {
 			return cleanupOnFailure(err)
 		}
 	}
 
 	hostHome, _ := os.UserHomeDir()
-	spec, err := buildContainerStartSpec(ctx, cfg, projectCfg, newSession, hostHome)
+	spec, err := buildContainerStartSpec(setupCtx, cfg, projectCfg, newSession, hostHome)
 	if err != nil {
 		return cleanupOnFailure(err)
 	}
 	containerStarted = true
-	if err := rt.StartContainer(ctx, spec); err != nil {
+	if err := startSessionContainer(setupCtx, rt, stateRoot, newSession, spec); err != nil {
+		return cleanupOnFailure(err)
+	}
+	newSession.ContainerSpecVersion = currentContainerSpecVersion
+	newSession.UpdatedAt = time.Now()
+	if err := store.updateSessionContainerSpecVersion(setupCtx, newSession.ID, newSession.ContainerSpecVersion, newSession.UpdatedAt); err != nil {
 		return cleanupOnFailure(err)
 	}
 
 	if !opts.Dirty {
-		if err := a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, newSession, pendingDeps); err != nil {
+		if err := a.completeContainerDepsForSessionWithStore(setupCtx, cfg, store, rt, newSession, pendingDeps, false); err != nil {
 			return cleanupOnFailure(err)
 		}
 	}
 
-	if err := a.runOnCreateHooks(ctx, cfg, store, rt, newSession, projectCfg); err != nil {
+	if err := a.runOnCreateHooks(setupCtx, cfg, store, rt, newSession, projectCfg); err != nil {
 		return cleanupOnFailure(err)
 	}
-	if err := a.runOnAttachHooks(ctx, cfg, store, rt, newSession, newSession.AttachedRepos); err != nil {
+	if err := a.runOnAttachHooks(setupCtx, cfg, store, rt, newSession, newSession.AttachedRepos); err != nil {
 		return cleanupOnFailure(err)
 	}
-	if err := a.runOnStartHooks(ctx, cfg, store, rt, newSession, projectCfg); err != nil {
+	if err := a.runOnStartHooks(setupCtx, cfg, store, rt, newSession, projectCfg); err != nil {
 		return cleanupOnFailure(err)
 	}
 
 	newSession.Status = sessionStatusRunning
 	newSession.UpdatedAt = time.Now()
-	if err := store.updateSessionStatus(ctx, newSession.ID, newSession.Status, newSession.UpdatedAt); err != nil {
-		unlockNew()
-		return err
+	if err := store.updateSessionStatus(setupCtx, newSession.ID, newSession.Status, newSession.UpdatedAt); err != nil {
+		return cleanupOnFailure(err)
 	}
-	if _, err := store.appendEvent(ctx, newSession.ID, newSession.Name, eventSessionForked, map[string]any{
+	if _, err := store.appendEvent(setupCtx, newSession.ID, newSession.Name, eventSessionForked, map[string]any{
 		"source_session_id":   srcSession.ID,
 		"source_session_name": srcSession.Name,
 		"dirty":               opts.Dirty,
@@ -380,11 +426,11 @@ func (a *App) runForkLocal(
 		"isolation_mode":      effectiveSessionIsolationMode(newSession),
 		"branch":              newSession.Branch,
 	}); err != nil {
-		unlockNew()
-		return err
+		return cleanupOnFailure(err)
 	}
-	ports := a.inspectSessionPublishedPorts(ctx, cfg, rt, newSession, true, false)
+	ports := a.inspectSessionPublishedPorts(setupCtx, cfg, rt, newSession, true, false)
 	unlockNew()
+	stopSetupSignals()
 
 	return a.finishForkSession(ctx, cfg, store, rt, srcSession, newSession, ports, opts.Dirty, detach, jsonOutput)
 }
@@ -419,12 +465,15 @@ func (a *App) finishForkSession(
 		return nil
 	}
 
+	execCtx, stopExecSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopExecSignals()
+
 	relaySock, stopRelay := a.maybeStartSSHAgentRelay(cfg, rt, newSession)
 	defer stopRelay()
-	stopWatcher := a.maybeStartControlSpoolWatcher(ctx, cfg, store, rt, newSession)
+	stopWatcher := a.maybeStartControlSpoolWatcher(execCtx, cfg, store, rt, newSession)
 	defer stopWatcher()
 
-	return rt.Exec(ctx, containerExecSpec{
+	return rt.Exec(execCtx, containerExecSpec{
 		ContainerName: newSession.ContainerName,
 		Workdir:       newSession.ContainerProjectPath,
 		Env:           appendExecSSHEnv(cfg, rt, newSession, nil, relaySock),
@@ -565,17 +614,24 @@ func populateForkedWorkspace(
 			return cleanupWorktrees(fmt.Errorf("source session %q has no Git repository to fork", srcSession.Name))
 		}
 		srcRepo := srcRepos[0]
-		newRepo, matErr := materializeForkedRepo(ctx, isolationMode, srcRepo, workspacePath, branch)
+		if _, _, relErr := resolveSessionWorktreeRel(srcSession.RepoPath, srcRepo.WorktreePath); relErr != nil {
+			return cleanupWorktrees(relErr)
+		}
+		newRepo, matErr := materializeForkedRepoWithOptions(ctx, isolationMode, srcRepo, workspacePath, branch, opts.Dirty)
 		if matErr != nil {
 			return cleanupWorktrees(matErr)
 		}
 		attached = append(attached, newRepo)
 		pairs = append(pairs, forkedRepoPair{src: srcRepo, dst: newRepo})
 		workspacePath = newRepo.WorktreePath
-		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
-			copied, copyErr := copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
-			if copyErr != nil {
-				return cleanupWorktrees(copyErr)
+		if !opts.Dirty {
+			var copied map[string]string
+			if strings.TrimSpace(srcSession.SourcePath) != "" {
+				var copyErr error
+				copied, copyErr = copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
+				if copyErr != nil {
+					return cleanupWorktrees(copyErr)
+				}
 			}
 			if recErr := recordCopiedIgnoredFiles(filepath.Dir(workspacePath), ".", copied); recErr != nil {
 				return cleanupWorktrees(recErr)
@@ -586,20 +642,24 @@ func populateForkedWorkspace(
 			return cleanupWorktrees(fmt.Errorf("create forked workspace %s: %w", workspacePath, err))
 		}
 		sessionDir := filepath.Dir(workspacePath)
-		if !opts.Dirty && strings.TrimSpace(srcSession.SourcePath) != "" {
-			if err := materializeWorkspaceControlFiles(srcSession.SourcePath, workspacePath); err != nil {
-				return cleanupWorktrees(err)
-			}
-			rootCopied, err := copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
-			if err != nil {
-				return cleanupWorktrees(err)
+		if !opts.Dirty {
+			var rootCopied map[string]string
+			if strings.TrimSpace(srcSession.SourcePath) != "" {
+				if err := materializeWorkspaceControlFiles(srcSession.SourcePath, workspacePath); err != nil {
+					return cleanupWorktrees(err)
+				}
+				var err error
+				rootCopied, err = copyIgnoredFilesTracked(srcSession.SourcePath, workspacePath, false, projectCfg.effectiveCopyIgnored())
+				if err != nil {
+					return cleanupWorktrees(err)
+				}
 			}
 			if err := recordCopiedIgnoredFiles(sessionDir, ".", rootCopied); err != nil {
 				return cleanupWorktrees(err)
 			}
 		}
 		for _, srcRepo := range srcRepos {
-			rel, relErr := resolveSnapshotWorktreeRel(canonicalSrcRoot, srcRepo.WorktreePath)
+			rel, relErr := resolveSnapshotWorktreeRel(srcSession.RepoPath, srcRepo.WorktreePath)
 			if relErr != nil {
 				return cleanupWorktrees(relErr)
 			}
@@ -607,12 +667,7 @@ func populateForkedWorkspace(
 			if destErr != nil {
 				return cleanupWorktrees(destErr)
 			}
-			if rel != "." {
-				if _, subErr := validateSubpathNoSymlinks(workspacePath, rel, false); subErr != nil {
-					return cleanupWorktrees(fmt.Errorf("refuse forked repo path %q: %w", rel, subErr))
-				}
-			}
-			newRepo, matErr := materializeForkedRepo(ctx, isolationMode, srcRepo, destRepo, branch)
+			newRepo, matErr := materializeForkedRepoWithOptions(ctx, isolationMode, srcRepo, destRepo, branch, opts.Dirty)
 			if matErr != nil {
 				return cleanupWorktrees(matErr)
 			}
@@ -660,10 +715,22 @@ func materializeForkedRepo(
 	destPath string,
 	branch string,
 ) (attachedRepo, error) {
-	if err := validateWorktreeGitBoundary(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo)); err != nil {
+	return materializeForkedRepoWithOptions(ctx, isolationMode, srcRepo, destPath, branch, false)
+}
+
+func materializeForkedRepoWithOptions(
+	ctx context.Context,
+	isolationMode string,
+	srcRepo attachedRepo,
+	destPath string,
+	branch string,
+	preserveStash bool,
+) (attachedRepo, error) {
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo))
+	if err != nil {
 		return attachedRepo{}, fmt.Errorf("validate git boundary for repo %q in %s: %w", srcRepo.Name, srcRepo.WorktreePath, err)
 	}
-	headSHA, err := gitResolveCommit(ctx, srcRepo.WorktreePath, "HEAD")
+	headSHA, err := pinned.resolveCommit(ctx, "HEAD")
 	if err != nil {
 		return attachedRepo{}, fmt.Errorf("resolve HEAD for repo %q in %s: %w", srcRepo.Name, srcRepo.WorktreePath, err)
 	}
@@ -671,7 +738,7 @@ func materializeForkedRepo(
 	if strings.TrimSpace(isolationMode) == isolationPrivate {
 		// In private isolation, commits created inside SRC exist only in SRC's private .git,
 		// so clone from SRC's worktree and preserve the original host SourcePath metadata.
-		repo, err := createPrivateGitRepo(ctx, srcRepo.Name, srcRepo.WorktreePath, destPath, branch, headSHA)
+		repo, err := createPrivateGitRepoWithOptions(ctx, srcRepo.Name, pinned.WorkTree, destPath, branch, headSHA, preserveStash)
 		if err != nil {
 			return attachedRepo{}, err
 		}
@@ -683,7 +750,7 @@ func materializeForkedRepo(
 
 	sourceRepo := srcRepo.SourcePath
 	if strings.TrimSpace(sourceRepo) == "" {
-		sourceRepo = srcRepo.WorktreePath
+		sourceRepo = pinned.WorkTree
 	}
 	if gitBranchExists(ctx, sourceRepo, branch) {
 		existingSHA, resolveErr := gitResolveCommit(ctx, sourceRepo, "refs/heads/"+branch)
@@ -717,10 +784,19 @@ func applyDirtyForkOverlay(
 ) error {
 	// Step 1: Copy each attached repo's Git index before syncing working-tree files
 	// so staged changes carry over while NEW keeps its own branch and HEAD ref.
+	dstPinnedList := make([]pinnedSessionGit, 0, len(pairs))
 	for _, pair := range pairs {
-		if err := copyRepoGitIndex(ctx, isolationMode, pair.src, pair.dst); err != nil {
+		if _, _, relErr := resolveSessionWorktreeRel(srcWorkspaceRoot, pair.src.WorktreePath); relErr != nil {
+			return fmt.Errorf("validate source repo %q path: %w", pair.src.Name, relErr)
+		}
+		if _, _, relErr := resolveSessionWorktreeRel(dstWorkspaceRoot, pair.dst.WorktreePath); relErr != nil {
+			return fmt.Errorf("validate destination repo %q path: %w", pair.dst.Name, relErr)
+		}
+		dstPinned, err := copyRepoGitIndexPinned(ctx, isolationMode, pair.src, pair.dst)
+		if err != nil {
 			return fmt.Errorf("copy git index for repo %q: %w", pair.src.Name, err)
 		}
+		dstPinnedList = append(dstPinnedList, dstPinned)
 	}
 
 	// Step 2: CoW-clone SRC's working tree into NEW in-place while preserving
@@ -730,56 +806,91 @@ func applyDirtyForkOverlay(
 	if err != nil {
 		return fmt.Errorf("resolve destination workspace %s: %w", dstWorkspaceRoot, err)
 	}
-	preservePaths := make(map[string]struct{}, len(pairs))
-	for _, pair := range pairs {
-		canonicalWT, evalErr := evalSymlinksOrAbs(pair.dst.WorktreePath)
-		if evalErr != nil {
-			return fmt.Errorf("resolve forked worktree %s: %w", pair.dst.WorktreePath, evalErr)
-		}
-		preservePaths[filepath.Join(canonicalWT, ".git")] = struct{}{}
+	preservePaths := make(map[string]struct{}, len(dstPinnedList))
+	for _, dstPinned := range dstPinnedList {
+		preservePaths[filepath.Join(dstPinned.WorkTree, ".git")] = struct{}{}
 	}
 	if err := syncTreeInPlacePreserving(srcWorkspaceRoot, canonicalDstRoot, preservePaths); err != nil {
 		return fmt.Errorf("clone dirty workspace from %s to %s: %w", srcWorkspaceRoot, dstWorkspaceRoot, err)
 	}
 
 	// Step 3: Refresh each repo's Git index stat cache against the cloned files
-	// without altering staged changes.
-	for _, pair := range pairs {
-		_, _ = runGit(ctx, pair.dst.WorktreePath, "update-index", "--refresh", "-q")
+	// without altering staged changes, and verify the copied index is readable.
+	for i, dstPinned := range dstPinnedList {
+		_, _ = dstPinned.run(ctx, "update-index", "--refresh", "-q")
+		if _, err := dstPinned.run(ctx, "diff-index", "--cached", "--name-only", "HEAD"); err != nil {
+			return fmt.Errorf("verify forked git index for repo %q: %w", pairs[i].dst.Name, err)
+		}
 	}
 	return nil
 }
 
 func copyRepoGitIndex(ctx context.Context, isolationMode string, srcRepo attachedRepo, dstRepo attachedRepo) error {
-	srcGitDir, err := resolveValidatedWorktreeGitDir(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo))
+	_, err := copyRepoGitIndexPinned(ctx, isolationMode, srcRepo, dstRepo)
+	return err
+}
+
+func copyRepoGitIndexPinned(ctx context.Context, isolationMode string, srcRepo attachedRepo, dstRepo attachedRepo) (pinnedSessionGit, error) {
+	srcPinned, err := resolveValidatedWorktreeGit(ctx, isolationMode, srcRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, srcRepo))
 	if err != nil {
-		return fmt.Errorf("validate source git boundary for %s: %w", srcRepo.WorktreePath, err)
+		return pinnedSessionGit{}, fmt.Errorf("validate source git boundary for %s: %w", srcRepo.WorktreePath, err)
 	}
-	dstGitDir, err := resolveValidatedWorktreeGitDir(ctx, isolationMode, dstRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, dstRepo))
+	dstPinned, err := resolveValidatedWorktreeGit(ctx, isolationMode, dstRepo.WorktreePath, expectedCommonGitDirForRepo(ctx, isolationMode, dstRepo))
 	if err != nil {
-		return fmt.Errorf("validate destination git boundary for %s: %w", dstRepo.WorktreePath, err)
+		return pinnedSessionGit{}, fmt.Errorf("validate destination git boundary for %s: %w", dstRepo.WorktreePath, err)
 	}
-	srcGitRoot, hasIndex, err := openValidatedGitIndexRoot(ctx, srcRepo.WorktreePath, srcGitDir)
+	srcGitRoot, hasIndex, err := openValidatedGitIndexRoot(ctx, srcPinned)
 	if err != nil {
-		return fmt.Errorf("validate source git index: %w", err)
+		return pinnedSessionGit{}, fmt.Errorf("validate source git index: %w", err)
 	}
 	defer func() { _ = srcGitRoot.Close() }()
 	if !hasIndex {
-		return nil
+		return dstPinned, nil
 	}
 
-	dstGitRoot, _, err := openValidatedGitIndexRoot(ctx, dstRepo.WorktreePath, dstGitDir)
+	dstGitRoot, _, err := openValidatedGitIndexRoot(ctx, dstPinned)
 	if err != nil {
-		return fmt.Errorf("validate destination git index: %w", err)
+		return pinnedSessionGit{}, fmt.Errorf("validate destination git index: %w", err)
 	}
 	defer func() { _ = dstGitRoot.Close() }()
 
+	// If the source index uses Git's split-index format, copy its validated
+	// companion sharedindex.<oid> file alongside index inside *os.Root so the
+	// forked worktree's index remains self-contained and readable.
+	sharedIdxOut, err := srcPinned.run(ctx, "rev-parse", "--shared-index-path")
+	if err != nil {
+		return pinnedSessionGit{}, fmt.Errorf("inspect source git shared index: %w", err)
+	}
+	if sharedPath := strings.TrimSpace(sharedIdxOut); sharedPath != "" {
+		if !filepath.IsAbs(sharedPath) {
+			sharedPath = filepath.Join(srcPinned.WorkTree, sharedPath)
+		}
+		sharedName := filepath.Base(sharedPath)
+		if !strings.HasPrefix(sharedName, "sharedindex.") || validateRootEntryName(sharedName) != nil {
+			return pinnedSessionGit{}, fmt.Errorf("unexpected source shared index filename %q", sharedName)
+		}
+		canonicalSharedParent, evalErr := filepath.EvalSymlinks(filepath.Dir(sharedPath))
+		if evalErr != nil {
+			return pinnedSessionGit{}, fmt.Errorf("resolve source shared index parent for %s: %w", srcRepo.WorktreePath, evalErr)
+		}
+		if canonicalSharedParent != srcPinned.GitDir {
+			return pinnedSessionGit{}, fmt.Errorf("source shared index %s escapes validated git dir %s", sharedPath, srcPinned.GitDir)
+		}
+		sharedData, readErr := readRegularFileInRoot(srcGitRoot, sharedName)
+		if readErr != nil {
+			return pinnedSessionGit{}, fmt.Errorf("read source shared git index %q: %w", sharedName, readErr)
+		}
+		if writeErr := atomicWritePrivateFileInRoot(dstGitRoot, sharedName, sharedData); writeErr != nil {
+			return pinnedSessionGit{}, fmt.Errorf("write forked shared git index %q: %w", sharedName, writeErr)
+		}
+	}
+
 	data, err := readRegularFileInRoot(srcGitRoot, "index")
 	if err != nil {
-		return fmt.Errorf("read source git index: %w", err)
+		return pinnedSessionGit{}, fmt.Errorf("read source git index: %w", err)
 	}
 	if err := atomicWritePrivateFileInRoot(dstGitRoot, "index", data); err != nil {
-		return fmt.Errorf("write forked git index: %w", err)
+		return pinnedSessionGit{}, fmt.Errorf("write forked git index: %w", err)
 	}
-	return nil
+	return dstPinned, nil
 }

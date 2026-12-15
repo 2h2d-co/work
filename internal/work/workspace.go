@@ -191,7 +191,23 @@ func prepareSessionWorkspaceReservation(
 	if err != nil {
 		return sessionRecord{}, projectRecord{}, "", err
 	}
+	canonicalRoot := cfg.Container.EffectiveCanonicalRoot()
+	if strings.TrimSpace(projectCfg.Container.CanonicalRoot) != "" {
+		canonicalRoot = path.Clean(strings.TrimSpace(projectCfg.Container.CanonicalRoot))
+	}
 	containerHome := resolveContainerHome(cfg, projectCfg)
+	if err := validateContainerAbsPath("container.project_path", containerProjectPath); err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+	if err := validateContainerHomePath("container.home", containerHome); err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+	if err := validateContainerPathSeparation("container.project_path", containerProjectPath, "container.home", containerHome); err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
+	if err := validateContainerPathSeparation("container.canonical_root", canonicalRoot, "container.home", containerHome); err != nil {
+		return sessionRecord{}, projectRecord{}, "", err
+	}
 
 	branch := strings.TrimSpace(opts.Branch)
 	if branch == "" {
@@ -306,16 +322,7 @@ func populateSessionWorkspace(
 		}
 		for _, relRepo := range reposToAttach {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
-			destRepo, destErr := validateSubpathNoSymlinks(workspacePath, relRepo, false)
-			if destErr != nil {
-				return cleanupWorktrees(fmt.Errorf("refuse to attach %q: %w", relRepo, destErr))
-			}
-			if parentRel := filepath.Dir(filepath.FromSlash(relRepo)); parentRel != "." {
-				if mkErr := mkdirAllInRoot(workspacePath, parentRel, 0o700); mkErr != nil {
-					return cleanupWorktrees(fmt.Errorf("create parent directory for %q: %w", relRepo, mkErr))
-				}
-			}
-			repo, wtErr := materializeAttachedRepo(ctx, isolationMode, relRepo, sourceRepo, destRepo, branch, opts.BaseRef)
+			repo, wtErr := materializeAttachedRepoInSession(ctx, isolationMode, sessionDir, workspacePath, relRepo, sourceRepo, branch, opts.BaseRef)
 			if wtErr != nil {
 				return cleanupWorktrees(wtErr)
 			}
@@ -447,6 +454,7 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 		return nil, errors.New("at least one repository name is required")
 	}
 
+	sessionDir := filepath.Dir(filepath.Clean(session.RepoPath))
 	var newlyAttached []attachedRepo
 	for _, raw := range requested {
 		relRepo, err := validateRelativeRepoPath(session.SourcePath, raw)
@@ -457,16 +465,7 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 			continue
 		}
 		sourceRepo := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
-		destRepo, destErr := validateSubpathNoSymlinks(session.RepoPath, relRepo, false)
-		if destErr != nil {
-			return newlyAttached, fmt.Errorf("refuse to attach %q: %w", relRepo, destErr)
-		}
-		if parentRel := filepath.Dir(filepath.FromSlash(relRepo)); parentRel != "." {
-			if mkErr := mkdirAllInRoot(session.RepoPath, parentRel, 0o700); mkErr != nil {
-				return newlyAttached, fmt.Errorf("create parent directory for %q: %w", relRepo, mkErr)
-			}
-		}
-		repo, err := materializeAttachedRepo(ctx, effectiveSessionIsolationMode(*session), relRepo, sourceRepo, destRepo, branch, "")
+		repo, err := materializeAttachedRepoInSession(ctx, effectiveSessionIsolationMode(*session), sessionDir, session.RepoPath, relRepo, sourceRepo, branch, "")
 		if err != nil {
 			return newlyAttached, err
 		}
@@ -475,9 +474,11 @@ func attachReposToSession(ctx context.Context, session *sessionRecord, repoNames
 			rollbackAttachedRepo(ctx, *session, repo)
 			return newlyAttached, copyErr
 		}
-		if recErr := recordCopiedIgnoredFiles(filepath.Dir(filepath.Clean(session.RepoPath)), relRepo, repoCopied); recErr != nil {
-			rollbackAttachedRepo(ctx, *session, repo)
-			return newlyAttached, recErr
+		if len(repoCopied) > 0 {
+			if recErr := recordCopiedIgnoredFiles(sessionDir, relRepo, repoCopied); recErr != nil {
+				rollbackAttachedRepo(ctx, *session, repo)
+				return newlyAttached, recErr
+			}
 		}
 		session.AttachedRepos = append(session.AttachedRepos, repo)
 		existing[relRepo] = struct{}{}
@@ -644,6 +645,46 @@ func copyIgnoredFilesTracked(sourceRoot string, destRoot string, copyEnv bool, e
 			continue
 		}
 
+		recordAbsentIfMissingInDest := func() error {
+			relSlash := filepath.ToSlash(cleaned)
+			parentRel := path.Dir(relSlash)
+			leafName := path.Base(relSlash)
+			if err := validateRootEntryName(leafName); err != nil {
+				return fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, err)
+			}
+			dstParentRoot := destFS
+			var openedParent *os.Root
+			if parentRel != "." {
+				sub, subErr := openRealSubpathRoot(destFS, parentRel, "copy_ignored destination directory")
+				if errors.Is(subErr, os.ErrNotExist) {
+					copied[relSlash] = copiedIgnoredAbsentSentinel
+					return nil
+				}
+				if subErr != nil {
+					return subErr
+				}
+				openedParent = sub
+				dstParentRoot = sub
+				defer func() { _ = openedParent.Close() }()
+			}
+			dstInfo, dstStatErr := dstParentRoot.Lstat(leafName)
+			if errors.Is(dstStatErr, os.ErrNotExist) {
+				copied[relSlash] = copiedIgnoredAbsentSentinel
+				return nil
+			}
+			if dstStatErr != nil {
+				return dstStatErr
+			}
+			if dstInfo.Mode()&os.ModeSymlink == 0 && dstInfo.Mode().IsRegular() {
+				sum, hashErr := sha256RegularFileInRoot(dstParentRoot, leafName)
+				if hashErr != nil {
+					return hashErr
+				}
+				copied[relSlash] = sum
+			}
+			return nil
+		}
+
 		// Source side (host-only): allow in-root symlinks, reject escapes outside sourceRoot.
 		joinedSrc, valErr := validatePathInsideRoot(canonicalSourceRoot, cleaned, "copy_ignored")
 		if valErr != nil {
@@ -651,6 +692,9 @@ func copyIgnoredFilesTracked(sourceRoot string, destRoot string, copyEnv bool, e
 		}
 		resolvedSrc, evalErr := filepath.EvalSymlinks(joinedSrc)
 		if errors.Is(evalErr, os.ErrNotExist) {
+			if recErr := recordAbsentIfMissingInDest(); recErr != nil {
+				return nil, recErr
+			}
 			continue
 		}
 		if evalErr != nil {
@@ -665,6 +709,9 @@ func copyIgnoredFilesTracked(sourceRoot string, destRoot string, copyEnv bool, e
 		}
 		info, lstatErr := os.Lstat(resolvedSrc)
 		if errors.Is(lstatErr, os.ErrNotExist) {
+			if recErr := recordAbsentIfMissingInDest(); recErr != nil {
+				return nil, recErr
+			}
 			continue
 		}
 		if lstatErr != nil {
@@ -674,30 +721,62 @@ func copyIgnoredFilesTracked(sourceRoot string, destRoot string, copyEnv bool, e
 			continue
 		}
 
-		// Destination side (container-writable): reject symlinks outright.
-		dst, dstErr := validateSubpathNoSymlinks(canonicalDestRoot, cleaned, false)
-		if dstErr != nil {
-			return nil, fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, dstErr)
+		// Destination side (container-writable): pin every directory component
+		// and file write strictly through *os.Root without ever following symlinks.
+		relSlash := filepath.ToSlash(cleaned)
+		parentRel := path.Dir(relSlash)
+		leafName := path.Base(relSlash)
+		if err := validateRootEntryName(leafName); err != nil {
+			return nil, fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, err)
 		}
-		if existing, existErr := destFS.Lstat(cleaned); existErr == nil && existing.IsDir() {
-			return nil, fmt.Errorf("refuse copy_ignored destination %q: destination is a directory", cleaned)
+
+		dstParentRoot := destFS
+		var openedParent *os.Root
+		if parentRel != "." {
+			sub, subErr := ensureDirInRootMode(destFS, parentRel, 0o750)
+			if subErr != nil {
+				return nil, fmt.Errorf("refuse copy_ignored destination %q: %w", cleaned, subErr)
+			}
+			openedParent = sub
+			dstParentRoot = sub
 		}
-		if parentRel := filepath.Dir(cleaned); parentRel != "." {
-			if mkErr := destFS.MkdirAll(parentRel, 0o750); mkErr != nil {
-				return nil, mkErr
+		closeDstParent := func() {
+			if openedParent != nil {
+				_ = openedParent.Close()
 			}
 		}
-		if rmErr := destFS.Remove(cleaned); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return nil, rmErr
+
+		if existing, existErr := dstParentRoot.Lstat(leafName); existErr == nil {
+			if existing.Mode()&os.ModeSymlink != 0 {
+				closeDstParent()
+				return nil, fmt.Errorf("refuse copy_ignored destination %q: traverses symlink component %q", cleaned, leafName)
+			}
+			if existing.IsDir() {
+				closeDstParent()
+				return nil, fmt.Errorf("refuse copy_ignored destination %q: destination is a directory", cleaned)
+			}
+		} else if !errors.Is(existErr, os.ErrNotExist) {
+			closeDstParent()
+			return nil, existErr
 		}
-		if err := cloneFileCoW(resolvedSrc, dst, info.Mode().Perm()); err != nil {
-			return nil, err
+
+		srcParentRoot, srcRootErr := os.OpenRoot(filepath.Dir(resolvedSrc))
+		if srcRootErr != nil {
+			closeDstParent()
+			return nil, srcRootErr
 		}
-		sum, hashErr := sha256FileHex(dst)
+		cloneErr := cloneFileBetweenRoots(srcParentRoot, filepath.Base(resolvedSrc), dstParentRoot, leafName, info.Mode().Perm())
+		_ = srcParentRoot.Close()
+		if cloneErr != nil {
+			closeDstParent()
+			return nil, cloneErr
+		}
+		sum, hashErr := sha256RegularFileInRoot(dstParentRoot, leafName)
+		closeDstParent()
 		if hashErr != nil {
 			return nil, hashErr
 		}
-		copied[filepath.ToSlash(cleaned)] = sum
+		copied[relSlash] = sum
 	}
 	return copied, nil
 }
@@ -730,14 +809,19 @@ var claudeAllowedEntries = []string{
 	".credentials.json",
 }
 
-var codexReadOnlyOverlays = []string{
-	"config.toml",
-	"hooks.json",
-	"AGENTS.md",
-	"skills",
-	"plugins",
-	"rules",
-	"automations",
+type readOnlyOverlayEntry struct {
+	name  string
+	isDir bool
+}
+
+var codexReadOnlyOverlays = []readOnlyOverlayEntry{
+	{name: "config.toml", isDir: false},
+	{name: "hooks.json", isDir: false},
+	{name: "AGENTS.md", isDir: false},
+	{name: "skills", isDir: true},
+	{name: "plugins", isDir: true},
+	{name: "rules", isDir: true},
+	{name: "automations", isDir: true},
 }
 
 var codexIsolatedFiles = []string{
@@ -747,12 +831,12 @@ var codexIsolatedFiles = []string{
 	"models_cache.json",
 }
 
-var agyReadOnlyOverlays = []string{
-	"settings.json",
-	"statusline.sh",
-	"bin",
-	"builtin",
-	"updater",
+var agyReadOnlyOverlays = []readOnlyOverlayEntry{
+	{name: "settings.json", isDir: false},
+	{name: "statusline.sh", isDir: false},
+	{name: "bin", isDir: true},
+	{name: "builtin", isDir: true},
+	{name: "updater", isDir: true},
 }
 
 var agyIsolatedGeminiFiles = []string{
@@ -783,19 +867,44 @@ func claudeProjectKeyForPath(p string) string {
 	return b.String()
 }
 
-func appendReadOnlyOverlays(mounts []mountSpec, hostDir string, containerDir string, names []string) []mountSpec {
-	for _, name := range names {
-		src := filepath.Join(hostDir, name)
-		info, err := os.Stat(src)
-		if err != nil {
+func appendReadOnlyOverlays(mounts []mountSpec, hostDir string, containerDir string, entries []readOnlyOverlayEntry) []mountSpec {
+	for _, entry := range entries {
+		src := filepath.Join(hostDir, entry.name)
+		info, err := os.Lstat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			if !entry.isDir {
+				continue
+			}
+			if mkErr := os.MkdirAll(src, 0o750); mkErr != nil {
+				continue
+			}
+			info, err = os.Lstat(src)
+			if err != nil {
+				continue
+			}
+		} else if err != nil {
 			continue
+		}
+
+		mountSrc := src
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, evalErr := filepath.EvalSymlinks(src)
+			if evalErr != nil {
+				continue
+			}
+			resolvedInfo, statErr := os.Stat(resolved)
+			if statErr != nil {
+				continue
+			}
+			info = resolvedInfo
+			mountSrc = resolved
 		}
 		if !info.IsDir() && !info.Mode().IsRegular() {
 			continue
 		}
 		mounts = append(mounts, mountSpec{
-			Source:   src,
-			Target:   path.Join(containerDir, name),
+			Source:   mountSrc,
+			Target:   path.Join(containerDir, entry.name),
 			ReadOnly: true,
 		})
 	}
@@ -819,6 +928,89 @@ func collectTranscriptContainerPaths(containerProjectPath string, childRepoNames
 		paths = append(paths, childPath)
 	}
 	return paths
+}
+
+// requiredTranscriptMountTargetsForRepos returns the container mount target paths
+// that prepareSessionHomeAndMounts requires for the given child repositories under
+// session (Pi sessions/notes-telemetry and Claude projects dirs). Returns empty
+// when both Pi and Claude are disabled in the session profile or their host
+// configuration directories do not exist.
+func requiredTranscriptMountTargetsForRepos(
+	cfg *Config,
+	session sessionRecord,
+	hostHome string,
+	childRepoNames []string,
+) []string {
+	if strings.TrimSpace(hostHome) == "" || len(childRepoNames) == 0 {
+		return nil
+	}
+	profile, err := resolveProfile(cfg, session.Profile)
+	if err != nil {
+		profile, _ = builtinProfileBase(profileTrusted)
+	}
+	piEnabled := profile.Tools.PiEnabled()
+	claudeEnabled := profile.Tools.ClaudeEnabled()
+	if !piEnabled && !claudeEnabled {
+		return nil
+	}
+
+	var hasHostPi, hasHostPiNotes, hasHostClaude bool
+	if piEnabled {
+		hostPiAgent := filepath.Join(hostHome, ".pi", "agent")
+		if info, statErr := os.Stat(hostPiAgent); statErr == nil && info.IsDir() {
+			hasHostPi = true
+			if notesInfo, notesErr := os.Stat(filepath.Join(hostPiAgent, "notes-telemetry")); notesErr == nil && notesInfo.IsDir() {
+				hasHostPiNotes = true
+			}
+		}
+	}
+	if claudeEnabled {
+		hostClaudeDir := filepath.Join(hostHome, ".claude")
+		if info, statErr := os.Stat(hostClaudeDir); statErr == nil && info.IsDir() {
+			hasHostClaude = true
+		}
+	}
+	if !hasHostPi && !hasHostClaude {
+		return nil
+	}
+
+	containerHome := strings.TrimSpace(session.ContainerHome)
+	if containerHome == "" {
+		containerHome = defaultContainerHome
+	}
+	allPaths := collectTranscriptContainerPaths(session.ContainerProjectPath, childRepoNames)
+	if len(allPaths) <= 1 {
+		return nil
+	}
+	childPaths := allPaths[1:]
+
+	var targets []string
+	if hasHostPi {
+		seenPi := make(map[string]struct{}, len(childPaths))
+		for _, projectPath := range childPaths {
+			piKey := projectKeyForPath(projectPath)
+			if _, dup := seenPi[piKey]; dup {
+				continue
+			}
+			seenPi[piKey] = struct{}{}
+			targets = append(targets, path.Join(containerHome, ".pi", "agent", "sessions", piKey))
+			if hasHostPiNotes {
+				targets = append(targets, path.Join(containerHome, ".pi", "agent", "notes-telemetry", piKey))
+			}
+		}
+	}
+	if hasHostClaude {
+		seenClaude := make(map[string]struct{}, len(childPaths))
+		for _, projectPath := range childPaths {
+			claudeKey := claudeProjectKeyForPath(projectPath)
+			if _, dup := seenClaude[claudeKey]; dup {
+				continue
+			}
+			seenClaude[claudeKey] = struct{}{}
+			targets = append(targets, path.Join(containerHome, ".claude", "projects", claudeKey))
+		}
+	}
+	return targets
 }
 
 func openSessionHomeRoot(sessionHome string) (*os.Root, error) {
@@ -1169,8 +1361,9 @@ var sharedCacheRootEntries = []struct {
 // installed tool binaries are OS/architecture-specific (e.g. macOS Mach-O vs Linux ELF).
 // In review profiles (ReadOnlyWorkspace), discovered host caches are mounted read-only
 // and XDG_CACHE_HOME/GOCACHE point into a per-session writable directory inside sessionHome.
-// In restricted profiles, host-home cache discovery is skipped in favor of isolated
-// <state.root>/cache (or an explicitly configured cache_root).
+// In restricted profiles, host-home caches, shared <state.root>/cache, and
+// state.cache_root are never mounted RW; instead an isolated <state.root>/cache-isolated
+// directory (or session-home .cache when stateRoot is unset) is used.
 func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
 	readOnlyCaches := opts.Profile.ReadOnlyWorkspace
 	isolateHostHomeCaches := !readOnlyCaches && profileIsolatesHostAgentState(opts.Profile)
@@ -1189,7 +1382,7 @@ func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
 		env = append(env, key+"="+val)
 	}
 
-	if readOnlyCaches {
+	configureSessionHomeCache := func() {
 		containerHome := strings.TrimSpace(opts.ContainerHome)
 		if containerHome == "" {
 			containerHome = defaultContainerHome
@@ -1205,6 +1398,35 @@ func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
 		addEnv("XDG_CACHE_HOME", sessionCacheDir)
 		addEnv("GOCACHE", sessionGoBuildDir)
 		addEnv("UV_LINK_MODE", "copy")
+	}
+
+	if isolateHostHomeCaches {
+		if strings.TrimSpace(opts.StateRoot) == "" {
+			configureSessionHomeCache()
+			return mounts, env
+		}
+		isolatedRoot := filepath.Join(filepath.Clean(opts.StateRoot), "cache-isolated")
+		if err := os.MkdirAll(isolatedRoot, 0o750); err != nil {
+			configureSessionHomeCache()
+			return mounts, env
+		}
+		addEnv("XDG_CACHE_HOME", containerCacheMountPoint)
+		addEnv("UV_LINK_MODE", "copy")
+		mounts = append(mounts, mountSpec{
+			Source:   isolatedRoot,
+			Target:   containerCacheMountPoint,
+			ReadOnly: false,
+		})
+		for _, e := range sharedCacheRootEntries {
+			if err := os.MkdirAll(filepath.Join(isolatedRoot, e.sub), 0o750); err == nil {
+				addEnv(e.envKey, e.target)
+			}
+		}
+		return mounts, env
+	}
+
+	if readOnlyCaches {
+		configureSessionHomeCache()
 	} else {
 		addEnv("XDG_CACHE_HOME", containerCacheMountPoint)
 		addEnv("UV_LINK_MODE", "copy")
@@ -1243,24 +1465,16 @@ func discoverHostCacheMounts(opts cacheMountOptions) ([]mountSpec, []string) {
 		if err := os.MkdirAll(candidateRoot, 0o750); err == nil {
 			stateCacheRoot = candidateRoot
 			mounts = append(mounts, mountSpec{Source: stateCacheRoot, Target: containerCacheMountPoint})
-			if isolateHostHomeCaches {
-				for _, e := range sharedCacheRootEntries {
-					if err := os.MkdirAll(filepath.Join(stateCacheRoot, e.sub), 0o750); err == nil {
-						addEnv(e.envKey, e.target)
-					}
-				}
-			} else {
-				if err := os.MkdirAll(filepath.Join(stateCacheRoot, "mise"), 0o750); err == nil {
-					addEnv("MISE_CACHE_DIR", path.Join(containerCacheMountPoint, "mise"))
-				}
-				if err := os.MkdirAll(filepath.Join(stateCacheRoot, "go", "build"), 0o750); err == nil {
-					addEnv("GOCACHE", path.Join(containerCacheMountPoint, "go", "build"))
-				}
+			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "mise"), 0o750); err == nil {
+				addEnv("MISE_CACHE_DIR", path.Join(containerCacheMountPoint, "mise"))
+			}
+			if err := os.MkdirAll(filepath.Join(stateCacheRoot, "go", "build"), 0o750); err == nil {
+				addEnv("GOCACHE", path.Join(containerCacheMountPoint, "go", "build"))
 			}
 		}
 	}
 
-	if isolateHostHomeCaches || strings.TrimSpace(opts.HostHome) == "" {
+	if strings.TrimSpace(opts.HostHome) == "" {
 		return mounts, env
 	}
 
@@ -1459,6 +1673,21 @@ func buildContainerStartSpec(
 	if strings.TrimSpace(projectCfg.Container.CanonicalRoot) != "" {
 		canonicalRoot = path.Clean(strings.TrimSpace(projectCfg.Container.CanonicalRoot))
 	}
+	if err := validateContainerAbsPath("container.project_path", session.ContainerProjectPath); err != nil {
+		return containerStartSpec{}, err
+	}
+	if err := validateContainerAbsPath("container.canonical_root", canonicalRoot); err != nil {
+		return containerStartSpec{}, err
+	}
+	if err := validateContainerHomePath("container.home", containerHome); err != nil {
+		return containerStartSpec{}, err
+	}
+	if err := validateContainerPathSeparation("container.project_path", session.ContainerProjectPath, "container.home", containerHome); err != nil {
+		return containerStartSpec{}, err
+	}
+	if err := validateContainerPathSeparation("container.canonical_root", canonicalRoot, "container.home", containerHome); err != nil {
+		return containerStartSpec{}, err
+	}
 
 	mounts := []mountSpec{
 		{Source: session.RepoPath, Target: session.ContainerProjectPath, ReadOnly: readOnlyWorkspace},
@@ -1475,7 +1704,7 @@ func buildContainerStartSpec(
 		// Protect host Git hooks and repo/worktree/submodule config from in-container
 		// modification across both Docker and Apple container runtimes.
 		if !readOnlyWorkspace {
-			mounts = appendGitDirReadOnlyOverlays(mounts, gitDir)
+			mounts = appendGitDirReadOnlyOverlays(ctx, mounts, gitDir)
 		}
 	}
 
@@ -1645,7 +1874,7 @@ func buildContainerStartSpec(
 	}, nil
 }
 
-func appendGitDirReadOnlyOverlays(mounts []mountSpec, gitDir string) []mountSpec {
+func appendGitDirReadOnlyOverlays(ctx context.Context, mounts []mountSpec, gitDir string) []mountSpec {
 	addDirOverlay := func(p string) {
 		info, err := os.Lstat(p)
 		if err == nil && info.IsDir() {
@@ -1659,9 +1888,19 @@ func appendGitDirReadOnlyOverlays(mounts []mountSpec, gitDir string) []mountSpec
 		}
 	}
 
-	addDirOverlay(filepath.Join(gitDir, "hooks"))
+	hooksDir := filepath.Join(gitDir, "hooks")
+	if _, err := os.Lstat(hooksDir); errors.Is(err, os.ErrNotExist) {
+		_ = os.MkdirAll(hooksDir, 0o750)
+	}
+	addDirOverlay(hooksDir)
 	addFileOverlay(filepath.Join(gitDir, "config"))
-	addFileOverlay(filepath.Join(gitDir, "config.worktree"))
+
+	worktreeConfigEnabled := gitDirHasWorktreeConfigEnabled(ctx, gitDir)
+	commonWorktreeCfg := filepath.Join(gitDir, "config.worktree")
+	if worktreeConfigEnabled {
+		_ = createEmptyRegularFileIfNotExist(commonWorktreeCfg)
+	}
+	addFileOverlay(commonWorktreeCfg)
 
 	worktreesDir := filepath.Join(gitDir, "worktrees")
 	if info, err := os.Lstat(worktreesDir); err == nil && info.IsDir() {
@@ -1672,7 +1911,11 @@ func appendGitDirReadOnlyOverlays(mounts []mountSpec, gitDir string) []mountSpec
 				if lerr != nil || !wtInfo.IsDir() {
 					continue
 				}
-				addFileOverlay(filepath.Join(wtDir, "config.worktree"))
+				wtCfg := filepath.Join(wtDir, "config.worktree")
+				if worktreeConfigEnabled {
+					_ = createEmptyRegularFileIfNotExist(wtCfg)
+				}
+				addFileOverlay(wtCfg)
 			}
 		}
 	}

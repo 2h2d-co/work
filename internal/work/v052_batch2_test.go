@@ -511,7 +511,7 @@ func TestV052HostCacheMountsByProfile(t *testing.T) {
 			Profile:   restrictedProf,
 		})
 
-		wantStateCache := filepath.Join(stateRoot, "cache")
+		wantStateCache := filepath.Join(stateRoot, "cache-isolated")
 		if len(mounts) != 1 || mounts[0] != (mountSpec{Source: wantStateCache, Target: containerCacheMountPoint, ReadOnly: false}) {
 			t.Fatalf("restricted must mount only isolated state cache, got %+v", mounts)
 		}

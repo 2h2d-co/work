@@ -763,7 +763,7 @@ func TestV052Batch6CancelledCtxRollbackRemovesNewlyCreatedBranchOnly(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !newUnmodified.BranchCreated {
+	if newUnmodified.BranchCreated == nil || !*newUnmodified.BranchCreated {
 		t.Fatal("expected BranchCreated=true for newly created branch")
 	}
 
@@ -771,7 +771,7 @@ func TestV052Batch6CancelledCtxRollbackRemovesNewlyCreatedBranchOnly(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if existingAttached.BranchCreated {
+	if existingAttached.BranchCreated == nil || *existingAttached.BranchCreated {
 		t.Fatal("expected BranchCreated=false for pre-existing branch")
 	}
 

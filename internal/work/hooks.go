@@ -60,6 +60,8 @@ func (a *App) authorizeHooks(
 	sourceRoot string,
 	event hookEvent,
 	commands []string,
+	preloadedRaw []byte,
+	hasPreloaded bool,
 ) (bool, error) {
 	if len(commands) == 0 {
 		return false, nil
@@ -70,9 +72,17 @@ func (a *App) authorizeHooks(
 	if strings.TrimSpace(sourceRoot) == "" {
 		return true, nil
 	}
-	_, rawBytes, found, err := loadProjectConfigWithRaw(sourceRoot)
-	if err != nil {
-		return false, err
+	var rawBytes []byte
+	var found bool
+	if hasPreloaded {
+		rawBytes = preloadedRaw
+		found = len(rawBytes) > 0
+	} else {
+		var err error
+		_, rawBytes, found, err = loadProjectConfigWithRaw(sourceRoot)
+		if err != nil {
+			return false, err
+		}
 	}
 	if !found || len(rawBytes) == 0 {
 		return true, nil
@@ -81,9 +91,10 @@ func (a *App) authorizeHooks(
 	var openedStore *stateStore
 	if activeStore == nil && cfg != nil {
 		if stateRoot, rootErr := cfg.StateRootPath(); rootErr == nil && strings.TrimSpace(stateRoot) != "" {
-			openedStore, err = openStateStore(stateRoot)
-			if err != nil {
-				return false, err
+			var openErr error
+			openedStore, openErr = openStateStore(stateRoot)
+			if openErr != nil {
+				return false, openErr
 			}
 			defer func() { _ = openedStore.close() }()
 			activeStore = openedStore
@@ -105,11 +116,13 @@ func (a *App) executeHookCommands(
 	workdir string,
 	event hookEvent,
 	commands []string,
+	preloadedRaw []byte,
+	hasPreloaded bool,
 ) error {
 	if len(commands) == 0 || rt == nil {
 		return nil
 	}
-	allowed, err := a.authorizeHooks(ctx, cfg, store, sourceRoot, event, commands)
+	allowed, err := a.authorizeHooks(ctx, cfg, store, sourceRoot, event, commands, preloadedRaw, hasPreloaded)
 	if err != nil {
 		return err
 	}
@@ -145,12 +158,27 @@ func (a *App) runOnCreateHooks(
 	session sessionRecord,
 	projectCfg ProjectConfig,
 ) error {
+	return a.runOnCreateHooksWithRaw(ctx, cfg, store, rt, session, projectCfg, nil, false)
+}
+
+func (a *App) runOnCreateHooksWithRaw(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	session sessionRecord,
+	projectCfg ProjectConfig,
+	rawProjectCfg []byte,
+	hasRaw bool,
+) error {
 	return a.executeHookCommands(
 		ctx, cfg, store, rt, session,
 		session.SourcePath,
 		session.ContainerProjectPath,
 		hookEventOnCreate,
 		projectCfg.effectiveOnCreateHooks(),
+		rawProjectCfg,
+		hasRaw,
 	)
 }
 
@@ -162,12 +190,27 @@ func (a *App) runOnStartHooks(
 	session sessionRecord,
 	projectCfg ProjectConfig,
 ) error {
+	return a.runOnStartHooksWithRaw(ctx, cfg, store, rt, session, projectCfg, nil, false)
+}
+
+func (a *App) runOnStartHooksWithRaw(
+	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	rt containerRuntime,
+	session sessionRecord,
+	projectCfg ProjectConfig,
+	rawProjectCfg []byte,
+	hasRaw bool,
+) error {
 	return a.executeHookCommands(
 		ctx, cfg, store, rt, session,
 		session.SourcePath,
 		session.ContainerProjectPath,
 		hookEventOnStart,
 		projectCfg.effectiveOnStartHooks(),
+		rawProjectCfg,
+		hasRaw,
 	)
 }
 
@@ -186,7 +229,7 @@ func (a *App) runOnAttachHooks(
 		if strings.TrimSpace(repo.SourcePath) == "" {
 			continue
 		}
-		repoCfg, found, err := loadProjectConfig(repo.SourcePath)
+		repoCfg, repoRaw, found, err := loadAttachedRepoProjectConfigWithRaw(ctx, repo)
 		if err != nil {
 			return fmt.Errorf("load work.toml for attached repo %s: %w", repo.Name, err)
 		}
@@ -203,6 +246,8 @@ func (a *App) runOnAttachHooks(
 			containerRepoWorkdir(session, repo),
 			hookEventOnAttach,
 			cmds,
+			repoRaw,
+			true,
 		); err != nil {
 			return fmt.Errorf("repo %s: %w", repo.Name, err)
 		}

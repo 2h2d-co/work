@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -100,7 +101,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 
 			results := make([]fetchRepoResult, 0, len(selected))
 			for _, repo := range selected {
-				res, fetchErr := fetchPrivateRepo(cmd.Context(), repo, targetBranch)
+				res, fetchErr := fetchPrivateRepoInSession(cmd.Context(), session.RepoPath, repo, targetBranch)
 				if fetchErr != nil {
 					return fetchErr
 				}
@@ -155,7 +156,25 @@ func validateFetchBranchName(ctx context.Context, repoDir string, branch string)
 	return nil
 }
 
+func validatePinnedFetchBranchName(ctx context.Context, pinned pinnedSessionGit, branch string) error {
+	trimmed := strings.TrimSpace(branch)
+	if trimmed == "" {
+		return errors.New("branch name must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
+		return fmt.Errorf("invalid branch name %q", branch)
+	}
+	if _, err := pinned.run(ctx, "check-ref-format", "--branch", trimmed); err != nil {
+		return fmt.Errorf("invalid branch name %q: %w", branch, err)
+	}
+	return nil
+}
+
 func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverride string) (fetchRepoResult, error) {
+	return fetchPrivateRepoInSession(ctx, "", repo, targetBranchOverride)
+}
+
+func fetchPrivateRepoInSession(ctx context.Context, sessionRoot string, repo attachedRepo, targetBranchOverride string) (fetchRepoResult, error) {
 	if strings.TrimSpace(repo.SourcePath) == "" {
 		return fetchRepoResult{}, fmt.Errorf("repository %q has no host source path recorded", repo.Name)
 	}
@@ -165,10 +184,23 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 	if strings.TrimSpace(repo.WorktreePath) == "" {
 		return fetchRepoResult{}, fmt.Errorf("repository %q has no session repository path recorded", repo.Name)
 	}
-	if _, err := os.Stat(repo.WorktreePath); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("private repository %q missing at %s: %w", repo.Name, repo.WorktreePath, err)
+	wtPath := repo.WorktreePath
+	if strings.TrimSpace(sessionRoot) != "" {
+		canonicalRoot, rel, relErr := resolveSessionWorktreeRel(sessionRoot, wtPath)
+		if relErr != nil {
+			return fetchRepoResult{}, fmt.Errorf("validate private repository %q path: %w", repo.Name, relErr)
+		}
+		if rel == "." {
+			wtPath = canonicalRoot
+		} else {
+			wtPath = filepath.Join(canonicalRoot, rel)
+		}
 	}
-	if err := validateWorktreeGitBoundary(ctx, isolationPrivate, repo.WorktreePath, ""); err != nil {
+	if _, err := os.Stat(wtPath); err != nil {
+		return fetchRepoResult{}, fmt.Errorf("private repository %q missing at %s: %w", repo.Name, wtPath, err)
+	}
+	pinned, err := resolveValidatedWorktreeGit(ctx, isolationPrivate, wtPath, "")
+	if err != nil {
 		return fetchRepoResult{}, fmt.Errorf("validate private repository %q git boundary: %w", repo.Name, err)
 	}
 
@@ -176,7 +208,7 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 	targetBranch := strings.TrimSpace(targetBranchOverride)
 
 	var sourceBranch string
-	if pinnedBranch != "" && gitBranchExists(ctx, repo.WorktreePath, pinnedBranch) {
+	if pinnedBranch != "" && pinned.branchExists(ctx, pinnedBranch) {
 		sourceBranch = pinnedBranch
 		if targetBranch == "" {
 			targetBranch = pinnedBranch
@@ -194,11 +226,11 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 				nil,
 			)
 		}
-		if current, err := runGit(ctx, repo.WorktreePath, "branch", "--show-current"); err == nil && strings.TrimSpace(current) != "" {
+		if current, err := pinned.run(ctx, "branch", "--show-current"); err == nil && strings.TrimSpace(current) != "" {
 			sourceBranch = strings.TrimSpace(current)
 		}
 	}
-	if err := validateFetchBranchName(ctx, repo.WorktreePath, sourceBranch); err != nil {
+	if err := validatePinnedFetchBranchName(ctx, pinned, sourceBranch); err != nil {
 		return fetchRepoResult{}, fmt.Errorf("resolve source branch for %s: %w", repo.Name, err)
 	}
 	if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
@@ -216,7 +248,8 @@ func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverri
 	args := []string{
 		"-c", "fetch.fsckObjects=true",
 		"fetch", "--no-tags",
-		repo.WorktreePath,
+		"--upload-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.alternateRefsCommand= upload-pack",
+		pinned.WorkTree,
 		refspec,
 	}
 	if _, stderr, err := runGitCapture(ctx, repo.SourcePath, args...); err != nil {

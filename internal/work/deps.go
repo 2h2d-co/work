@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,13 +29,44 @@ type depTargetSpec struct {
 }
 
 type depManifest struct {
-	TargetID  string   `json:"target_id"`
-	Dir       string   `json:"dir"`
-	Lockfile  string   `json:"lockfile"`
-	Command   string   `json:"command"`
-	Hash      string   `json:"hash"`
-	Paths     []string `json:"paths"`
-	CreatedAt string   `json:"created_at"`
+	TargetID       string   `json:"target_id"`
+	Dir            string   `json:"dir"`
+	Lockfile       string   `json:"lockfile"`
+	Command        string   `json:"command"`
+	Hash           string   `json:"hash"`
+	Paths          []string `json:"paths"`
+	ExcludeSubdirs []string `json:"exclude_subdirs,omitempty"`
+	CreatedAt      string   `json:"created_at"`
+}
+
+const (
+	depCacheTierTrusted           = "trusted"
+	depCacheTierIsolated          = "isolated"
+	depCacheTierUntrusted         = "untrusted"
+	depCacheTierIsolatedUntrusted = "isolated-untrusted"
+)
+
+func isKnownDepCacheTier(name string) bool {
+	switch name {
+	case depCacheTierTrusted, depCacheTierIsolated, depCacheTierUntrusted, depCacheTierIsolatedUntrusted:
+		return true
+	default:
+		return false
+	}
+}
+
+func depsCacheTier(profile resolvedProfile, hasUntrustedWorkTOML bool) string {
+	isolated := profileIsolatesHostAgentState(profile)
+	switch {
+	case isolated && hasUntrustedWorkTOML:
+		return depCacheTierIsolatedUntrusted
+	case isolated:
+		return depCacheTierIsolated
+	case hasUntrustedWorkTOML:
+		return depCacheTierUntrusted
+	default:
+		return depCacheTierTrusted
+	}
 }
 
 type builtinDepManager struct {
@@ -522,8 +554,12 @@ func computeDepCacheHashFromSource(src depFileSource, spec depTargetSpec, contai
 	return hex.EncodeToString(sum[:8]), nil
 }
 
-func depsTargetCacheDir(stateRoot string, linuxPlatform string, sourceRepoPath string, targetID string) string {
-	return filepath.Join(stateRoot, "deps", linuxPlatform, uniquePathKey(sourceRepoPath), targetID)
+func depsTargetCacheDir(stateRoot string, tier string, linuxPlatform string, sourceRepoPath string, targetID string) string {
+	cleanTier := strings.TrimSpace(tier)
+	if cleanTier == "" {
+		cleanTier = depCacheTierTrusted
+	}
+	return filepath.Join(stateRoot, "deps", cleanTier, linuxPlatform, uniquePathKey(sourceRepoPath), targetID)
 }
 
 func readDepManifest(entryDir string) (depManifest, error) {
@@ -538,7 +574,77 @@ func readDepManifest(entryDir string) (depManifest, error) {
 	return m, nil
 }
 
-func findLatestDepDir(targetCacheDir string, excludeHash string) (string, depManifest, bool) {
+func depCommandCompatible(manifestCmd string, specCmd string) bool {
+	a := strings.TrimSpace(manifestCmd)
+	b := strings.TrimSpace(specCmd)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	for _, mgr := range builtinDepManagers {
+		trustedCmd := builtinDepCommand(mgr, true)
+		untrustedCmd := builtinDepCommand(mgr, false)
+		aMatches := a == trustedCmd || a == untrustedCmd
+		bMatches := b == trustedCmd || b == untrustedCmd
+		if aMatches && bMatches {
+			return true
+		}
+	}
+	return false
+}
+
+func depManifestCompatibleWithSpec(manifest depManifest, spec depTargetSpec) bool {
+	if len(manifest.Paths) == 0 {
+		return false
+	}
+	if cleanTargetRelDir(manifest.Dir) != cleanTargetRelDir(spec.Dir) {
+		return false
+	}
+	if cleanTargetRelDir(manifest.Lockfile) != cleanTargetRelDir(spec.Lockfile) {
+		return false
+	}
+	if !depCommandCompatible(manifest.Command, spec.Command) {
+		return false
+	}
+	specExcludes := normalizeDepHashList(spec.ExcludeSubdirs)
+	if !slices.Equal(normalizeDepHashList(manifest.ExcludeSubdirs), specExcludes) {
+		return false
+	}
+
+	allowedExplicit := normalizeDepHashList(spec.Paths)
+	for _, raw := range manifest.Paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+			return false
+		}
+		cleaned := path.Clean(filepath.ToSlash(trimmed))
+		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+			return false
+		}
+		if hasGitPathSegment(cleaned) {
+			return false
+		}
+		if len(allowedExplicit) > 0 {
+			if !slices.Contains(allowedExplicit, cleaned) {
+				return false
+			}
+			continue
+		}
+		if path.Base(cleaned) != "node_modules" {
+			return false
+		}
+		for _, excl := range specExcludes {
+			if cleaned == excl || strings.HasPrefix(cleaned, excl+"/") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func findLatestDepDir(targetCacheDir string, excludeHash string, spec depTargetSpec) (string, depManifest, bool) {
 	entries, err := os.ReadDir(targetCacheDir)
 	if err != nil {
 		return "", depManifest{}, false
@@ -556,7 +662,7 @@ func findLatestDepDir(targetCacheDir string, excludeHash string) (string, depMan
 		}
 		dir := filepath.Join(targetCacheDir, name)
 		m, mErr := readDepManifest(dir)
-		if mErr != nil || len(m.Paths) == 0 {
+		if mErr != nil || !depManifestCompatibleWithSpec(m, spec) {
 			continue
 		}
 		info, iErr := entry.Info()
@@ -578,6 +684,19 @@ func findLatestDepDir(targetCacheDir string, excludeHash string) (string, depMan
 // rootDir (supporting pnpm/npm monorepos without recursing inside any
 // node_modules directory or inside subdirectories owned by separate targets).
 func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string, error) {
+	canonicalRoot, err := validateRealDirRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	rootFS, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open root %s: %w", canonicalRoot, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+	return discoverNodeModulesPathsInRoot(rootFS, excludeSubdirs)
+}
+
+func discoverNodeModulesPathsInRoot(rootFS *os.Root, excludeSubdirs []string) ([]string, error) {
 	excluded := make(map[string]struct{}, len(excludeSubdirs))
 	for _, raw := range excludeSubdirs {
 		cleaned := cleanTargetRelDir(raw)
@@ -587,13 +706,9 @@ func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string
 	}
 
 	var paths []string
-	var walk func(rel string) error
-	walk = func(rel string) error {
-		abs := rootDir
-		if rel != "" {
-			abs = filepath.Join(rootDir, filepath.FromSlash(rel))
-		}
-		entries, err := os.ReadDir(abs)
+	var walk func(curRoot *os.Root, rel string) error
+	walk = func(curRoot *os.Root, rel string) error {
+		entries, err := readDirInRoot(curRoot)
 		if err != nil {
 			return err
 		}
@@ -602,7 +717,11 @@ func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string
 			if name == ".git" || name == ".venv" || name == "target" || name == "dist" || name == "build" {
 				continue
 			}
-			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			if err := validateRootEntryName(name); err != nil {
+				continue
+			}
+			info, lstatErr := curRoot.Lstat(name)
+			if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 				continue
 			}
 			childRel := name
@@ -616,17 +735,38 @@ func discoverNodeModulesPaths(rootDir string, excludeSubdirs []string) ([]string
 				paths = append(paths, childRel)
 				continue
 			}
-			if err := walk(childRel); err != nil {
-				return err
+			childRoot, openErr := openRealSubdirRoot(curRoot, name, "node_modules discovery directory")
+			if openErr != nil {
+				return openErr
+			}
+			walkErr := walk(childRoot, childRel)
+			_ = childRoot.Close()
+			if walkErr != nil {
+				return walkErr
 			}
 		}
 		return nil
 	}
-	if err := walk(""); err != nil {
+	if err := walk(rootFS, ""); err != nil {
 		return nil, err
 	}
 	sort.Strings(paths)
 	return paths, nil
+}
+
+func normalizeDepTreeRelPath(rel string) (string, error) {
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", fmt.Errorf("invalid dep path %q", rel)
+	}
+	cleaned := path.Clean(filepath.ToSlash(trimmed))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("invalid dep path %q", rel)
+	}
+	if hasGitPathSegment(cleaned) {
+		return "", fmt.Errorf("dep path %q must not reference .git", rel)
+	}
+	return cleaned, nil
 }
 
 func applyDepCacheToWorktree(entryDir string, manifest depManifest, targetRoot string) error {
@@ -640,33 +780,93 @@ func applyDepCacheToWorktree(entryDir string, manifest depManifest, targetRoot s
 	}
 	defer func() { _ = dstRootFS.Close() }()
 
-	treeRoot := filepath.Join(entryDir, "tree")
+	treeRootDir := filepath.Join(entryDir, "tree")
+	treeRootFS, err := openRealDirRoot(treeRootDir, "dep cache tree")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open dep cache tree %s: %w", treeRootDir, err)
+	}
+	defer func() { _ = treeRootFS.Close() }()
+
 	for _, rel := range manifest.Paths {
-		cleaned := filepath.Clean(filepath.FromSlash(rel))
-		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		relSlash, normErr := normalizeDepTreeRelPath(rel)
+		if normErr != nil {
+			if hasGitPathSegment(rel) {
+				return fmt.Errorf("refuse dep target path %s: %w", rel, normErr)
+			}
 			continue
 		}
-		src, srcErr := validateSubpathNoSymlinks(treeRoot, cleaned, true)
+		srcSubRoot, srcErr := openRealSubpathRoot(treeRootFS, relSlash, "cached dep path")
 		if errors.Is(srcErr, os.ErrNotExist) {
 			continue
 		}
 		if srcErr != nil {
 			return fmt.Errorf("invalid cached dep path %s: %w", rel, srcErr)
 		}
-		dst, dstErr := validateSubpathNoSymlinks(canonicalTargetRoot, cleaned, false)
-		if dstErr != nil {
-			return fmt.Errorf("refuse dep target path %s: %w", rel, dstErr)
+		applyErr := applySingleDepPathBetweenRoots(srcSubRoot, dstRootFS, relSlash)
+		_ = srcSubRoot.Close()
+		if applyErr != nil {
+			return fmt.Errorf("apply cached dep path %s: %w", rel, applyErr)
 		}
-		if err := dstRootFS.RemoveAll(cleaned); err != nil {
-			return fmt.Errorf("clear existing %s: %w", dst, err)
+	}
+	return nil
+}
+
+func applySingleDepPathBetweenRoots(srcSubRoot *os.Root, dstRootFS *os.Root, relSlash string) error {
+	srcInfo, err := srcSubRoot.Lstat(".")
+	if err != nil {
+		return err
+	}
+	origMode := srcInfo.Mode().Perm()
+	if origMode == 0 {
+		origMode = 0o750
+	}
+	workMode := origMode | 0o700
+
+	parentRel := path.Dir(relSlash)
+	leafName := path.Base(relSlash)
+	if err := validateRootEntryName(leafName); err != nil {
+		return err
+	}
+
+	dstParentRoot := dstRootFS
+	if parentRel != "." {
+		sub, err := ensureDirInRootMode(dstRootFS, parentRel, 0o750)
+		if err != nil {
+			return fmt.Errorf("prepare parent for %s: %w", relSlash, err)
 		}
-		if parentRel := filepath.Dir(cleaned); parentRel != "." {
-			if mkErr := dstRootFS.MkdirAll(parentRel, 0o750); mkErr != nil {
-				return fmt.Errorf("create parent for %s: %w", dst, mkErr)
-			}
+		defer func() { _ = sub.Close() }()
+		dstParentRoot = sub
+	}
+
+	if existing, lstatErr := dstParentRoot.Lstat(leafName); lstatErr == nil {
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("destination %q traverses symlink component %q", relSlash, leafName)
 		}
-		if err := cloneTreeCoW(src, dst); err != nil {
-			return fmt.Errorf("clone cached dep path %s: %w", rel, err)
+		if rmErr := removeDirInRootForceWritable(dstParentRoot, leafName); rmErr != nil {
+			return fmt.Errorf("clear existing %q: %w", relSlash, rmErr)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
+	}
+
+	if err := dstParentRoot.Mkdir(leafName, workMode); err != nil {
+		return fmt.Errorf("create %q: %w", relSlash, err)
+	}
+	dstLeafRoot, err := openRealSubdirRoot(dstParentRoot, leafName, "dep target directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstLeafRoot.Close() }()
+
+	if err := cloneTreeBetweenRoots(srcSubRoot, dstLeafRoot, relSlash); err != nil {
+		return err
+	}
+	if origMode != workMode {
+		if err := dstLeafRoot.Chmod(".", origMode); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -677,9 +877,15 @@ func captureDepCacheFromWorktree(targetCacheDir string, spec depTargetSpec, cach
 	if err != nil {
 		return fmt.Errorf("validate dep target root %s: %w", targetRoot, err)
 	}
+	srcRootFS, err := os.OpenRoot(canonicalTargetRoot)
+	if err != nil {
+		return fmt.Errorf("open dep target root %s: %w", canonicalTargetRoot, err)
+	}
+	defer func() { _ = srcRootFS.Close() }()
+
 	relPaths := spec.Paths
 	if len(relPaths) == 0 {
-		discovered, err := discoverNodeModulesPaths(canonicalTargetRoot, spec.ExcludeSubdirs)
+		discovered, err := discoverNodeModulesPathsInRoot(srcRootFS, spec.ExcludeSubdirs)
 		if err != nil {
 			return fmt.Errorf("discover node_modules in %s: %w", targetRoot, err)
 		}
@@ -703,38 +909,52 @@ func captureDepCacheFromWorktree(targetCacheDir string, spec depTargetSpec, cach
 		}
 	}()
 
-	treeRoot := filepath.Join(tmpDir, "tree")
+	treeRootDir := filepath.Join(tmpDir, "tree")
+	if err := os.MkdirAll(treeRootDir, 0o700); err != nil {
+		return fmt.Errorf("create dep cache tree dir: %w", err)
+	}
+	dstTreeRootFS, err := openRealDirRoot(treeRootDir, "dep cache staging tree")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstTreeRootFS.Close() }()
+
 	var captured []string
 	for _, rel := range relPaths {
-		cleaned := filepath.Clean(filepath.FromSlash(rel))
-		if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		relSlash, normErr := normalizeDepTreeRelPath(rel)
+		if normErr != nil {
+			if hasGitPathSegment(rel) {
+				return fmt.Errorf("refuse dep capture path %s: %w", rel, normErr)
+			}
 			continue
 		}
-		src, srcErr := validateSubpathNoSymlinks(canonicalTargetRoot, cleaned, true)
+		srcSubRoot, srcErr := openRealSubpathRoot(srcRootFS, relSlash, "dep capture path")
 		if errors.Is(srcErr, os.ErrNotExist) {
 			continue
 		}
 		if srcErr != nil {
 			return fmt.Errorf("refuse dep capture path %s: %w", rel, srcErr)
 		}
-		dst := filepath.Join(treeRoot, cleaned)
-		if err := cloneTreeCoW(src, dst); err != nil {
-			return fmt.Errorf("snapshot dep path %s: %w", rel, err)
+		snapErr := applySingleDepPathBetweenRoots(srcSubRoot, dstTreeRootFS, relSlash)
+		_ = srcSubRoot.Close()
+		if snapErr != nil {
+			return fmt.Errorf("snapshot dep path %s: %w", rel, snapErr)
 		}
-		captured = append(captured, filepath.ToSlash(cleaned))
+		captured = append(captured, relSlash)
 	}
 	if len(captured) == 0 {
 		return nil
 	}
 
 	manifest := depManifest{
-		TargetID:  spec.ID,
-		Dir:       spec.Dir,
-		Lockfile:  spec.Lockfile,
-		Command:   spec.Command,
-		Hash:      cacheHash,
-		Paths:     captured,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		TargetID:       spec.ID,
+		Dir:            spec.Dir,
+		Lockfile:       spec.Lockfile,
+		Command:        spec.Command,
+		Hash:           cacheHash,
+		Paths:          captured,
+		ExcludeSubdirs: normalizeDepHashList(spec.ExcludeSubdirs),
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	manifestData, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -811,23 +1031,20 @@ func pruneTargetDepCache(targetCacheDir string, olderThan time.Duration, allDeps
 	return pruned
 }
 
-// pruneAllDeps walks <stateRoot>/deps/<platform>/<repo-key>/<target-id>/ and
-// prunes expired entries and abandoned temp directories.
+// pruneAllDeps walks both tiered (<stateRoot>/deps/<tier>/<platform>/<repo-key>/<target-id>/)
+// and legacy (<stateRoot>/deps/<platform>/<repo-key>/<target-id>/) layouts,
+// pruning expired entries and abandoned temp directories.
 func pruneAllDeps(stateRoot string, olderThan time.Duration, allDeps bool, dryRun bool) []string {
 	depsRoot := filepath.Join(stateRoot, "deps")
-	arches, err := os.ReadDir(depsRoot)
+	topEntries, err := os.ReadDir(depsRoot)
 	if err != nil {
 		return nil
 	}
 	var pruned []string
-	for _, archEntry := range arches {
-		if !archEntry.IsDir() {
-			continue
-		}
-		archDir := filepath.Join(depsRoot, archEntry.Name())
+	pruneArchDir := func(archDir string) {
 		repos, rErr := os.ReadDir(archDir)
 		if rErr != nil {
-			continue
+			return
 		}
 		for _, repoEntry := range repos {
 			if !repoEntry.IsDir() {
@@ -850,6 +1067,26 @@ func pruneAllDeps(stateRoot string, olderThan time.Duration, allDeps bool, dryRu
 				}
 			}
 		}
+	}
+	for _, topEntry := range topEntries {
+		if !topEntry.IsDir() {
+			continue
+		}
+		topDir := filepath.Join(depsRoot, topEntry.Name())
+		if isKnownDepCacheTier(topEntry.Name()) {
+			arches, aErr := os.ReadDir(topDir)
+			if aErr != nil {
+				continue
+			}
+			for _, archEntry := range arches {
+				if !archEntry.IsDir() {
+					continue
+				}
+				pruneArchDir(filepath.Join(topDir, archEntry.Name()))
+			}
+			continue
+		}
+		pruneArchDir(topDir)
 	}
 	sort.Strings(pruned)
 	return pruned
@@ -932,10 +1169,16 @@ func (a *App) prepareHostDepsForAttachedReposWithRecreate(
 		}
 	}()
 
+	profile, err := resolveProfile(cfg, session.Profile)
+	if err != nil {
+		return nil, err
+	}
+	readOnlyWorkspace := profile.ReadOnlyWorkspace
+
 	linuxPlatform := currentTargetLinuxPlatform()
 	var pending []pendingDepTarget
 	for _, repo := range repos {
-		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(repo.SourcePath)
+		repoProjectCfg, rawBytes, _, err := loadAttachedRepoProjectConfigWithRaw(ctx, repo)
 		if err != nil {
 			return nil, err
 		}
@@ -949,25 +1192,38 @@ func (a *App) prepareHostDepsForAttachedReposWithRecreate(
 			}
 			activeStore = openedStore
 		}
-		if projectConfigHasCustomDepCommands(repoProjectCfg) {
+		if projectConfigHasCustomDepOverrides(repoProjectCfg) {
 			if err := requireTrustedProjectConfig(ctx, activeStore, cfg, repo.SourcePath, rawBytes); err != nil {
 				return nil, wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
+		}
+		hasUntrustedWorkTOML := false
+		if len(rawBytes) > 0 {
+			cfgTrusted, trustErr := isProjectConfigTrusted(ctx, activeStore, cfg, repo.SourcePath, rawBytes)
+			if trustErr != nil {
+				return nil, trustErr
+			}
+			hasUntrustedWorkTOML = !cfgTrusted
 		}
 		repoTrusted, err := isRepoTrustedForDeps(ctx, activeStore, cfg, repo.SourcePath, rawBytes)
 		if err != nil {
 			return nil, err
 		}
+		tier := depsCacheTier(profile, hasUntrustedWorkTOML)
 		specs, err := resolveRepoDepTargetsForTrust(repo.WorktreePath, repoProjectCfg, repoTrusted)
 		if err != nil {
 			return nil, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err)
 		}
 		for _, spec := range specs {
-			item, hit, err := a.prepareHostDepTarget(stateRoot, linuxPlatform, imageKey, session, repo, spec)
+			item, hit, err := a.prepareHostDepTarget(stateRoot, tier, linuxPlatform, imageKey, session, repo, spec)
 			if err != nil {
 				return nil, err
 			}
 			if !hit {
+				if readOnlyWorkspace {
+					a.verbosef("skipping container dep build for %s/%s (read_only_workspace profile)", repo.Name, spec.ID)
+					continue
+				}
 				item.cfg = cfg
 				item.stateRoot = stateRoot
 				pending = append(pending, item)
@@ -979,6 +1235,7 @@ func (a *App) prepareHostDepsForAttachedReposWithRecreate(
 
 func (a *App) prepareHostDepTarget(
 	stateRoot string,
+	tier string,
 	linuxPlatform string,
 	imageKey string,
 	session sessionRecord,
@@ -987,6 +1244,9 @@ func (a *App) prepareHostDepTarget(
 ) (pendingDepTarget, bool, error) {
 	targetRoot := depTargetRootDir(repo.WorktreePath, spec.Dir)
 	if spec.Dir != "" && spec.Dir != "." {
+		if hasGitPathSegment(spec.Dir) {
+			return pendingDepTarget{}, false, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("validate dep target dir %s for %s: path must not reference .git", spec.Dir, repo.Name), nil)
+		}
 		validatedTargetRoot, targetErr := validateSubpathNoSymlinks(repo.WorktreePath, spec.Dir, true)
 		if targetErr != nil {
 			return pendingDepTarget{}, false, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("validate dep target dir %s for %s: %v", spec.Dir, repo.Name, targetErr), targetErr)
@@ -999,7 +1259,7 @@ func (a *App) prepareHostDepTarget(
 		return pendingDepTarget{}, false, fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, err)
 	}
 
-	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
+	targetCacheDir := depsTargetCacheDir(stateRoot, tier, linuxPlatform, repo.SourcePath, spec.ID)
 	unlock, err := acquireFileLock(filepath.Join(targetCacheDir, ".deps.lock"))
 	if err != nil {
 		return pendingDepTarget{}, false, err
@@ -1007,7 +1267,7 @@ func (a *App) prepareHostDepTarget(
 	defer unlock()
 
 	exactDir := filepath.Join(targetCacheDir, cacheHash)
-	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+	if manifest, mErr := readDepManifest(exactDir); mErr == nil && depManifestCompatibleWithSpec(manifest, spec) {
 		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", repo.Name, spec.ID, cacheHash)
 		if applyErr := applyDepCacheToWorktree(exactDir, manifest, targetRoot); applyErr != nil {
 			return pendingDepTarget{}, false, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("apply cached deps %s for %s: %v", spec.ID, repo.Name, applyErr), applyErr)
@@ -1038,7 +1298,7 @@ func (a *App) completeContainerDepsForSession(
 	session sessionRecord,
 	pending []pendingDepTarget,
 ) error {
-	return a.completeContainerDepsForSessionWithStore(ctx, nil, nil, rt, session, pending)
+	return a.completeContainerDepsForSessionWithStore(ctx, nil, nil, rt, session, pending, true)
 }
 
 func (a *App) completeContainerDepsForSessionWithStore(
@@ -1048,8 +1308,16 @@ func (a *App) completeContainerDepsForSessionWithStore(
 	rt containerRuntime,
 	session sessionRecord,
 	pending []pendingDepTarget,
+	allowCapture bool,
 ) error {
 	if len(pending) == 0 || rt == nil {
+		return nil
+	}
+	profileCfg := cfg
+	if profileCfg == nil {
+		profileCfg = pending[0].cfg
+	}
+	if prof, profErr := resolveProfile(profileCfg, session.Profile); profErr == nil && prof.ReadOnlyWorkspace {
 		return nil
 	}
 	if state, stateErr := rt.InspectState(ctx, session.ContainerName); stateErr != nil || state != containerStateRunning {
@@ -1071,11 +1339,11 @@ func (a *App) completeContainerDepsForSessionWithStore(
 		if effectiveCfg == nil {
 			effectiveCfg = item.cfg
 		}
-		repoProjectCfg, rawBytes, _, err := loadProjectConfigWithRaw(item.repo.SourcePath)
+		repoProjectCfg, rawBytes, _, err := loadAttachedRepoProjectConfigWithRaw(ctx, item.repo)
 		if err != nil {
 			return err
 		}
-		if projectConfigHasCustomDepCommands(repoProjectCfg) {
+		if projectConfigHasCustomDepOverrides(repoProjectCfg) {
 			activeStore := store
 			if activeStore == nil {
 				if openedStore == nil {
@@ -1099,7 +1367,7 @@ func (a *App) completeContainerDepsForSessionWithStore(
 				return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
 			}
 		}
-		if err := a.completeSingleContainerDepTarget(ctx, effectiveCfg, rt, session, item); err != nil {
+		if err := a.completeSingleContainerDepTarget(ctx, effectiveCfg, rt, session, item, allowCapture); err != nil {
 			return err
 		}
 	}
@@ -1112,6 +1380,7 @@ func (a *App) completeSingleContainerDepTarget(
 	rt containerRuntime,
 	session sessionRecord,
 	item pendingDepTarget,
+	allowCapture bool,
 ) error {
 	unlock, err := acquireFileLock(filepath.Join(item.targetCacheDir, ".deps.lock"))
 	if err != nil {
@@ -1122,7 +1391,7 @@ func (a *App) completeSingleContainerDepTarget(
 	// Re-check exact hit under lock in case a concurrent session populated the
 	// cache while this container was starting.
 	exactDir := filepath.Join(item.targetCacheDir, item.cacheHash)
-	if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+	if manifest, mErr := readDepManifest(exactDir); mErr == nil && depManifestCompatibleWithSpec(manifest, item.spec) {
 		a.verbosef("deps hit for %s/%s (%s); CoW-cloning into worktree", item.repo.Name, item.spec.ID, item.cacheHash)
 		if applyErr := applyDepCacheToWorktree(exactDir, manifest, item.targetRoot); applyErr != nil {
 			return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("apply cached deps %s for %s: %v", item.spec.ID, item.repo.Name, applyErr), applyErr)
@@ -1132,10 +1401,10 @@ func (a *App) completeSingleContainerDepTarget(
 		return nil
 	}
 
-	// Near-hit: CoW-clone latest existing cache first so incremental installers
+	// Near-hit: CoW-clone latest compatible cache first so incremental installers
 	// (pnpm, uv) only apply the delta. Skip for `npm ci`, which wipes node_modules first.
 	if !isNpmCleanInstallCommand(item.spec.Command) {
-		if prevDir, prevManifest, hasPrev := findLatestDepDir(item.targetCacheDir, item.cacheHash); hasPrev {
+		if prevDir, prevManifest, hasPrev := findLatestDepDir(item.targetCacheDir, item.cacheHash, item.spec); hasPrev {
 			a.verbosef("deps near-hit for %s/%s (%s -> %s); CoW-cloning base before delta install", item.repo.Name, item.spec.ID, prevManifest.Hash, item.cacheHash)
 			if err := applyDepCacheToWorktree(prevDir, prevManifest, item.targetRoot); err != nil {
 				a.verbosef("near-hit clone warning for %s/%s: %v", item.repo.Name, item.spec.ID, err)
@@ -1164,6 +1433,10 @@ func (a *App) completeSingleContainerDepTarget(
 		return nil
 	}
 
+	if !allowCapture {
+		return nil
+	}
+
 	if item.spec.Dir != "" && item.spec.Dir != "." {
 		validatedTargetRoot, targetErr := validateSubpathNoSymlinks(item.repo.WorktreePath, item.spec.Dir, true)
 		if targetErr != nil {
@@ -1179,11 +1452,12 @@ func (a *App) completeSingleContainerDepTarget(
 }
 
 const (
-	depPlanStatusHit         = "hit"
-	depPlanStatusNearHit     = "near_hit"
-	depPlanStatusColdMiss    = "cold_miss"
-	depPlanStatusDisabled    = "disabled"
-	depPlanStatusUnsupported = "unsupported"
+	depPlanStatusHit               = "hit"
+	depPlanStatusNearHit           = "near_hit"
+	depPlanStatusColdMiss          = "cold_miss"
+	depPlanStatusDisabled          = "disabled"
+	depPlanStatusUnsupported       = "unsupported"
+	depPlanStatusReadOnlyWorkspace = "readonly_workspace"
 )
 
 type depPlanItem struct {
@@ -1195,6 +1469,8 @@ type depPlanItem struct {
 type plannedDepRepo struct {
 	Name             string
 	SourcePath       string
+	WorktreePath     string
+	BaseCommit       string
 	ContainerWorkdir string
 	BaseRef          string
 }
@@ -1229,6 +1505,7 @@ func planDepsForRepos(
 	cfg *Config,
 	store *stateStore,
 	stateRoot string,
+	profile resolvedProfile,
 	imageKey string,
 	repos []plannedDepRepo,
 	noDeps bool,
@@ -1246,9 +1523,26 @@ func planDepsForRepos(
 
 	for _, repo := range repos {
 		var src depFileSource = fsDepFileSource{root: repo.SourcePath}
+		targetRootPath := repo.SourcePath
 		var repoProjectCfg ProjectConfig
 		var rawBytes []byte
-		if baseRef := strings.TrimSpace(repo.BaseRef); baseRef != "" {
+		switch {
+		case strings.TrimSpace(repo.WorktreePath) != "":
+			targetRootPath = repo.WorktreePath
+			src = fsDepFileSource{root: repo.WorktreePath}
+			loadedCfg, loadedRaw, _, err := loadAttachedRepoProjectConfigWithRaw(ctx, attachedRepo{
+				Name:         repo.Name,
+				SourcePath:   repo.SourcePath,
+				WorktreePath: repo.WorktreePath,
+				BaseCommit:   repo.BaseCommit,
+			})
+			if err != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+			}
+			repoProjectCfg = loadedCfg
+			rawBytes = loadedRaw
+		case strings.TrimSpace(repo.BaseRef) != "":
+			baseRef := strings.TrimSpace(repo.BaseRef)
 			commit, refErr := gitResolveCommit(ctx, repo.SourcePath, baseRef)
 			if refErr != nil {
 				return nil, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, refErr)
@@ -1265,7 +1559,7 @@ func planDepsForRepos(
 				repoProjectCfg = parsedCfg
 				rawBytes = rawTOML
 			}
-		} else {
+		default:
 			loadedCfg, loadedRaw, _, err := loadProjectConfigWithRaw(repo.SourcePath)
 			if err != nil {
 				return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
@@ -1273,16 +1567,25 @@ func planDepsForRepos(
 			repoProjectCfg = loadedCfg
 			rawBytes = loadedRaw
 		}
+		hasUntrustedWorkTOML := false
+		if len(rawBytes) > 0 {
+			cfgTrusted, trustErr := isProjectConfigTrusted(ctx, store, cfg, repo.SourcePath, rawBytes)
+			if trustErr != nil {
+				return nil, trustErr
+			}
+			hasUntrustedWorkTOML = !cfgTrusted
+		}
 		repoTrusted, err := isRepoTrustedForDeps(ctx, store, cfg, repo.SourcePath, rawBytes)
 		if err != nil {
 			return nil, err
 		}
+		tier := depsCacheTier(profile, hasUntrustedWorkTOML)
 		repoDisabled := globalDisabled || (repoProjectCfg.Deps.Enabled != nil && !*repoProjectCfg.Deps.Enabled)
 		inspectCfg := repoProjectCfg
 		if repoDisabled {
 			inspectCfg.Deps.Enabled = nil
 		}
-		specs, err := resolveRepoDepTargetsFromSourceForTrust(repo.SourcePath, src, inspectCfg, repoTrusted)
+		specs, err := resolveRepoDepTargetsFromSourceForTrust(targetRootPath, src, inspectCfg, repoTrusted)
 		if err != nil {
 			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, fmt.Errorf("resolve dependency targets for %s: %w", repo.Name, err))
 		}
@@ -1302,12 +1605,14 @@ func planDepsForRepos(
 				if hashErr != nil {
 					return nil, fmt.Errorf("hash dep target %s (%s) for %s: %w", spec.ID, spec.Lockfile, repo.Name, hashErr)
 				}
-				targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, repo.SourcePath, spec.ID)
+				targetCacheDir := depsTargetCacheDir(stateRoot, tier, linuxPlatform, repo.SourcePath, spec.ID)
 				exactDir := filepath.Join(targetCacheDir, cacheHash)
-				if manifest, mErr := readDepManifest(exactDir); mErr == nil && len(manifest.Paths) > 0 {
+				if manifest, mErr := readDepManifest(exactDir); mErr == nil && depManifestCompatibleWithSpec(manifest, spec) {
 					status = depPlanStatusHit
+				} else if profile.ReadOnlyWorkspace {
+					status = depPlanStatusReadOnlyWorkspace
 				} else if !isNpmCleanInstallCommand(spec.Command) {
-					if _, _, hasPrev := findLatestDepDir(targetCacheDir, cacheHash); hasPrev {
+					if _, _, hasPrev := findLatestDepDir(targetCacheDir, cacheHash, spec); hasPrev {
 						status = depPlanStatusNearHit
 					}
 				}
@@ -1333,7 +1638,7 @@ func (a *App) cacheDepsForAttachedRepos(
 	repos []attachedRepo,
 	noDeps bool,
 ) error {
-	return a.cacheDepsForAttachedReposWithStore(ctx, cfg, nil, rt, session, repos, noDeps)
+	return a.cacheDepsForAttachedReposWithStore(ctx, cfg, nil, rt, session, repos, noDeps, true)
 }
 
 func (a *App) cacheDepsForAttachedReposWithStore(
@@ -1344,10 +1649,11 @@ func (a *App) cacheDepsForAttachedReposWithStore(
 	session sessionRecord,
 	repos []attachedRepo,
 	noDeps bool,
+	allowCapture bool,
 ) error {
 	pending, err := a.prepareHostDepsForAttachedReposWithStore(ctx, cfg, store, rt, session, repos, noDeps)
 	if err != nil {
 		return err
 	}
-	return a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, session, pending)
+	return a.completeContainerDepsForSessionWithStore(ctx, cfg, store, rt, session, pending, allowCapture)
 }
