@@ -154,9 +154,6 @@ func TestSessionManifestSchemaPermissionsAndRefreshLifecycle(t *testing.T) {
 	if m.AttachedRepos[1].Name != "delta" || m.AttachedRepos[1].ContainerPath != path.Join(created.ContainerPath, "delta") || m.AttachedRepos[1].BaseCommit == "" {
 		t.Fatalf("attached_repos[1] = %+v", m.AttachedRepos[1])
 	}
-	if m.ControlAttachHelper != containerControlAttachHelperPath {
-		t.Fatalf("control_attach_helper = %q, want %q", m.ControlAttachHelper, containerControlAttachHelperPath)
-	}
 	wantAvail := []string{"beta", "gamma", "zeta"}
 	if !slices.Equal(m.AvailableRepos, wantAvail) {
 		t.Fatalf("available_repos = %v, want %v", m.AvailableRepos, wantAvail)
@@ -201,7 +198,7 @@ func TestSessionManifestSchemaPermissionsAndRefreshLifecycle(t *testing.T) {
 	for _, entry := range entries {
 		gotNames = append(gotNames, entry.Name())
 	}
-	wantNames := []string{sessionManifestFileName, controlAttachHelperFileName}
+	wantNames := []string{sessionManifestFileName}
 	if !slices.Equal(gotNames, wantNames) {
 		t.Fatalf("unexpected files in manifest dir: got %v, want %v", gotNames, wantNames)
 	}
@@ -284,9 +281,6 @@ func TestSessionManifestSingleRepoWorktreeMode(t *testing.T) {
 	m := readManifestFromFile(t, manifestPath)
 	if m.WorkspaceMode != workspaceModeWorktree {
 		t.Fatalf("workspace_mode = %q, want %q", m.WorkspaceMode, workspaceModeWorktree)
-	}
-	if m.ControlAttachHelper != "" {
-		t.Fatalf("single-repo control_attach_helper = %q, want empty", m.ControlAttachHelper)
 	}
 	if m.BaseCommit == "" {
 		t.Fatal("expected base_commit in single-repo manifest")
@@ -504,11 +498,11 @@ on_attach = ["echo attach-b"]
 		{workdir: wsContainerPath, cmd: []string{"/bin/bash", "-lc", "echo ws-on-start"}},
 		{workdir: wsContainerPath, cmd: []string{"true"}},
 	})
-	if len(rt.startedSpecs) != 2 {
-		t.Fatalf("startedSpecs = %d, want 2 after recreate", len(rt.startedSpecs))
+	if len(rt.startedSpecs) != 3 {
+		t.Fatalf("startedSpecs = %d, want 3 after stop+resume+recreate", len(rt.startedSpecs))
 	}
-	if m, ok := findMountByTarget(rt.startedSpecs[1].Mounts, containerManifestMountDir); !ok || !m.ReadOnly {
-		t.Fatalf("expected read-only %s mount on recreated container: %+v", containerManifestMountDir, rt.startedSpecs[1].Mounts)
+	if m, ok := findMountByTarget(rt.startedSpecs[2].Mounts, containerManifestMountDir); !ok || !m.ReadOnly {
+		t.Fatalf("expected read-only %s mount on recreated container: %+v", containerManifestMountDir, rt.startedSpecs[2].Mounts)
 	}
 }
 

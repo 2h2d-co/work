@@ -3,10 +3,7 @@ package work
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -24,43 +21,27 @@ type fetchRepoResult struct {
 }
 
 type fetchSessionOutput struct {
-	SessionID     string            `json:"session_id"`
-	SessionName   string            `json:"session_name"`
-	Host          string            `json:"host"`
-	IsolationMode string            `json:"isolation_mode"`
-	Message       string            `json:"message,omitempty"`
-	Repos         []fetchRepoResult `json:"repos"`
+	SessionID   string            `json:"session_id"`
+	SessionName string            `json:"session_name"`
+	Host        string            `json:"host"`
+	Message     string            `json:"message,omitempty"`
+	Repos       []fetchRepoResult `json:"repos"`
 }
 
 func (a *App) newFetchCommand() *cobra.Command {
 	var repoFilter []string
 	var targetBranch string
-	var host string
+	var force bool
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:     "fetch SESSION",
-		Short:   "Fetch commits from a private session into host repository branches",
-		Long:    "Fetch commits from a private session's copy-on-write isolated repositories into host repository branches using host-side git fetch with fsck object verification and host hooks disabled.",
+		Short:   "Fetch commits from a session into host repository branches",
+		Long:    "Fetch commits from a session's isolated repositories into host repository branches by streaming a Git bundle out of an airgapped read-only container and verifying objects with fetch.fsckObjects=true on the host.",
 		Example: "  work fetch fix-auth\n  work fetch fix-auth --repo api --branch review/fix-auth\n  work fetch fix-auth --json",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionRef := args[0]
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"fetch", sessionRef}
-				for _, r := range parseRepoList(repoFilter) {
-					remoteArgs = append(remoteArgs, "--repo", r)
-				}
-				if strings.TrimSpace(targetBranch) != "" {
-					remoteArgs = append(remoteArgs, "--branch", strings.TrimSpace(targetBranch))
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
 
 			cfg, err := a.loadConfig()
 			if err != nil {
@@ -77,31 +58,26 @@ func (a *App) newFetchCommand() *cobra.Command {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			isolationMode := effectiveSessionIsolationMode(session)
-			if !isPrivateIsolationSession(session) {
-				msg := fmt.Sprintf("session %q uses %s isolation; its branches are already local in the host repository (nothing to fetch)", session.Name, isolationMode)
-				if jsonOutput {
-					return json.NewEncoder(a.out).Encode(fetchSessionOutput{
-						SessionID:     session.ID,
-						SessionName:   session.Name,
-						Host:          "local",
-						IsolationMode: isolationMode,
-						Message:       msg,
-						Repos:         []fetchRepoResult{},
-					})
-				}
-				_, _ = fmt.Fprintln(a.out, msg)
-				return nil
-			}
-
 			selected, err := selectReposForDiff(session.AttachedRepos, repoFilter)
 			if err != nil {
 				return err
 			}
 
+			rt, err := a.resolveSessionRuntime(cmd.Context(), cfg, session, "")
+			if err != nil {
+				return classifyRuntimeResolveError(err)
+			}
+			if err := rt.Available(cmd.Context()); err != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			}
+			image := strings.TrimSpace(session.Image)
+			if image == "" {
+				image = cfg.Container.BaseImage
+			}
+
 			results := make([]fetchRepoResult, 0, len(selected))
 			for _, repo := range selected {
-				res, fetchErr := fetchPrivateRepoInSession(cmd.Context(), session.RepoPath, repo, targetBranch)
+				res, fetchErr := fetchPrivateRepoViaBundle(cmd.Context(), rt, image, session, repo, targetBranch, force)
 				if fetchErr != nil {
 					return fetchErr
 				}
@@ -112,11 +88,10 @@ func (a *App) newFetchCommand() *cobra.Command {
 			})
 
 			out := fetchSessionOutput{
-				SessionID:     session.ID,
-				SessionName:   session.Name,
-				Host:          "local",
-				IsolationMode: isolationMode,
-				Repos:         results,
+				SessionID:   session.ID,
+				SessionName: session.Name,
+				Host:        "local",
+				Repos:       results,
 			}
 			if len(results) == 0 {
 				out.Message = fmt.Sprintf("no repositories attached to session %q", session.Name)
@@ -137,7 +112,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&repoFilter, "repo", nil, "limit fetch to specific attached repository name(s)")
 	cmd.Flags().StringVar(&targetBranch, "branch", "", "override destination branch name in the host repository (defaults to session branch)")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "force-update destination branch even if not a fast-forward")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
@@ -145,132 +120,13 @@ func (a *App) newFetchCommand() *cobra.Command {
 func validateFetchBranchName(ctx context.Context, repoDir string, branch string) error {
 	trimmed := strings.TrimSpace(branch)
 	if trimmed == "" {
-		return errors.New("branch name must not be empty")
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "branch name must not be empty", nil)
 	}
 	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
-		return fmt.Errorf("invalid branch name %q", branch)
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid branch name %q", branch), nil)
 	}
 	if _, err := runGit(ctx, repoDir, "check-ref-format", "--branch", trimmed); err != nil {
-		return fmt.Errorf("invalid branch name %q: %w", branch, err)
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid branch name %q: %v", branch, err), err)
 	}
 	return nil
-}
-
-func validatePinnedFetchBranchName(ctx context.Context, pinned pinnedSessionGit, branch string) error {
-	trimmed := strings.TrimSpace(branch)
-	if trimmed == "" {
-		return errors.New("branch name must not be empty")
-	}
-	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
-		return fmt.Errorf("invalid branch name %q", branch)
-	}
-	if _, err := pinned.run(ctx, "check-ref-format", "--branch", trimmed); err != nil {
-		return fmt.Errorf("invalid branch name %q: %w", branch, err)
-	}
-	return nil
-}
-
-func fetchPrivateRepo(ctx context.Context, repo attachedRepo, targetBranchOverride string) (fetchRepoResult, error) {
-	return fetchPrivateRepoInSession(ctx, "", repo, targetBranchOverride)
-}
-
-func fetchPrivateRepoInSession(ctx context.Context, sessionRoot string, repo attachedRepo, targetBranchOverride string) (fetchRepoResult, error) {
-	if strings.TrimSpace(repo.SourcePath) == "" {
-		return fetchRepoResult{}, fmt.Errorf("repository %q has no host source path recorded", repo.Name)
-	}
-	if _, err := os.Stat(repo.SourcePath); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("host repository %q missing at %s: %w", repo.Name, repo.SourcePath, err)
-	}
-	if strings.TrimSpace(repo.WorktreePath) == "" {
-		return fetchRepoResult{}, fmt.Errorf("repository %q has no session repository path recorded", repo.Name)
-	}
-	wtPath := repo.WorktreePath
-	if strings.TrimSpace(sessionRoot) != "" {
-		canonicalRoot, rel, relErr := resolveSessionWorktreeRel(sessionRoot, wtPath)
-		if relErr != nil {
-			return fetchRepoResult{}, fmt.Errorf("validate private repository %q path: %w", repo.Name, relErr)
-		}
-		if rel == "." {
-			wtPath = canonicalRoot
-		} else {
-			wtPath = filepath.Join(canonicalRoot, rel)
-		}
-	}
-	if _, err := os.Stat(wtPath); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("private repository %q missing at %s: %w", repo.Name, wtPath, err)
-	}
-	pinned, err := resolveValidatedWorktreeGit(ctx, isolationPrivate, wtPath, "")
-	if err != nil {
-		return fetchRepoResult{}, fmt.Errorf("validate private repository %q git boundary: %w", repo.Name, err)
-	}
-
-	pinnedBranch := strings.TrimSpace(repo.Branch)
-	targetBranch := strings.TrimSpace(targetBranchOverride)
-
-	var sourceBranch string
-	if pinnedBranch != "" && pinned.branchExists(ctx, pinnedBranch) {
-		sourceBranch = pinnedBranch
-		if targetBranch == "" {
-			targetBranch = pinnedBranch
-		}
-	} else {
-		if targetBranch == "" {
-			return fetchRepoResult{}, newCLIError(
-				ExitPolicyRefused,
-				ErrCodePolicyRefused,
-				fmt.Sprintf(
-					"refusing to fetch %s: recorded session branch %q does not exist in private repo; pass --branch to specify an explicit destination branch on the host",
-					repo.Name,
-					pinnedBranch,
-				),
-				nil,
-			)
-		}
-		if current, err := pinned.run(ctx, "branch", "--show-current"); err == nil && strings.TrimSpace(current) != "" {
-			sourceBranch = strings.TrimSpace(current)
-		}
-	}
-	if err := validatePinnedFetchBranchName(ctx, pinned, sourceBranch); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("resolve source branch for %s: %w", repo.Name, err)
-	}
-	if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("validate target branch for %s: %w", repo.Name, err)
-	}
-
-	var prevCommit string
-	if gitBranchExists(ctx, repo.SourcePath, targetBranch) {
-		if sha, err := gitResolveCommit(ctx, repo.SourcePath, "refs/heads/"+targetBranch); err == nil {
-			prevCommit = sha
-		}
-	}
-
-	refspec := "refs/heads/" + sourceBranch + ":refs/heads/" + targetBranch
-	args := []string{
-		"-c", "fetch.fsckObjects=true",
-		"fetch", "--no-tags",
-		"--upload-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.alternateRefsCommand= upload-pack",
-		pinned.WorkTree,
-		refspec,
-	}
-	if _, stderr, err := runGitCapture(ctx, repo.SourcePath, args...); err != nil {
-		if stderr != "" {
-			return fetchRepoResult{}, fmt.Errorf("fetch %s (%s): %w: %s", repo.Name, refspec, err, stderr)
-		}
-		return fetchRepoResult{}, fmt.Errorf("fetch %s (%s): %w", repo.Name, refspec, err)
-	}
-
-	newCommit, err := gitResolveCommit(ctx, repo.SourcePath, "refs/heads/"+targetBranch)
-	if err != nil {
-		return fetchRepoResult{}, fmt.Errorf("resolve fetched branch %s in %s: %w", targetBranch, repo.SourcePath, err)
-	}
-
-	return fetchRepoResult{
-		Name:           repo.Name,
-		SourcePath:     repo.SourcePath,
-		SourceBranch:   sourceBranch,
-		TargetBranch:   targetBranch,
-		PreviousCommit: prevCommit,
-		Commit:         newCommit,
-		Updated:        prevCommit != newCommit,
-	}, nil
 }

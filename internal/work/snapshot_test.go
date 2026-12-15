@@ -9,22 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 )
-
-func dirInode(t *testing.T, path string) uint64 {
-	t.Helper()
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat %s: %v", path, err)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("unexpected Stat_t type for %s", path)
-	}
-	return stat.Ino
-}
 
 func TestSnapshotCommandSurface(t *testing.T) {
 	cmd := newRootCommand("test", &bytes.Buffer{}, &bytes.Buffer{})
@@ -106,7 +92,6 @@ func TestSnapshotSingleRepoSaveRestoreListRm(t *testing.T) {
 	}
 
 	ws := sess.WorkspacePath
-	origIno := dirInode(t, ws)
 	savedHead, err := gitResolveCommit(ctx, ws, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +149,7 @@ func TestSnapshotSingleRepoSaveRestoreListRm(t *testing.T) {
 	if saved.WorkspaceMode != workspaceModeWorktree || len(saved.Repos) != 1 {
 		t.Fatalf("unexpected workspace/repos in snapshot: %+v", saved)
 	}
-	if saved.Repos[0].WorktreeRel != "." || saved.Repos[0].HeadSHA != savedHead || !saved.Repos[0].IndexSaved {
+	if saved.Repos[0].WorktreeRel != "." || saved.Repos[0].BaseCommit != savedHead {
 		t.Fatalf("unexpected repo snapshot record: %+v", saved.Repos[0])
 	}
 
@@ -190,7 +175,6 @@ func TestSnapshotSingleRepoSaveRestoreListRm(t *testing.T) {
 	for _, rel := range []string{
 		"manifest.json",
 		"tree",
-		filepath.Join("git-index", snapshotRepoIndexFileName(saved.Repos[0].Name, saved.Repos[0].WorktreeRel)),
 	} {
 		if _, statErr := os.Stat(filepath.Join(snapDir, rel)); statErr != nil {
 			t.Fatalf("expected snapshot artifact %s: %v", rel, statErr)
@@ -267,14 +251,14 @@ func TestSnapshotSingleRepoSaveRestoreListRm(t *testing.T) {
 		t.Fatalf("unexpected restore json: %+v", restored)
 	}
 
-	// Assert workspace root inode is completely unchanged (bind-mount preservation!).
-	if gotIno := dirInode(t, ws); gotIno != origIno {
-		t.Fatalf("workspace root inode changed: got %d, want %d", gotIno, origIno)
+	// Assert container was removed & restarted around atomic workspace swap.
+	if len(fakeDocker.removed) == 0 || fakeDocker.states[sess.ContainerName] != containerStateRunning {
+		t.Fatalf("expected running container to be removed and restarted during atomic restore, removed=%v state=%q", fakeDocker.removed, fakeDocker.states[sess.ContainerName])
 	}
-	// Assert .git worktree pointer file is still intact and a regular file.
+	// Assert standalone private .git directory is still intact.
 	gitInfo, err := os.Lstat(filepath.Join(ws, ".git"))
-	if err != nil || !gitInfo.Mode().IsRegular() {
-		t.Fatalf("expected .git worktree pointer file to remain intact, info=%v err=%v", gitInfo, err)
+	if err != nil || !gitInfo.IsDir() {
+		t.Fatalf("expected standalone private .git directory to remain intact, info=%v err=%v", gitInfo, err)
 	}
 
 	// Assert HEAD reverted to savedHead.
@@ -459,7 +443,6 @@ func TestSnapshotWholeWorkspaceMultiRepoRestore(t *testing.T) {
 
 	ctx := t.Context()
 	ws := sess.WorkspacePath
-	origRootIno := dirInode(t, ws)
 	apiDir := filepath.Join(ws, "api")
 	webDir := filepath.Join(ws, "web")
 	mobileDir := filepath.Join(ws, "apps", "mobile")
@@ -547,9 +530,9 @@ func TestSnapshotWholeWorkspaceMultiRepoRestore(t *testing.T) {
 		t.Fatalf("snapshot restore ws-snap failed: %v (stderr=%q)", err, errStr)
 	}
 
-	// Verify root inode unchanged.
-	if gotIno := dirInode(t, ws); gotIno != origRootIno {
-		t.Fatalf("workspace root inode changed: got %d, want %d", gotIno, origRootIno)
+	// Verify container was refreshed and workspace restored cleanly.
+	if fakeDocker.states[sess.ContainerName] != containerStateRunning {
+		t.Fatalf("expected container running after restore, got %q", fakeDocker.states[sess.ContainerName])
 	}
 
 	// Verify all 3 repos' HEADs reverted and .git files remain intact.
@@ -562,8 +545,8 @@ func TestSnapshotWholeWorkspaceMultiRepoRestore(t *testing.T) {
 		{dir: mobileDir, wantHead: mobileHeadBefore},
 	} {
 		gitInfo, statErr := os.Lstat(filepath.Join(tc.dir, ".git"))
-		if statErr != nil || !gitInfo.Mode().IsRegular() {
-			t.Fatalf("%s/.git should remain a regular worktree pointer file: info=%v err=%v", tc.dir, gitInfo, statErr)
+		if statErr != nil || !gitInfo.IsDir() {
+			t.Fatalf("%s/.git should remain a standalone private .git directory: info=%v err=%v", tc.dir, gitInfo, statErr)
 		}
 		gotHead, headErr := gitResolveCommit(ctx, tc.dir, "HEAD")
 		if headErr != nil {
@@ -770,88 +753,5 @@ ssh = "remote-box"
 				t.Fatalf("expected rewritten host=remote-box, got %+v", obj)
 			}
 		})
-	}
-}
-
-func TestSnapshotTreeWalkSkipsGitDirAndPreservesGitFileAndSyncKeepsAttachedGit(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "src")
-	if err := os.MkdirAll(filepath.Join(src, ".git", "objects"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(src, "child-wt"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "child-wt", ".git"), []byte("gitdir: /host/repo/.git/worktrees/child\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "child-wt", "app.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("app.txt", filepath.Join(src, "child-wt", "app-link")); err != nil {
-		t.Fatal(err)
-	}
-
-	// Exercise the fallback walk used on Linux / non-APFS filesystems.
-	dst := filepath.Join(t.TempDir(), "snap-tree")
-	if err := cloneSnapshotTreeWalk(src, dst, []string{".", "child-wt"}); err != nil {
-		t.Fatalf("cloneSnapshotTreeWalk failed: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(dst, ".git")); !os.IsNotExist(err) {
-		t.Fatalf("expected .git directory to be skipped in fallback walk, err=%v", err)
-	}
-	if info, err := os.Lstat(filepath.Join(dst, "child-wt", ".git")); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("expected regular .git worktree file to be preserved, info=%v err=%v", info, err)
-	}
-
-	// Verify syncTreeInPlace preserves a newly attached child repo's .git while removing plain untracked dirs.
-	live := filepath.Join(t.TempDir(), "live")
-	if err := os.MkdirAll(filepath.Join(live, "child-wt"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	liveGitPointer := "gitdir: /live/host/repo/.git/worktrees/child\n"
-	if err := os.WriteFile(filepath.Join(live, "child-wt", ".git"), []byte(liveGitPointer), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(live, "newly-attached"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(live, "newly-attached", ".git"), []byte("gitdir: /host/other\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(live, "newly-attached", "scratch.txt"), []byte("remove-me\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(live, "untracked-dir", "sub"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(live, "untracked-dir", "sub", "f.txt"), []byte("x\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	origIno := dirInode(t, live)
-	preserve := map[string]struct{}{
-		filepath.Join(live, "child-wt", ".git"): {},
-		filepath.Join(live, "newly-attached"):   {},
-	}
-	if err := syncTreeInPlacePreserving(dst, live, preserve); err != nil {
-		t.Fatalf("syncTreeInPlacePreserving failed: %v", err)
-	}
-	if gotIno := dirInode(t, live); gotIno != origIno {
-		t.Fatalf("live root inode changed: %d != %d", gotIno, origIno)
-	}
-	// Original live .git pointer must NOT be overwritten by snapshot's .git file.
-	gotGit, err := os.ReadFile(filepath.Clean(filepath.Join(live, "child-wt", ".git")))
-	if err != nil || string(gotGit) != liveGitPointer {
-		t.Fatalf("live .git pointer altered: %q (err=%v)", string(gotGit), err)
-	}
-	// Newly attached repo's .git file is preserved, while untracked-dir is completely removed.
-	if _, err := os.Lstat(filepath.Join(live, "newly-attached", ".git")); err != nil {
-		t.Fatalf("expected newly-attached/.git to be preserved: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(live, "untracked-dir")); !os.IsNotExist(err) {
-		t.Fatalf("expected untracked-dir to be deleted, err=%v", err)
 	}
 }

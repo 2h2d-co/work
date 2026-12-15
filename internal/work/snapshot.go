@@ -2,17 +2,18 @@ package work
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -20,11 +21,9 @@ import (
 )
 
 const (
-	snapshotsDirName              = "snapshots"
-	snapshotManifestFN            = "manifest.json"
-	snapshotTreeDir               = "tree"
-	snapshotIndexDir              = "git-index"
-	snapshotManifestSchemaVersion = 2
+	snapshotsDirName   = "snapshots"
+	snapshotManifestFN = "manifest.json"
+	snapshotTreeDir    = "tree"
 )
 
 var (
@@ -34,14 +33,13 @@ var (
 
 type snapshotRepoRecord struct {
 	Name        string `json:"name"`
+	SourcePath  string `json:"source_path,omitempty"`
 	WorktreeRel string `json:"worktree_rel"`
 	Branch      string `json:"branch"`
-	HeadSHA     string `json:"head_sha"`
-	IndexSaved  bool   `json:"index_saved"`
+	BaseCommit  string `json:"base_commit,omitempty"`
 }
 
 type snapshotManifest struct {
-	SchemaVersion int                  `json:"schema_version,omitempty"`
 	ID            string               `json:"id"`
 	Label         string               `json:"label"`
 	SessionID     string               `json:"session_id"`
@@ -85,7 +83,7 @@ func (a *App) newSnapshotCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "snapshot",
 		Short:   "Save, restore, list, and remove session workspace snapshots",
-		Long:    "Create instant copy-on-write checkpoints of a session workspace (including Git HEAD, index, tracked, untracked, and ignored files) and restore them in-place without recreating containers.",
+		Long:    "Create instant copy-on-write whole-workspace checkpoints (including private .git state, index, working tree, untracked files, and cached dependencies) and restore them atomically.",
 		Example: "  work snapshot save fix-auth pre-refactor\n  work snapshot list fix-auth\n  work snapshot restore fix-auth pre-refactor\n  work snapshot rm fix-auth pre-refactor",
 	}
 	cmd.AddCommand(a.newSnapshotSaveCommand())
@@ -96,7 +94,6 @@ func (a *App) newSnapshotCommand() *cobra.Command {
 }
 
 func (a *App) newSnapshotSaveCommand() *cobra.Command {
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -108,24 +105,11 @@ func (a *App) newSnapshotSaveCommand() *cobra.Command {
 			sessionRef := args[0]
 			var label string
 			if len(args) == 2 {
-				validated, err := validateSnapshotLabel(args[1])
+				validated, err := validateSnapshotName(args[1], "snapshot label")
 				if err != nil {
 					return err
 				}
 				label = validated
-			}
-
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"snapshot", "save", sessionRef}
-				if label != "" {
-					remoteArgs = append(remoteArgs, label)
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 
 			cfg, err := a.loadConfig()
@@ -142,12 +126,15 @@ func (a *App) newSnapshotSaveCommand() *cobra.Command {
 			}
 			defer func() { _ = store.close() }()
 
-			session, err := store.resolveSession(cmd.Context(), sessionRef)
+			sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stopSignals()
+
+			session, err := store.resolveSession(sigCtx, sessionRef)
 			if err != nil {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			manifest, updatedSession, err := saveSessionSnapshot(cmd.Context(), store, stateRoot, session, label)
+			manifest, updatedSession, err := a.saveSessionSnapshot(sigCtx, cfg, store, stateRoot, session, label)
 			if err != nil {
 				return err
 			}
@@ -163,48 +150,24 @@ func (a *App) newSnapshotSaveCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
 
-type snapshotRestoreOptions struct {
-	PreserveAttached bool
-	Force            bool
-}
-
 func (a *App) newSnapshotRestoreCommand() *cobra.Command {
-	var host string
-	var preserveAttached bool
 	var force bool
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:     "restore SESSION SNAPSHOT",
-		Short:   "Restore a session workspace in-place from a saved snapshot",
-		Example: "  work snapshot restore fix-auth before-migration",
+		Short:   "Restore a session workspace atomically from a saved snapshot",
+		Example: "  work snapshot restore fix-auth before-migration\n  work snapshot restore fix-auth before-migration --force",
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionRef := args[0]
-			snapRef, err := validateSnapshotRef(args[1])
+			snapRef, err := validateSnapshotName(args[1], "snapshot name")
 			if err != nil {
 				return err
-			}
-
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"snapshot", "restore", sessionRef, snapRef}
-				if preserveAttached {
-					remoteArgs = append(remoteArgs, "--preserve-attached")
-				}
-				if force {
-					remoteArgs = append(remoteArgs, "--force")
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 
 			cfg, err := a.loadConfig()
@@ -221,15 +184,15 @@ func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 			}
 			defer func() { _ = store.close() }()
 
-			session, err := store.resolveSession(cmd.Context(), sessionRef)
+			sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stopSignals()
+
+			session, err := store.resolveSession(sigCtx, sessionRef)
 			if err != nil {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			manifest, updatedSession, err := restoreSessionSnapshot(cmd.Context(), store, stateRoot, session, snapRef, snapshotRestoreOptions{
-				PreserveAttached: preserveAttached,
-				Force:            force,
-			})
+			manifest, updatedSession, err := a.restoreSessionSnapshot(sigCtx, cfg, store, stateRoot, session, snapRef, force)
 			if err != nil {
 				return err
 			}
@@ -250,15 +213,12 @@ func (a *App) newSnapshotRestoreCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
-	cmd.Flags().BoolVar(&preserveAttached, "preserve-attached", false, "preserve repositories attached after the snapshot was saved")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "restore snapshot even when repositories were attached after the snapshot (preserving their subtrees)")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "allow restoring even when later-attached repositories would be removed from the workspace")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
 
 func (a *App) newSnapshotListCommand() *cobra.Command {
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -268,16 +228,6 @@ func (a *App) newSnapshotListCommand() *cobra.Command {
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionRef := args[0]
-
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"snapshot", "list", sessionRef}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
 
 			cfg, err := a.loadConfig()
 			if err != nil {
@@ -326,13 +276,11 @@ func (a *App) newSnapshotListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
 
 func (a *App) newSnapshotRemoveCommand() *cobra.Command {
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -342,19 +290,9 @@ func (a *App) newSnapshotRemoveCommand() *cobra.Command {
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionRef := args[0]
-			snapRef, err := validateSnapshotRef(args[1])
+			snapRef, err := validateSnapshotName(args[1], "snapshot name")
 			if err != nil {
 				return err
-			}
-
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"snapshot", "rm", sessionRef, snapRef}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 
 			cfg, err := a.loadConfig()
@@ -395,7 +333,6 @@ func (a *App) newSnapshotRemoveCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
@@ -424,52 +361,30 @@ func sessionSnapshotsDir(stateRoot string, session sessionRecord) string {
 	return filepath.Join(sessionDirForRecord(stateRoot, session), snapshotsDirName)
 }
 
-func validateSnapshotLabel(raw string) (string, error) {
+func validateSnapshotName(raw string, kind string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", errors.New("snapshot label must not be empty")
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("%s must not be empty", kind), nil)
 	}
 	if len(trimmed) > 128 {
-		return "", fmt.Errorf("invalid snapshot label %q: exceeds 128 characters", raw)
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid %s %q: exceeds 128 characters", kind, raw), nil)
 	}
 	if trimmed == "." || trimmed == ".." || strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("invalid snapshot label %q", raw)
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid %s %q", kind, raw), nil)
 	}
 	if strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "/\\\x00") {
-		return "", fmt.Errorf("invalid snapshot label %q: must not contain path separators or traversal", raw)
+		return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid %s %q: must not contain path separators or traversal", kind, raw), nil)
 	}
 	for _, r := range trimmed {
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("invalid snapshot label %q: must not contain control characters", raw)
-		}
-	}
-	return trimmed, nil
-}
-
-func validateSnapshotRef(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("snapshot name is required")
-	}
-	if len(trimmed) > 128 {
-		return "", fmt.Errorf("invalid snapshot name %q: exceeds 128 characters", raw)
-	}
-	if trimmed == "." || trimmed == ".." || strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("invalid snapshot name %q", raw)
-	}
-	if strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "/\\\x00") {
-		return "", fmt.Errorf("invalid snapshot name %q: must not contain path separators or traversal", raw)
-	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("invalid snapshot name %q: must not contain control characters", raw)
+			return "", newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid %s %q: must not contain control characters", kind, raw), nil)
 		}
 	}
 	return trimmed, nil
 }
 
 func validateSnapshotID(id string) error {
-	if _, err := validateSnapshotRef(id); err != nil {
+	if _, err := validateSnapshotName(id, "snapshot id"); err != nil {
 		return err
 	}
 	for i, r := range id {
@@ -487,8 +402,7 @@ func slugifySnapshotLabel(label string) string {
 	var b strings.Builder
 	lastDash := false
 	for _, r := range lower {
-		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
-		if isAlphaNum {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			b.WriteRune(r)
 			lastDash = false
 			continue
@@ -528,36 +442,12 @@ func allocateSnapshotID(snapshotsDir string, label string, now time.Time) (strin
 	}
 }
 
-func snapshotRepoIndexFileName(repoName string, worktreeRel string) string {
-	sum := sha256.Sum256([]byte(worktreeRel + "\x00" + repoName))
-	return hex.EncodeToString(sum[:8]) + ".index"
-}
-
 func resolveSnapshotWorktreeRel(sessionRoot string, worktreePath string) (string, error) {
 	_, rel, err := resolveSessionWorktreeRel(sessionRoot, worktreePath)
 	if err != nil {
 		return "", err
 	}
 	return filepath.ToSlash(rel), nil
-}
-
-func resolveWorktreePathFromRel(repoRoot string, worktreeRel string) (string, error) {
-	canonicalRoot, err := validateRealDirRoot(repoRoot)
-	if err != nil {
-		return "", err
-	}
-	trimmed := strings.TrimSpace(worktreeRel)
-	if trimmed == "" || trimmed == "." {
-		return canonicalRoot, nil
-	}
-	if strings.ContainsAny(trimmed, "\\\x00") || filepath.IsAbs(trimmed) {
-		return "", fmt.Errorf("invalid worktree relative path %q", worktreeRel)
-	}
-	native := filepath.Clean(filepath.FromSlash(trimmed))
-	if native == ".." || strings.HasPrefix(native, ".."+string(filepath.Separator)) || filepath.IsAbs(native) {
-		return "", fmt.Errorf("worktree relative path %q escapes session workspace", worktreeRel)
-	}
-	return validateSubpathNoSymlinks(canonicalRoot, native, false)
 }
 
 func sessionReposForSnapshot(session sessionRecord) []attachedRepo {
@@ -576,8 +466,74 @@ func sessionReposForSnapshot(session sessionRecord) []attachedRepo {
 	return nil
 }
 
-func saveSessionSnapshot(
+// quiesceSessionContainer briefly pauses a running container (docker pause) or
+// removes it on runtimes without pause support (Apple container) so a whole-tree
+// CoW clone captures a consistent filesystem image. The returned cleanup
+// function restores the container to its prior running state and propagates any
+// unpause/restart failure.
+func (a *App) quiesceSessionContainer(
 	ctx context.Context,
+	cfg *Config,
+	store *stateStore,
+	session sessionRecord,
+) (func() error, error) {
+	noop := func() error { return nil }
+	if cfg == nil || strings.TrimSpace(session.ContainerName) == "" {
+		return noop, nil
+	}
+	rt, rtErr := a.resolveSessionRuntime(ctx, cfg, session, "")
+	if rtErr != nil {
+		if session.Status == sessionStatusRunning {
+			return nil, classifyRuntimeResolveError(rtErr)
+		}
+		return noop, nil
+	}
+	if availErr := rt.Available(ctx); availErr != nil {
+		if session.Status == sessionStatusRunning {
+			return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, availErr)
+		}
+		return noop, nil
+	}
+	state, stateErr := rt.InspectState(ctx, session.ContainerName)
+	if stateErr != nil {
+		return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container %s before quiesce: %w", session.ContainerName, stateErr))
+	}
+	if state != containerStateRunning {
+		return noop, nil
+	}
+	if pauser, ok := rt.(containerPauser); ok {
+		pauseErr := pauser.PauseContainer(ctx, session.ContainerName)
+		if pauseErr == nil {
+			return func() error {
+				unpauseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				if err := pauser.UnpauseContainer(unpauseCtx, session.ContainerName); err != nil {
+					return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("unpause container %s: %w", session.ContainerName, err))
+				}
+				return nil
+			}, nil
+		}
+		if !errors.Is(pauseErr, errPauseUnsupported) {
+			return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("pause running container %s: %w", session.ContainerName, pauseErr))
+		}
+	}
+	if err := rt.Remove(ctx, session.ContainerName); err != nil {
+		return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("quiesce running container %s: %w", session.ContainerName, err))
+	}
+	return func() error {
+		restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		sessCopy := session
+		if _, err := a.ensureSessionContainerRunning(restartCtx, cfg, store, &sessCopy, "", io.Discard); err != nil {
+			return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("restart container %s after quiesce: %w", session.ContainerName, err))
+		}
+		return nil
+	}, nil
+}
+
+func (a *App) saveSessionSnapshot(
+	ctx context.Context,
+	cfg *Config,
 	store *stateStore,
 	stateRoot string,
 	session sessionRecord,
@@ -593,12 +549,14 @@ func saveSessionSnapshot(
 	}
 	defer unlockSession()
 
-	// Reload session under lock so AttachedRepos reflects any concurrent `work attach`.
 	current, err := store.getSession(ctx, session.ID)
 	if err != nil {
 		return snapshotManifest{}, session, formatSessionLookupError(session.ID, err)
 	}
 	session = current
+	if session.Status == sessionStatusArchived {
+		return snapshotManifest{}, session, archivedSessionError(session)
+	}
 
 	repoInfo, err := os.Lstat(filepath.Clean(session.RepoPath))
 	if err != nil {
@@ -629,75 +587,50 @@ func saveSessionSnapshot(
 	committed := false
 	defer func() {
 		if !committed {
-			_ = removeTreeForceWritable(stagingDir)
+			_ = removeAllWithRetry(stagingDir)
 		}
 	}()
 
 	reposToCapture := sessionReposForSnapshot(session)
 	repoRecords := make([]snapshotRepoRecord, 0, len(reposToCapture))
-	repoRels := make([]string, 0, len(reposToCapture))
-	indexDir := filepath.Join(stagingDir, snapshotIndexDir)
-
 	for _, repo := range reposToCapture {
 		worktreeRel, relErr := resolveSnapshotWorktreeRel(session.RepoPath, repo.WorktreePath)
 		if relErr != nil {
 			return snapshotManifest{}, session, relErr
 		}
-		repoRels = append(repoRels, worktreeRel)
-
-		pinned, boundaryErr := resolveValidatedSessionRepoGit(ctx, session, repo)
-		if boundaryErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("validate git boundary for repo %q: %w", repo.Name, boundaryErr)
-		}
-
-		headSHA, headErr := pinned.resolveCommit(ctx, "HEAD")
-		if headErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("resolve HEAD for repo %q: %w", repo.Name, headErr)
-		}
-		branchOut, _ := pinned.run(ctx, "branch", "--show-current")
-		branch := strings.TrimSpace(branchOut)
-
-		gitRoot, hasIndex, idxErr := openValidatedGitIndexRoot(ctx, pinned)
-		if idxErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("validate git index for repo %q: %w", repo.Name, idxErr)
-		}
-		indexSaved := false
-		if hasIndex {
-			if mkErr := os.MkdirAll(indexDir, 0o700); mkErr != nil {
-				_ = gitRoot.Close()
-				return snapshotManifest{}, session, fmt.Errorf("create snapshot index directory: %w", mkErr)
-			}
-			idxDstRoot, rootErr := openRealDirRoot(indexDir, "snapshot index directory")
-			if rootErr != nil {
-				_ = gitRoot.Close()
-				return snapshotManifest{}, session, fmt.Errorf("open snapshot index directory: %w", rootErr)
-			}
-			copyErr := cloneFileBetweenRoots(gitRoot, "index", idxDstRoot, snapshotRepoIndexFileName(repo.Name, worktreeRel), 0o600)
-			_ = idxDstRoot.Close()
-			if copyErr != nil {
-				_ = gitRoot.Close()
-				return snapshotManifest{}, session, fmt.Errorf("snapshot git index for repo %q: %w", repo.Name, copyErr)
-			}
-			indexSaved = true
-		}
-		_ = gitRoot.Close()
-
 		repoRecords = append(repoRecords, snapshotRepoRecord{
 			Name:        repo.Name,
+			SourcePath:  repo.SourcePath,
 			WorktreeRel: worktreeRel,
-			Branch:      branch,
-			HeadSHA:     headSHA,
-			IndexSaved:  indexSaved,
+			Branch:      repo.Branch,
+			BaseCommit:  repo.BaseCommit,
 		})
 	}
 
-	treeDst := filepath.Join(stagingDir, snapshotTreeDir)
-	if err := cloneSnapshotTree(session.RepoPath, treeDst, repoRels); err != nil {
-		return snapshotManifest{}, session, fmt.Errorf("clone session workspace into snapshot: %w", err)
+	resumeContainer, err := a.quiesceSessionContainer(ctx, cfg, store, session)
+	if err != nil {
+		return snapshotManifest{}, session, err
+	}
+	resumed := false
+	defer func() {
+		if !resumed {
+			_ = resumeContainer()
+		}
+	}()
+	cloneErr := cloneTreeCoW(session.RepoPath, filepath.Join(stagingDir, snapshotTreeDir))
+	resumed = true
+	resumeErr := resumeContainer()
+	if cloneErr != nil {
+		return snapshotManifest{}, session, errors.Join(fmt.Errorf("clone session workspace into snapshot: %w", cloneErr), resumeErr)
+	}
+	if resumeErr != nil {
+		return snapshotManifest{}, session, resumeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return snapshotManifest{}, session, err
 	}
 
 	manifest := snapshotManifest{
-		SchemaVersion: snapshotManifestSchemaVersion,
 		ID:            snapID,
 		Label:         label,
 		SessionID:     session.ID,
@@ -742,10 +675,7 @@ func listSessionSnapshots(stateRoot string, session sessionRecord) ([]snapshotMa
 	manifests := make([]snapshotManifest, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if validateSnapshotID(name) != nil {
+		if strings.HasPrefix(name, ".") || validateSnapshotID(name) != nil {
 			continue
 		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
@@ -787,7 +717,7 @@ func readSnapshotManifest(snapDir string) (snapshotManifest, error) {
 }
 
 func resolveSnapshotInDir(snapshotsDir string, ref string) (string, snapshotManifest, error) {
-	cleanRef, err := validateSnapshotRef(ref)
+	cleanRef, err := validateSnapshotName(ref, "snapshot name")
 	if err != nil {
 		return "", snapshotManifest{}, err
 	}
@@ -813,7 +743,7 @@ func resolveSnapshotInDir(snapshotsDir string, ref string) (string, snapshotMani
 		}
 	}
 
-	// 2. Fall back to exact label match across stored snapshots.
+	// 2. Exact label match.
 	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
 		return "", snapshotManifest{}, fmt.Errorf("read snapshots directory %s: %w", cleanRoot, err)
@@ -849,13 +779,102 @@ func resolveSnapshotInDir(snapshotsDir string, ref string) (string, snapshotMani
 	return "", snapshotManifest{}, fmt.Errorf("%w: %q", errSnapshotNotFound, cleanRef)
 }
 
-func restoreSessionSnapshot(
+func attachedReposFromSnapshotManifest(session sessionRecord, manifest snapshotManifest) ([]attachedRepo, error) {
+	canonicalWS, err := evalSymlinksOrAbs(session.RepoPath)
+	if err != nil {
+		return nil, err
+	}
+	attached := make([]attachedRepo, 0, len(manifest.Repos))
+	for _, rec := range manifest.Repos {
+		rel := strings.TrimSpace(rec.WorktreeRel)
+		var wtPath string
+		if rel == "" || rel == "." {
+			wtPath = canonicalWS
+		} else {
+			if strings.ContainsAny(rel, "\\\x00") || filepath.IsAbs(rel) {
+				return nil, fmt.Errorf("invalid snapshot worktree relative path %q", rec.WorktreeRel)
+			}
+			native := filepath.Clean(filepath.FromSlash(rel))
+			if native == ".." || strings.HasPrefix(native, ".."+string(filepath.Separator)) || filepath.IsAbs(native) {
+				return nil, fmt.Errorf("snapshot worktree relative path %q escapes workspace", rec.WorktreeRel)
+			}
+			wtPath = filepath.Join(canonicalWS, native)
+		}
+		srcPath := strings.TrimSpace(rec.SourcePath)
+		if srcPath == "" && strings.TrimSpace(session.SourcePath) != "" {
+			if rel == "" || rel == "." {
+				srcPath = session.SourcePath
+			} else {
+				srcPath = filepath.Join(session.SourcePath, filepath.FromSlash(rel))
+			}
+		}
+		attached = append(attached, attachedRepo{
+			Name:         rec.Name,
+			SourcePath:   srcPath,
+			WorktreePath: wtPath,
+			Branch:       rec.Branch,
+			BaseCommit:   rec.BaseCommit,
+		})
+	}
+	return attached, nil
+}
+
+// stageAndSwapWorkspaceFromSnapshotTree clones treeSrc into a sibling staging
+// directory and atomically swaps it into workspacePath, returning the path to
+// the displaced backup (.workspace-old-*) so the caller can roll back if
+// subsequent SQLite, manifest, or container-restart steps fail.
+func stageAndSwapWorkspaceFromSnapshotTree(treeSrc string, workspacePath string) (string, error) {
+	cleanWS := filepath.Clean(workspacePath)
+	wsParent := filepath.Dir(cleanWS)
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return "", err
+	}
+	stagedWS := filepath.Join(wsParent, ".workspace-restore-"+suffix)
+	backupWS := filepath.Join(wsParent, ".workspace-old-"+suffix)
+
+	if err := cloneTreeCoW(treeSrc, stagedWS); err != nil {
+		_ = removeAllWithRetry(stagedWS)
+		return "", fmt.Errorf("clone snapshot tree: %w", err)
+	}
+	if err := os.Rename(cleanWS, backupWS); err != nil {
+		_ = removeAllWithRetry(stagedWS)
+		return "", fmt.Errorf("move existing workspace aside: %w", err)
+	}
+	if err := os.Rename(stagedWS, cleanWS); err != nil {
+		_ = os.Rename(backupWS, cleanWS)
+		_ = removeAllWithRetry(stagedWS)
+		return "", fmt.Errorf("activate restored workspace: %w", err)
+	}
+	return backupWS, nil
+}
+
+func rollbackSwappedWorkspace(workspacePath string, backupWS string) {
+	cleanWS := filepath.Clean(workspacePath)
+	wsParent := filepath.Dir(cleanWS)
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		suffix = strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	failedWS := filepath.Join(wsParent, ".workspace-failed-"+suffix)
+	if err := os.Rename(cleanWS, failedWS); err != nil {
+		return
+	}
+	if err := os.Rename(backupWS, cleanWS); err != nil {
+		_ = os.Rename(failedWS, cleanWS)
+		return
+	}
+	_ = removeAllWithRetry(failedWS)
+}
+
+func (a *App) restoreSessionSnapshot(
 	ctx context.Context,
+	cfg *Config,
 	store *stateStore,
 	stateRoot string,
 	session sessionRecord,
 	snapRef string,
-	opts snapshotRestoreOptions,
+	force bool,
 ) (snapshotManifest, sessionRecord, error) {
 	sessionDir := sessionDirForRecord(stateRoot, session)
 	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
@@ -872,6 +891,9 @@ func restoreSessionSnapshot(
 		return snapshotManifest{}, session, formatSessionLookupError(session.ID, err)
 	}
 	session = current
+	if session.Status == sessionStatusArchived {
+		return snapshotManifest{}, session, archivedSessionError(session)
+	}
 
 	snapshotsDir := sessionSnapshotsDir(stateRoot, session)
 	snapDir, manifest, err := resolveSnapshotInDir(snapshotsDir, snapRef)
@@ -880,6 +902,31 @@ func restoreSessionSnapshot(
 	}
 	if manifest.SessionID != "" && manifest.SessionID != session.ID {
 		return snapshotManifest{}, session, fmt.Errorf("snapshot %q belongs to session %s, not %s", manifest.ID, manifest.SessionID, session.ID)
+	}
+
+	// Refuse silent loss of later-attached repositories unless --force is passed.
+	snapRepoNames := make(map[string]struct{}, len(manifest.Repos))
+	for _, r := range manifest.Repos {
+		snapRepoNames[r.Name] = struct{}{}
+	}
+	var removedRepos []string
+	for _, curRepo := range sessionReposForSnapshot(session) {
+		if _, ok := snapRepoNames[curRepo.Name]; !ok {
+			removedRepos = append(removedRepos, curRepo.Name)
+		}
+	}
+	if len(removedRepos) > 0 && !force {
+		sort.Strings(removedRepos)
+		return snapshotManifest{}, session, newCLIError(
+			ExitPolicyRefused,
+			ErrCodePolicyRefused,
+			fmt.Sprintf(
+				"snapshot %q does not include later-attached repo(s) %s; restoring would remove them from the workspace — save a snapshot first or re-run with --force",
+				manifest.ID,
+				strings.Join(removedRepos, ", "),
+			),
+			nil,
+		)
 	}
 
 	treeSrc := filepath.Join(snapDir, snapshotTreeDir)
@@ -899,141 +946,97 @@ func restoreSessionSnapshot(
 		return snapshotManifest{}, session, fmt.Errorf("session workspace %s is not a directory", session.RepoPath)
 	}
 
-	canonicalRepoRoot, err := evalSymlinksOrAbs(session.RepoPath)
+	restoredRepos, err := attachedReposFromSnapshotManifest(session, manifest)
 	if err != nil {
 		return snapshotManifest{}, session, err
 	}
 
-	postSnapshotNames, preservePaths := detectPostSnapshotAttachedRepos(session, manifest)
-	if len(postSnapshotNames) > 0 && !opts.PreserveAttached && !opts.Force {
-		return snapshotManifest{}, session, newCLIError(
-			ExitPolicyRefused,
-			ErrCodePolicyRefused,
-			fmt.Sprintf(
-				"refusing to restore snapshot %q: repository %s attached after snapshot would be overwritten or removed; pass --preserve-attached (or --force) to keep post-snapshot attached repositories intact",
-				manifest.ID,
-				strings.Join(postSnapshotNames, ", "),
-			),
-			nil,
-		)
-	}
-	if preservePaths == nil {
-		preservePaths = make(map[string]struct{}, len(manifest.Repos))
-	}
-
-	// Pre-validate every recorded repo before mutating Git refs or workspace files.
-	isolationMode := effectiveSessionIsolationMode(session)
-	sessionRepos := sessionReposForSnapshot(session)
-	attachedByName := make(map[string]attachedRepo, len(sessionRepos))
-	attachedByWT := make(map[string]attachedRepo, len(sessionRepos))
-	for _, r := range sessionRepos {
-		if trimmed := strings.TrimSpace(r.Name); trimmed != "" {
-			attachedByName[trimmed] = r
+	// Require confirmed containerStateMissing or successful rt.Remove BEFORE
+	// swapping workspace directories so bind-mount inodes are never orphaned.
+	wasRunning := false
+	containerRemoved := false
+	if cfg != nil && strings.TrimSpace(session.ContainerName) != "" {
+		rt, rtErr := a.resolveSessionRuntime(ctx, cfg, session, "")
+		if rtErr != nil {
+			return snapshotManifest{}, session, classifyRuntimeResolveError(rtErr)
 		}
-		if canonicalWT, evalErr := evalSymlinksOrAbs(r.WorktreePath); evalErr == nil {
-			attachedByWT[canonicalWT] = r
+		if availErr := rt.Available(ctx); availErr != nil {
+			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, availErr)
 		}
-	}
-
-	type preparedRepo struct {
-		record         snapshotRepoRecord
-		pinned         pinnedSessionGit
-		savedIndexPath string
-	}
-	prepared := make([]preparedRepo, 0, len(manifest.Repos))
-	for _, repo := range manifest.Repos {
-		wtPath, relErr := resolveWorktreePathFromRel(session.RepoPath, repo.WorktreeRel)
-		if relErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, relErr)
+		state, stErr := rt.InspectState(ctx, session.ContainerName)
+		if stErr != nil {
+			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container %s before snapshot restore: %w", session.ContainerName, stErr))
 		}
-		if !isGitRepoDir(wtPath) {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q worktree %s is missing a .git entry", repo.Name, wtPath)
-		}
-
-		var expectedCommon string
-		if attached, ok := attachedByName[strings.TrimSpace(repo.Name)]; ok {
-			expectedCommon = expectedCommonGitDirForRepo(ctx, isolationMode, attached)
-		} else if canonicalWT, evalErr := evalSymlinksOrAbs(wtPath); evalErr == nil {
-			if attached, ok := attachedByWT[canonicalWT]; ok {
-				expectedCommon = expectedCommonGitDirForRepo(ctx, isolationMode, attached)
+		if state != containerStateMissing {
+			wasRunning = state == containerStateRunning || state == containerStatePaused
+			if rmErr := rt.Remove(ctx, session.ContainerName); rmErr != nil {
+				return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("remove container %s before snapshot restore: %w", session.ContainerName, rmErr))
 			}
-		}
-		pinned, boundaryErr := resolveValidatedWorktreeGit(ctx, isolationMode, wtPath, expectedCommon)
-		if boundaryErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git boundary: %w", repo.Name, boundaryErr)
-		}
-		gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, pinned)
-		if idxErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q: validate git index: %w", repo.Name, idxErr)
-		}
-		_ = gitRoot.Close()
-
-		if strings.TrimSpace(repo.HeadSHA) == "" {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot manifest is missing head_sha", repo.Name)
-		}
-		if _, commitErr := pinned.resolveCommit(ctx, repo.HeadSHA); commitErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("repo %q snapshot commit %s is unavailable: %w", repo.Name, repo.HeadSHA, commitErr)
-		}
-		if strings.TrimSpace(repo.Branch) != "" {
-			ownerPath, ownerErr := findBranchOwnerWorktree(ctx, pinned, repo.Branch)
-			if ownerErr != nil {
-				return snapshotManifest{}, session, fmt.Errorf("repo %q: %w", repo.Name, ownerErr)
-			}
-			if ownerPath != "" {
-				return snapshotManifest{}, session, newCLIError(
-					ExitConflict,
-					ErrCodeConflict,
-					fmt.Sprintf("refusing to restore snapshot %q: repo %q branch %q is checked out in another worktree %s", manifest.ID, repo.Name, repo.Branch, ownerPath),
-					nil,
-				)
-			}
-		}
-		preservePaths[filepath.Join(pinned.WorkTree, ".git")] = struct{}{}
-		item := preparedRepo{
-			record: repo,
-			pinned: pinned,
-		}
-		if repo.IndexSaved {
-			savedIdx := filepath.Clean(filepath.Join(snapDir, snapshotIndexDir, snapshotRepoIndexFileName(repo.Name, repo.WorktreeRel)))
-			idxInfo, idxStatErr := os.Lstat(savedIdx)
-			if idxStatErr != nil || idxInfo.Mode()&os.ModeSymlink != 0 || !idxInfo.Mode().IsRegular() {
-				return snapshotManifest{}, session, fmt.Errorf("repo %q saved git index %s is missing or invalid", repo.Name, savedIdx)
-			}
-			item.savedIndexPath = savedIdx
-		}
-		prepared = append(prepared, item)
-	}
-
-	if manifest.SchemaVersion < snapshotManifestSchemaVersion {
-		legacyGitPaths, legacyErr := collectLegacyPreservedNestedGitPaths(treeSrc, canonicalRepoRoot)
-		if legacyErr != nil {
-			return snapshotManifest{}, session, fmt.Errorf("inspect legacy snapshot git directories: %w", legacyErr)
-		}
-		for p := range legacyGitPaths {
-			preservePaths[p] = struct{}{}
+			containerRemoved = true
 		}
 	}
 
-	// Step 1 & 2: Reset each attached repo's HEAD and restore its saved Git index
-	// BEFORE syncing tree/ in-place, so working-tree files end up byte-for-byte
-	// identical to the snapshot while HEAD and staged state match as well.
-	for _, item := range prepared {
-		if err := restoreRepoGitHeadAndIndex(ctx, item.pinned, item.record, item.savedIndexPath); err != nil {
-			return snapshotManifest{}, session, fmt.Errorf("restore git state for repo %q: %w", item.record.Name, err)
+	origAttachedRepos := slices.Clone(session.AttachedRepos)
+	origUpdatedAt := session.UpdatedAt
+
+	backupWS, err := stageAndSwapWorkspaceFromSnapshotTree(treeSrc, session.RepoPath)
+	if err != nil {
+		if containerRemoved {
+			cleanCtx, cancel := newRollbackContext(ctx)
+			_ = store.updateSessionStatus(cleanCtx, session.ID, sessionStatusStopped, time.Now())
+			cancel()
+		}
+		return snapshotManifest{}, session, fmt.Errorf("restore snapshot tree into %s: %w", session.RepoPath, err)
+	}
+
+	rollbackRestore := func() {
+		rollbackSwappedWorkspace(session.RepoPath, backupWS)
+		session.AttachedRepos = slices.Clone(origAttachedRepos)
+		session.UpdatedAt = origUpdatedAt
+		cleanCtx, cancel := newRollbackContext(ctx)
+		defer cancel()
+		_ = store.updateSessionAttachedRepos(cleanCtx, session.ID, origAttachedRepos, time.Now())
+		if containerRemoved {
+			session.Status = sessionStatusStopped
+			_ = store.updateSessionStatus(cleanCtx, session.ID, sessionStatusStopped, time.Now())
+		}
+		if cfg != nil {
+			_, _ = writeSessionManifest(stateRoot, cfg, session)
 		}
 	}
 
-	// Step 3: Sync tree/ into session.RepoPath in-place without ever removing or
-	// renaming session.RepoPath itself (preserving bind-mount root inode) and
-	// preserving known attached repo .git entries and post-snapshot attached repo subtrees intact.
-	if err := syncTreeInPlacePreserving(treeSrc, canonicalRepoRoot, preservePaths); err != nil {
-		return snapshotManifest{}, session, fmt.Errorf("sync snapshot tree into %s: %w", session.RepoPath, err)
+	session.AttachedRepos = restoredRepos
+	session.UpdatedAt = time.Now()
+	if err := store.updateSessionAttachedRepos(ctx, session.ID, session.AttachedRepos, session.UpdatedAt); err != nil {
+		rollbackRestore()
+		return snapshotManifest{}, session, err
+	}
+	if containerRemoved && !wasRunning {
+		session.Status = sessionStatusStopped
+		if err := store.updateSessionStatus(ctx, session.ID, sessionStatusStopped, session.UpdatedAt); err != nil {
+			rollbackRestore()
+			return snapshotManifest{}, session, err
+		}
+	}
+	if cfg != nil {
+		if _, err := writeSessionManifest(stateRoot, cfg, session); err != nil {
+			rollbackRestore()
+			return snapshotManifest{}, session, err
+		}
 	}
 
-	// Step 4: Refresh Git index stat caches against the newly cloned files so
-	// plumbing commands see clean stat entries without altering staged state.
-	for _, item := range prepared {
-		_, _ = item.pinned.run(ctx, "update-index", "--refresh", "-q")
+	if wasRunning {
+		if _, err := a.ensureSessionContainerRunning(ctx, cfg, store, &session, "", io.Discard); err != nil {
+			rollbackRestore()
+			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("restart container after snapshot restore: %w", err))
+		}
+	} else if session.Status == sessionStatusRunning {
+		// Container was confirmed missing and not restarted; reconcile stored status to stopped.
+		session.Status = sessionStatusStopped
+		if err := store.updateSessionStatus(ctx, session.ID, sessionStatusStopped, time.Now()); err != nil {
+			rollbackRestore()
+			return snapshotManifest{}, session, err
+		}
 	}
 
 	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
@@ -1041,214 +1044,12 @@ func restoreSessionSnapshot(
 		"label":       manifest.Label,
 		"repo_count":  len(manifest.Repos),
 	}); err != nil {
+		rollbackRestore()
 		return snapshotManifest{}, session, err
 	}
 
+	_ = removeAllWithRetry(backupWS)
 	return manifest, session, nil
-}
-
-func findBranchOwnerWorktree(ctx context.Context, pinned pinnedSessionGit, branch string) (string, error) {
-	trimmedBranch := strings.TrimSpace(branch)
-	if trimmedBranch == "" {
-		return "", nil
-	}
-	porcelain, err := pinned.runRaw(ctx, "worktree", "list", "--porcelain")
-	if err != nil {
-		return "", fmt.Errorf("inspect git worktrees for %s: %w", pinned.WorkTree, err)
-	}
-	targetRef := "refs/heads/" + trimmedBranch
-	var curPath string
-	var curBranch string
-	checkStanza := func() string {
-		if curPath != "" && curBranch == targetRef {
-			canonicalEntry, evalErr := evalSymlinksOrAbs(curPath)
-			if evalErr != nil || canonicalEntry != pinned.WorkTree {
-				return curPath
-			}
-		}
-		return ""
-	}
-	for _, rawLine := range strings.Split(porcelain, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if line == "" {
-			if owner := checkStanza(); owner != "" {
-				return owner, nil
-			}
-			curPath = ""
-			curBranch = ""
-			continue
-		}
-		if pathVal, ok := strings.CutPrefix(line, "worktree "); ok {
-			if owner := checkStanza(); owner != "" {
-				return owner, nil
-			}
-			curPath = strings.TrimSpace(pathVal)
-			curBranch = ""
-			continue
-		}
-		if branchVal, ok := strings.CutPrefix(line, "branch "); ok {
-			curBranch = strings.TrimSpace(branchVal)
-		}
-	}
-	if owner := checkStanza(); owner != "" {
-		return owner, nil
-	}
-	return "", nil
-}
-
-var gitTransientStateEntries = []string{
-	"rebase-merge",
-	"rebase-apply",
-	"sequencer",
-	"REBASE_HEAD",
-	"AUTO_MERGE",
-	"CHERRY_PICK_HEAD",
-	"REVERT_HEAD",
-	"MERGE_HEAD",
-	"MERGE_MSG",
-	"MERGE_MODE",
-	"BISECT_LOG",
-	"BISECT_NAMES",
-	"BISECT_START",
-	"BISECT_TERMS",
-	"BISECT_ANCESTORS_OK",
-	"BISECT_FIRST_PARENT",
-	"BISECT_EXPECTED_REV",
-	"BISECT_RUN",
-}
-
-func cleanGitTransientStateInRoot(gitRoot *os.Root) error {
-	for _, entry := range gitTransientStateEntries {
-		info, lstatErr := gitRoot.Lstat(entry)
-		if errors.Is(lstatErr, os.ErrNotExist) {
-			continue
-		}
-		if lstatErr != nil {
-			return fmt.Errorf("stat git state entry %q: %w", entry, lstatErr)
-		}
-		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			if err := removeDirInRootForceWritable(gitRoot, entry); err != nil {
-				return fmt.Errorf("remove git state directory %q: %w", entry, err)
-			}
-			continue
-		}
-		if err := gitRoot.Remove(entry); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove git state file %q: %w", entry, err)
-		}
-	}
-	return nil
-}
-
-func collectLegacyPreservedNestedGitPaths(treeSrc string, dstDir string) (map[string]struct{}, error) {
-	srcRoot, err := openRealDirRoot(treeSrc, "snapshot tree")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = srcRoot.Close() }()
-	dstRoot, err := openRealDirRoot(dstDir, "session workspace")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = dstRoot.Close() }()
-
-	preserved := make(map[string]struct{})
-	if err := collectLegacyPreservedNestedGitPathsInRoot(srcRoot, dstRoot, dstDir, "", preserved); err != nil {
-		return nil, err
-	}
-	return preserved, nil
-}
-
-func collectLegacyPreservedNestedGitPathsInRoot(srcRoot *os.Root, dstRoot *os.Root, dstBase string, relDir string, preserved map[string]struct{}) error {
-	dstEntries, err := readDirInRoot(dstRoot)
-	if err != nil {
-		return err
-	}
-	for _, entry := range dstEntries {
-		name := entry.Name()
-		if err := validateRootEntryName(name); err != nil {
-			return err
-		}
-		dstInfo, lstatErr := dstRoot.Lstat(name)
-		if lstatErr != nil || dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.IsDir() {
-			continue
-		}
-		childRel := joinSyncRel(relDir, name)
-		if name == ".git" {
-			if _, srcErr := srcRoot.Lstat(name); errors.Is(srcErr, os.ErrNotExist) {
-				preserved[filepath.Join(dstBase, filepath.FromSlash(childRel))] = struct{}{}
-			}
-			continue
-		}
-		srcInfo, srcErr := srcRoot.Lstat(name)
-		if srcErr != nil || srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.IsDir() {
-			continue
-		}
-		srcChild, err := openRealSubdirRoot(srcRoot, name, "snapshot tree subdirectory")
-		if err != nil {
-			return err
-		}
-		dstChild, err := openRealSubdirRoot(dstRoot, name, "session workspace subdirectory")
-		if err != nil {
-			_ = srcChild.Close()
-			return err
-		}
-		walkErr := collectLegacyPreservedNestedGitPathsInRoot(srcChild, dstChild, dstBase, childRel, preserved)
-		_ = srcChild.Close()
-		_ = dstChild.Close()
-		if walkErr != nil {
-			return walkErr
-		}
-	}
-	return nil
-}
-
-func restoreRepoGitHeadAndIndex(
-	ctx context.Context,
-	pinned pinnedSessionGit,
-	record snapshotRepoRecord,
-	savedIndexPath string,
-) error {
-	curBranchOut, _ := pinned.run(ctx, "branch", "--show-current")
-	curBranch := strings.TrimSpace(curBranchOut)
-
-	switch {
-	case record.Branch != "" && curBranch != record.Branch:
-		if _, err := pinned.run(ctx, "update-ref", "refs/heads/"+record.Branch, record.HeadSHA); err != nil {
-			return err
-		}
-		if _, err := pinned.run(ctx, "symbolic-ref", "HEAD", "refs/heads/"+record.Branch); err != nil {
-			return err
-		}
-	case record.Branch == "" && curBranch != "":
-		if _, err := pinned.run(ctx, "update-ref", "--no-deref", "HEAD", record.HeadSHA); err != nil {
-			return err
-		}
-	}
-
-	if _, err := pinned.run(ctx, "reset", "--mixed", record.HeadSHA); err != nil {
-		return err
-	}
-
-	gitRoot, _, idxErr := openValidatedGitIndexRoot(ctx, pinned)
-	if idxErr != nil {
-		return fmt.Errorf("validate live git index: %w", idxErr)
-	}
-	defer func() { _ = gitRoot.Close() }()
-
-	if err := cleanGitTransientStateInRoot(gitRoot); err != nil {
-		return fmt.Errorf("clean transient git state: %w", err)
-	}
-
-	if record.IndexSaved {
-		data, err := os.ReadFile(filepath.Clean(savedIndexPath))
-		if err != nil {
-			return fmt.Errorf("read saved git index: %w", err)
-		}
-		if err := atomicWritePrivateFileInRoot(gitRoot, "index", data); err != nil {
-			return fmt.Errorf("restore git index: %w", err)
-		}
-	}
-	return nil
 }
 
 func removeSessionSnapshot(stateRoot string, session sessionRecord, snapRef string) (snapshotManifest, error) {
@@ -1267,581 +1068,8 @@ func removeSessionSnapshot(stateRoot string, session sessionRecord, snapRef stri
 	if err != nil {
 		return snapshotManifest{}, err
 	}
-	if err := removeTreeForceWritable(snapDir); err != nil {
+	if err := removeAllWithRetry(snapDir); err != nil {
 		return snapshotManifest{}, fmt.Errorf("remove snapshot %s: %w", manifest.ID, err)
 	}
 	return manifest, nil
-}
-
-// cloneSnapshotTree creates a CoW clone of srcDir at dstDir (which must not
-// exist yet). Any .git directories at known attached repo roots (repoRels) are
-// skipped, while regular .git worktree pointer files and nested unmanaged Git
-// repositories are preserved consistently across macOS and Linux.
-func cloneSnapshotTree(srcDir string, dstDir string, repoRels []string) error {
-	cleanSrc := filepath.Clean(srcDir)
-	cleanDst := filepath.Clean(dstDir)
-	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o700); err != nil {
-		return fmt.Errorf("create parent for %s: %w", cleanDst, err)
-	}
-	if err := cloneDirNative(cleanSrc, cleanDst); err == nil {
-		dstRoot, rootErr := openRealDirRoot(cleanDst, "snapshot tree")
-		if rootErr != nil {
-			return rootErr
-		}
-		defer func() { _ = dstRoot.Close() }()
-
-		for _, rel := range repoRels {
-			trimmed := strings.TrimSpace(rel)
-			if trimmed == "" || trimmed == "." {
-				if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
-					return err
-				}
-				continue
-			}
-			cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
-			if cleaned == "" || cleaned == "." {
-				if err := pruneGitDirInRoot(dstRoot, ""); err != nil {
-					return err
-				}
-				continue
-			}
-			if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-				continue
-			}
-			if err := pruneGitDirInRoot(dstRoot, cleaned); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	_ = removeTreeForceWritable(cleanDst)
-	return cloneSnapshotTreeWalk(cleanSrc, cleanDst, repoRels)
-}
-
-func buildKnownRepoGitRels(repoRels []string) map[string]struct{} {
-	rels := make(map[string]struct{}, len(repoRels))
-	for _, rel := range repoRels {
-		trimmed := strings.TrimSpace(rel)
-		if trimmed == "" || trimmed == "." {
-			rels[".git"] = struct{}{}
-			continue
-		}
-		cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
-		if cleaned == "" || cleaned == "." {
-			rels[".git"] = struct{}{}
-			continue
-		}
-		if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-			continue
-		}
-		rels[cleaned+"/.git"] = struct{}{}
-	}
-	return rels
-}
-
-func pruneGitDirInRoot(root *os.Root, relDir string) error {
-	targetRoot := root
-	ownsRoot := false
-	closeTarget := func() {
-		if ownsRoot && targetRoot != nil {
-			_ = targetRoot.Close()
-		}
-	}
-	defer closeTarget()
-
-	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
-	if cleaned != "" && cleaned != "." {
-		if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-			return fmt.Errorf("invalid relative path %q", relDir)
-		}
-		for _, comp := range strings.Split(cleaned, "/") {
-			next, err := openRealSubdirRoot(targetRoot, comp, "snapshot subdirectory")
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			closeTarget()
-			targetRoot = next
-			ownsRoot = true
-		}
-	}
-
-	info, err := targetRoot.Lstat(".git")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		return removeDirInRootForceWritable(targetRoot, ".git")
-	}
-	return nil
-}
-
-func removeDirInRootForceWritable(parent *os.Root, name string) error {
-	if err := parent.RemoveAll(name); err == nil || errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if !errors.Is(err, os.ErrPermission) {
-		return err
-	}
-	makeDirsWritableInRoot(parent, name)
-	return parent.RemoveAll(name)
-}
-
-func cloneSnapshotTreeWalk(srcDir string, dstDir string, repoRels []string) error {
-	srcRoot, err := openRealDirRoot(srcDir, "snapshot source")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcRoot.Close() }()
-
-	srcInfo, err := srcRoot.Lstat(".")
-	if err != nil {
-		return err
-	}
-	origMode := srcInfo.Mode().Perm()
-	if origMode == 0 {
-		origMode = 0o700
-	}
-	workMode := origMode | 0o700
-	if err := os.MkdirAll(dstDir, workMode); err != nil {
-		return err
-	}
-	dstRoot, err := openRealDirRoot(dstDir, "snapshot destination")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dstRoot.Close() }()
-
-	skipGitRels := buildKnownRepoGitRels(repoRels)
-	if err := cloneSnapshotTreeWalkRoot(srcRoot, dstRoot, "", skipGitRels); err != nil {
-		return err
-	}
-	if origMode != workMode {
-		if err := dstRoot.Chmod(".", origMode); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func cloneSnapshotTreeWalkRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, skipGitRels map[string]struct{}) error {
-	entries, err := readDirInRoot(srcRoot)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if err := validateRootEntryName(name); err != nil {
-			return err
-		}
-		info, lstatErr := srcRoot.Lstat(name)
-		if lstatErr != nil {
-			return lstatErr
-		}
-		childRel := joinSyncRel(relDir, name)
-		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			if _, skip := skipGitRels[childRel]; skip {
-				continue
-			}
-		}
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			target, linkErr := srcRoot.Readlink(name)
-			if linkErr != nil {
-				return linkErr
-			}
-			if symErr := dstRoot.Symlink(target, name); symErr != nil {
-				return symErr
-			}
-		case info.IsDir():
-			origMode := info.Mode().Perm()
-			if origMode == 0 {
-				origMode = 0o700
-			}
-			workMode := origMode | 0o700
-			if err := dstRoot.Mkdir(name, workMode); err != nil {
-				return err
-			}
-			srcChild, err := openRealSubdirRoot(srcRoot, name, "snapshot source subdirectory")
-			if err != nil {
-				return err
-			}
-			dstChild, err := openRealSubdirRoot(dstRoot, name, "snapshot destination subdirectory")
-			if err != nil {
-				_ = srcChild.Close()
-				return err
-			}
-			walkErr := cloneSnapshotTreeWalkRoot(srcChild, dstChild, childRel, skipGitRels)
-			if walkErr == nil && origMode != workMode {
-				walkErr = dstChild.Chmod(".", origMode)
-			}
-			_ = srcChild.Close()
-			_ = dstChild.Close()
-			if walkErr != nil {
-				return walkErr
-			}
-		case info.Mode().IsRegular():
-			if fileErr := cloneFileBetweenRoots(srcRoot, name, dstRoot, name, info.Mode().Perm()); fileErr != nil {
-				return fileErr
-			}
-		}
-	}
-	return nil
-}
-
-func detectPostSnapshotAttachedRepos(session sessionRecord, manifest snapshotManifest) ([]string, map[string]struct{}) {
-	if len(session.AttachedRepos) == 0 {
-		return nil, nil
-	}
-	manifestByName := make(map[string]struct{}, len(manifest.Repos))
-	manifestByRel := make(map[string]struct{}, len(manifest.Repos))
-	for _, r := range manifest.Repos {
-		if trimmed := strings.TrimSpace(r.Name); trimmed != "" {
-			manifestByName[trimmed] = struct{}{}
-		}
-		if trimmed := strings.TrimSpace(r.WorktreeRel); trimmed != "" {
-			manifestByRel[filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))] = struct{}{}
-		}
-	}
-
-	var postNames []string
-	preservePaths := make(map[string]struct{})
-	for _, repo := range session.AttachedRepos {
-		rel, relErr := resolveSnapshotWorktreeRel(session.RepoPath, repo.WorktreePath)
-		if _, inManifest := manifestByName[repo.Name]; inManifest {
-			continue
-		}
-		if relErr == nil {
-			if _, inManifest := manifestByRel[rel]; inManifest {
-				continue
-			}
-		}
-		postNames = append(postNames, repo.Name)
-		if relErr == nil && rel != "" && rel != "." {
-			if dstPath, dstErr := resolveWorktreePathFromRel(session.RepoPath, rel); dstErr == nil {
-				preservePaths[filepath.Clean(dstPath)] = struct{}{}
-				continue
-			}
-		}
-		if strings.TrimSpace(repo.WorktreePath) != "" {
-			if canonicalWT, evalErr := evalSymlinksOrAbs(repo.WorktreePath); evalErr == nil {
-				preservePaths[filepath.Clean(canonicalWT)] = struct{}{}
-			} else {
-				preservePaths[filepath.Clean(repo.WorktreePath)] = struct{}{}
-			}
-		}
-	}
-	sort.Strings(postNames)
-	return postNames, preservePaths
-}
-
-// syncTreeInPlacePreserving synchronizes the contents of srcDir into existing
-// directory dstDir in-place without removing or renaming dstDir itself. Entries
-// listed in preservePaths (such as attached repo .git entries and post-snapshot
-// attached repo subtrees) are kept untouched.
-func syncTreeInPlacePreserving(srcDir string, dstDir string, preservePaths map[string]struct{}) error {
-	cleanSrc := filepath.Clean(srcDir)
-	cleanDst := filepath.Clean(dstDir)
-	srcRoot, err := openRealDirRoot(cleanSrc, "sync source")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcRoot.Close() }()
-
-	dstRoot, err := openRealDirRoot(cleanDst, "sync destination")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dstRoot.Close() }()
-
-	preserveRels := buildPreservedRelSet(cleanDst, preservePaths)
-	return syncDirInPlaceRoot(srcRoot, dstRoot, "", preserveRels)
-}
-
-func buildPreservedRelSet(dstDir string, preservePaths map[string]struct{}) map[string]struct{} {
-	if len(preservePaths) == 0 {
-		return nil
-	}
-	canonicalDst, _ := evalSymlinksOrAbs(dstDir)
-	rels := make(map[string]struct{}, len(preservePaths))
-	for raw := range preservePaths {
-		cleaned := filepath.Clean(raw)
-		if rel, err := filepath.Rel(dstDir, cleaned); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-			rels[filepath.ToSlash(rel)] = struct{}{}
-			continue
-		}
-		if canonicalDst != "" {
-			if canonicalRaw, evalErr := evalSymlinksOrAbs(cleaned); evalErr == nil {
-				if rel, err := filepath.Rel(canonicalDst, canonicalRaw); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-					rels[filepath.ToSlash(rel)] = struct{}{}
-				}
-			}
-		}
-	}
-	return rels
-}
-
-func joinSyncRel(parent string, name string) string {
-	if parent == "" {
-		return name
-	}
-	return parent + "/" + name
-}
-
-func isPreservedRel(relPath string, preserveRels map[string]struct{}) bool {
-	if len(preserveRels) == 0 {
-		return false
-	}
-	_, ok := preserveRels[relPath]
-	return ok
-}
-
-func syncDirInPlaceRoot(srcRoot *os.Root, dstRoot *os.Root, relDir string, preserveRels map[string]struct{}) error {
-	srcEntries, err := readDirInRoot(srcRoot)
-	if err != nil {
-		return fmt.Errorf("read source directory %q: %w", relDir, err)
-	}
-	srcByName := make(map[string]os.DirEntry, len(srcEntries))
-	for _, entry := range srcEntries {
-		srcByName[entry.Name()] = entry
-	}
-
-	// Ensure dstRoot is writable while syncing its entries.
-	dstInfo, err := dstRoot.Lstat(".")
-	if err != nil {
-		return fmt.Errorf("stat destination directory %q: %w", relDir, err)
-	}
-	if dstInfo.Mode().Perm()&0o200 == 0 {
-		if chmodErr := dstRoot.Chmod(".", dstInfo.Mode().Perm()|0o700); chmodErr != nil {
-			return chmodErr
-		}
-	}
-
-	// 1. Delete entries in dstRoot that do not exist in srcRoot (preserving explicit preserveRels).
-	dstEntries, err := readDirInRoot(dstRoot)
-	if err != nil {
-		return fmt.Errorf("read destination directory %q: %w", relDir, err)
-	}
-	for _, entry := range dstEntries {
-		name := entry.Name()
-		if err := validateRootEntryName(name); err != nil {
-			return err
-		}
-		childRel := joinSyncRel(relDir, name)
-		if isPreservedRel(childRel, preserveRels) {
-			continue
-		}
-		if _, existsInSrc := srcByName[name]; existsInSrc {
-			continue
-		}
-		if _, rmErr := removeEntryInRootPreserving(dstRoot, name, childRel, preserveRels); rmErr != nil {
-			return rmErr
-		}
-	}
-
-	// 2. Copy/clone entries from srcRoot into dstRoot (preserving explicit preserveRels).
-	for _, entry := range srcEntries {
-		name := entry.Name()
-		if err := validateRootEntryName(name); err != nil {
-			return err
-		}
-		childRel := joinSyncRel(relDir, name)
-		if isPreservedRel(childRel, preserveRels) {
-			continue
-		}
-
-		srcItemInfo, lstatErr := srcRoot.Lstat(name)
-		if lstatErr != nil {
-			return lstatErr
-		}
-
-		switch {
-		case srcItemInfo.Mode()&os.ModeSymlink != 0:
-			if err := syncSymlinkInRoot(srcRoot, dstRoot, name, childRel, preserveRels); err != nil {
-				return err
-			}
-		case srcItemInfo.IsDir():
-			if err := syncSubdirInRoot(srcRoot, dstRoot, name, childRel, srcItemInfo.Mode().Perm(), preserveRels); err != nil {
-				return err
-			}
-		case srcItemInfo.Mode().IsRegular():
-			if err := syncRegularFileInRoot(srcRoot, dstRoot, name, childRel, srcItemInfo.Mode().Perm(), preserveRels); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-func syncSymlinkInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, preserveRels map[string]struct{}) error {
-	target, err := srcRoot.Readlink(name)
-	if err != nil {
-		return err
-	}
-	if existing, lstatErr := dstRoot.Lstat(name); lstatErr == nil {
-		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removeEntryInRootPreserving(dstRoot, name, relPath, preserveRels)
-			if rmErr != nil {
-				return rmErr
-			}
-			if kept {
-				return fmt.Errorf("cannot replace protected directory %q with symlink", relPath)
-			}
-		} else if rmErr := dstRoot.Remove(name); rmErr != nil {
-			return rmErr
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return lstatErr
-	}
-	return dstRoot.Symlink(target, name)
-}
-
-func syncSubdirInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, mode os.FileMode, preserveRels map[string]struct{}) error {
-	origMode := mode
-	if origMode == 0 {
-		origMode = 0o700
-	}
-	workMode := origMode | 0o700
-
-	existing, lstatErr := dstRoot.Lstat(name)
-	switch {
-	case errors.Is(lstatErr, os.ErrNotExist):
-		if err := dstRoot.Mkdir(name, workMode); err != nil {
-			return err
-		}
-	case lstatErr != nil:
-		return lstatErr
-	case existing.Mode()&os.ModeSymlink != 0 || !existing.IsDir():
-		if err := dstRoot.Remove(name); err != nil {
-			return err
-		}
-		if err := dstRoot.Mkdir(name, workMode); err != nil {
-			return err
-		}
-	default:
-		if existing.Mode().Perm()&0o500 != 0o500 {
-			if err := dstRoot.Chmod(name, existing.Mode().Perm()|0o700); err != nil {
-				return err
-			}
-		}
-	}
-
-	srcChild, err := openRealSubdirRoot(srcRoot, name, "sync source subdirectory")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcChild.Close() }()
-
-	dstChild, err := openRealSubdirRoot(dstRoot, name, "sync destination subdirectory")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dstChild.Close() }()
-
-	if err := syncDirInPlaceRoot(srcChild, dstChild, relPath, preserveRels); err != nil {
-		return err
-	}
-	if origMode != workMode {
-		if err := dstChild.Chmod(".", origMode); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func syncRegularFileInRoot(srcRoot *os.Root, dstRoot *os.Root, name string, relPath string, perm os.FileMode, preserveRels map[string]struct{}) error {
-	if existing, lstatErr := dstRoot.Lstat(name); lstatErr == nil {
-		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
-			kept, rmErr := removeEntryInRootPreserving(dstRoot, name, relPath, preserveRels)
-			if rmErr != nil {
-				return rmErr
-			}
-			if kept {
-				return fmt.Errorf("cannot replace protected directory %q with regular file", relPath)
-			}
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return lstatErr
-	}
-	return cloneFileBetweenRoots(srcRoot, name, dstRoot, name, perm)
-}
-
-// removeEntryInRootPreserving removes name inside parentRoot recursively unless
-// it is (or contains) a path explicitly listed in preserveRels. Returns kept=true
-// if the entry was preserved.
-func removeEntryInRootPreserving(parentRoot *os.Root, name string, relPath string, preserveRels map[string]struct{}) (bool, error) {
-	if isPreservedRel(relPath, preserveRels) {
-		return true, nil
-	}
-	info, err := parentRoot.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		if err := parentRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-		return false, nil
-	}
-
-	if info.Mode().Perm()&0o500 != 0o500 {
-		if chmodErr := parentRoot.Chmod(name, info.Mode().Perm()|0o700); chmodErr != nil {
-			return false, chmodErr
-		}
-	}
-	childRoot, err := openRealSubdirRoot(parentRoot, name, "sync destination subdirectory")
-	if err != nil {
-		return false, err
-	}
-	if info.Mode().Perm()&0o200 == 0 {
-		if chmodErr := childRoot.Chmod(".", info.Mode().Perm()|0o700); chmodErr != nil {
-			_ = childRoot.Close()
-			return false, chmodErr
-		}
-	}
-	entries, err := readDirInRoot(childRoot)
-	if err != nil {
-		_ = childRoot.Close()
-		return false, err
-	}
-	anyKept := false
-	for _, entry := range entries {
-		childName := entry.Name()
-		childKept, childErr := removeEntryInRootPreserving(childRoot, childName, joinSyncRel(relPath, childName), preserveRels)
-		if childErr != nil {
-			_ = childRoot.Close()
-			return false, childErr
-		}
-		if childKept {
-			anyKept = true
-		}
-	}
-	if closeErr := childRoot.Close(); closeErr != nil {
-		return false, closeErr
-	}
-	if anyKept {
-		return true, nil
-	}
-	if err := parentRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	return false, nil
-}
-
-// removeTreeForceWritable removes dir, making read-only subdirectories writable
-// if a direct removal hits permission errors.
-func removeTreeForceWritable(dir string) error {
-	err := removeAllWithRetry(dir)
-	if err == nil || errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
 }

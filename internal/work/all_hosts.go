@@ -187,14 +187,14 @@ func parseAllHostsStatusJSON(raw []byte, hostAlias string) ([]sessionStatusOutpu
 	return items, nil
 }
 
-func (a *App) listLocalSessionsJSON(ctx context.Context, cfg *Config, host string) ([]sessionJSONOutput, error) {
+func (a *App) listLocalSessionsJSON(ctx context.Context, cfg *Config, host string, includeArchived bool) ([]sessionJSONOutput, error) {
 	store, err := a.openConfiguredStateStore(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = store.close() }()
 
-	sessions, err := store.listSessions(ctx)
+	sessions, err := store.listSessions(ctx, includeArchived)
 	if err != nil {
 		return nil, err
 	}
@@ -208,17 +208,13 @@ func (a *App) listLocalSessionsJSON(ctx context.Context, cfg *Config, host strin
 }
 
 func (a *App) statusLocalSessions(ctx context.Context, cfg *Config, host string) ([]sessionStatusOutput, error) {
-	stateRoot, err := cfg.StateRootPath()
-	if err != nil {
-		return nil, err
-	}
 	store, err := a.openConfiguredStateStore(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = store.close() }()
 
-	sessions, err := store.listSessions(ctx)
+	sessions, err := store.listSessions(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +223,7 @@ func (a *App) statusLocalSessions(ctx context.Context, cfg *Config, host string)
 	results := make([]sessionStatusOutput, 0, len(reconciled))
 	for _, session := range reconciled {
 		ports := a.inspectPortsForSessionStatus(ctx, cfg, session)
-		results = append(results, buildSessionStatusOutput(ctx, stateRoot, session, host, ports))
+		results = append(results, a.buildSessionStatusOutput(ctx, cfg, session, host, ports))
 	}
 	return results, nil
 }
@@ -273,7 +269,7 @@ func (a *App) printAllHostsErrors(hostErrors map[string]string) {
 	}
 }
 
-func (a *App) runAllHostsList(ctx context.Context, jsonOutput bool) error {
+func (a *App) runAllHostsList(ctx context.Context, includeArchived bool, jsonOutput bool) error {
 	cfg, err := a.loadConfig()
 	if err != nil {
 		return err
@@ -281,11 +277,16 @@ func (a *App) runAllHostsList(ctx context.Context, jsonOutput bool) error {
 	targets := collectAllHostsTargets(cfg)
 	a.logAllHostsTargets("list", targets)
 
+	remoteArgs := []string{"list", "--json"}
+	if includeArchived {
+		remoteArgs = append(remoteArgs, "--archived")
+	}
+
 	sessions, hostErrors := fanOutAllHosts(ctx, targets, allHostsMaxConcurrency, allHostsPerHostTimeout, func(hostCtx context.Context, target allHostsTarget) ([]sessionJSONOutput, error) {
 		if target.local {
-			return a.listLocalSessionsJSON(hostCtx, cfg, target.alias)
+			return a.listLocalSessionsJSON(hostCtx, cfg, target.alias, includeArchived)
 		}
-		raw, dispatchErr := a.dispatchRemoteCaptured(hostCtx, target, []string{"list", "--json"})
+		raw, dispatchErr := a.dispatchRemoteCaptured(hostCtx, target, remoteArgs)
 		if dispatchErr != nil {
 			return nil, dispatchErr
 		}

@@ -40,9 +40,9 @@ type ProfileConfig struct {
 	Extends           string   `toml:"extends,omitempty"`
 	SSH               *bool    `toml:"ssh,omitempty"`
 	Network           string   `toml:"network,omitempty"`
-	Isolation         string   `toml:"isolation,omitempty"`
 	ReadOnlyRoot      *bool    `toml:"read_only_root,omitempty"`
 	ReadOnlyWorkspace *bool    `toml:"read_only_workspace,omitempty"`
+	IsolateAgentState *bool    `toml:"isolate_agent_state,omitempty"`
 	Tools             []string `toml:"tools,omitempty"`
 	EnvPassthrough    []string `toml:"env_passthrough,omitempty"`
 	PidsLimit         int      `toml:"pids_limit,omitempty"`
@@ -53,7 +53,6 @@ type resolvedProfile struct {
 	SSH                   bool
 	SSHExplicit           bool
 	Network               string
-	Isolation             string
 	ReadOnlyRoot          *bool
 	ReadOnlyWorkspace     bool
 	IsolateHostAgentState bool
@@ -87,7 +86,6 @@ func builtinProfileBase(name string) (resolvedProfile, bool) {
 			SSH:                   false,
 			SSHExplicit:           true,
 			Network:               networkDefault,
-			Isolation:             isolationPrivate,
 			ReadOnlyWorkspace:     false,
 			IsolateHostAgentState: true,
 			ToolsAllowlist:        slices.Clone(codingAgentToolNames),
@@ -137,9 +135,6 @@ func validateProfiles(profiles map[string]ProfileConfig) error {
 			return fmt.Errorf("profiles.%q: profile name must not be empty or contain whitespace", name)
 		}
 		if err := validateNetworkMode("profiles."+name+".network", p.Network); err != nil {
-			return err
-		}
-		if err := validateIsolationMode("profiles."+name+".isolation", p.Isolation, true); err != nil {
 			return err
 		}
 		if p.PidsLimit < 0 {
@@ -230,18 +225,15 @@ func resolveProfileRecursive(
 			}
 			base.Network = netMode
 		}
-		if isoMode := strings.TrimSpace(userCfg.Isolation); isoMode != "" {
-			if err := validateIsolationMode("isolation", isoMode, false); err != nil {
-				return resolvedProfile{}, err
-			}
-			base.Isolation = isoMode
-		}
 		if userCfg.ReadOnlyRoot != nil {
 			v := *userCfg.ReadOnlyRoot
 			base.ReadOnlyRoot = &v
 		}
 		if userCfg.ReadOnlyWorkspace != nil {
 			base.ReadOnlyWorkspace = *userCfg.ReadOnlyWorkspace
+		}
+		if userCfg.IsolateAgentState != nil {
+			base.IsolateHostAgentState = *userCfg.IsolateAgentState
 		}
 		if userCfg.Tools != nil {
 			cleaned := make([]string, 0, len(userCfg.Tools))

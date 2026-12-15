@@ -299,13 +299,15 @@ func TestBaseRefLabelsOwnerIfExistsStatusDiffDirtyRmAndConcurrentAttach(t *testi
 		t.Fatalf("unexpected diff output: %+v", diffMap)
 	}
 
-	// work rm refuses dirty worktree without --force!
-	if _, rmErr := runCLI("rm", "base-test"); rmErr == nil || !strings.Contains(rmErr.Error(), "unsaved work") {
-		t.Fatalf("expected work rm refusal on dirty worktree, got %v", rmErr)
+	// work rm archives reversibly (workspace preserved on disk), and work rm --purge deletes permanently!
+	if _, err := runCLI("rm", "base-test"); err != nil {
+		t.Fatalf("work rm archive failed: %v", err)
 	}
-	// work rm --force succeeds!
-	if _, err := runCLI("rm", "base-test", "--force"); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(created.WorkspacePath); err != nil {
+		t.Fatalf("archived workspace should remain on disk: %v", err)
+	}
+	if _, err := runCLI("purge", created.ID); err != nil {
+		t.Fatalf("work purge archived session failed: %v", err)
 	}
 
 	// Concurrent `work attach` under session lock preserves both repos without clobbering.
@@ -328,7 +330,7 @@ func TestBaseRefLabelsOwnerIfExistsStatusDiffDirtyRmAndConcurrentAttach(t *testi
 			var out, errOut bytes.Buffer
 			app := newTestAppWithFakes(&out, &errOut, map[string]containerRuntime{runtimeDocker: newFakeRuntime()}, nil)
 			root := app.buildRootCommand()
-			root.SetArgs([]string{"--config", configPath, "attach", wsSess.ID, name, "--no-restart"})
+			root.SetArgs([]string{"--config", configPath, "attach", wsSess.ID, name})
 			if err := root.Execute(); err != nil {
 				errs <- err
 			}
@@ -351,7 +353,7 @@ func TestBaseRefLabelsOwnerIfExistsStatusDiffDirtyRmAndConcurrentAttach(t *testi
 	if len(allStatus) != 1 || len(allStatus[0].Repos) != 3 {
 		t.Fatalf("expected all 3 attached repos preserved after concurrent attach, got %+v", allStatus)
 	}
-	if _, err := runCLI("rm", wsSess.ID, "--force"); err != nil {
+	if _, err := runCLI("rm", wsSess.ID, "--purge"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -377,32 +379,16 @@ func TestSecurityP0Hardenings(t *testing.T) {
 		}
 
 		wtPath := filepath.Join(t.TempDir(), "wt-1")
-		attached, err := createLinkedWorktree(ctx, "source", repo, wtPath, "work/lock-test", "")
+		attached, err := createPrivateGitRepo(ctx, "source", repo, wtPath, "work/lock-test", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("host git post-checkout hook MUST NOT execute! stat err=%v", statErr)
 		}
-
-		// Verify worktree is locked and survives `git worktree prune` even if directory is removed!
-		if err := os.RemoveAll(attached.WorktreePath); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runGit(ctx, repo, "worktree", "prune"); err != nil {
-			t.Fatal(err)
-		}
-		wtList, err := runGit(ctx, repo, "worktree", "list", "--porcelain")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(wtList, "locked managed by work") {
-			t.Fatalf("expected locked worktree to survive prune:\n%s", wtList)
-		}
-
-		// removeLinkedWorktree unlocks and removes cleanly.
-		if err := removeLinkedWorktree(ctx, repo, attached.WorktreePath); err != nil {
-			t.Fatal(err)
+		// Verify host hook was stripped from cloned private .git/hooks!
+		if _, statErr := os.Stat(filepath.Join(attached.WorktreePath, ".git", "hooks", "post-checkout")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("cloned private .git/hooks must not inherit host hooks! stat err=%v", statErr)
 		}
 	})
 
@@ -460,21 +446,15 @@ func TestSecurityP0Hardenings(t *testing.T) {
 			}
 		}
 
-		// Verify .git/hooks and .git/config are mounted :ro, and NO /mise volume mount exists!
-		var sawHooksRO, sawConfigRO bool
+		// Verify ZERO host .git mounts and NO /mise volume mount exist!
+		hostGitDir := filepath.Join(repo, ".git")
 		for _, m := range spec.Mounts {
 			if m.Target == containerMiseDataDir || m.IsVolume {
 				t.Fatalf("shared writable /mise volume must not be mounted: %+v", m)
 			}
-			if m.Target == hooksDir && m.ReadOnly {
-				sawHooksRO = true
+			if strings.HasPrefix(m.Source, hostGitDir) || strings.HasPrefix(m.Target, hostGitDir) {
+				t.Fatalf("host .git must never be mounted in v0.6.0 private CoW sessions: %+v", m)
 			}
-			if m.Target == filepath.Join(repo, ".git", "config") && m.ReadOnly {
-				sawConfigRO = true
-			}
-		}
-		if !sawHooksRO || !sawConfigRO {
-			t.Fatalf("expected :ro overlays for .git/hooks (%v) and .git/config (%v): %+v", sawHooksRO, sawConfigRO, spec.Mounts)
 		}
 
 		// Verify custom Containerfile escaping sourceRoot is rejected & custom builds never receive GITHUB_TOKEN!

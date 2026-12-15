@@ -38,6 +38,7 @@ func TestBuildSSHCommandArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"-o", "LogLevel=ERROR",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPersist=60s",
 		"-o", "ControlPath=" + filepath.Join(controlDir, "%C"),

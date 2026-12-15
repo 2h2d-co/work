@@ -229,7 +229,7 @@ ssh = "ssh-offline.invalid"
 					Name:          "aardvark",
 					Runtime:       runtimeDocker,
 					Host:          "local",
-					WorkspaceMode: workspaceModeClone,
+					WorkspaceMode: workspaceModeWorktree,
 					ContainerPath: "/dev/aardvark",
 					WorkspacePath: "/remote/aardvark",
 					Branch:        "work/aardvark",

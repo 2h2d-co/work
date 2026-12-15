@@ -89,35 +89,95 @@ func TestStateStoreMigratesV1ToV2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err := openStateStore(root)
+	_, err = openStateStore(root)
+	if err == nil {
+		t.Fatal("expected pre-v0.6.0 schema v1 database to be rejected")
+	}
+	if !strings.Contains(err.Error(), "v0.5.x") || !strings.Contains(err.Error(), "v0.6.0") {
+		t.Fatalf("unexpected upgrade rejection error: %v", err)
+	}
+}
+
+func TestStateStoreArchiveRestoreAndNameReuse(t *testing.T) {
+	store, err := openStateStore(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.close() }()
 
-	version, err := readStateDBVersion(store.db)
-	if err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	project := projectRecord{
+		Key:        "project-archive",
+		SourcePath: "/Users/dev/archive-demo",
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
-	if version != stateDBVersion {
-		t.Fatalf("migrated version = %d, want %d", version, stateDBVersion)
+	s1 := sessionRecord{
+		ID:                   "11111111-0000-4000-8000-000000000001",
+		ProjectKey:           project.Key,
+		SourcePath:           project.SourcePath,
+		Name:                 "shared-name",
+		RepoPath:             "/state/s1/workspace",
+		HomePath:             "/state/s1/home",
+		LogsPath:             "/state/s1/logs",
+		ContainerProjectPath: "/dev/archive-demo",
+		ContainerHome:        "/home/work",
+		ContainerName:        "work-11111111",
+		Runtime:              runtimeDocker,
+		WorkspaceMode:        workspaceModeWorktree,
+		Image:                "debian:13-slim",
+		Shell:                "/bin/bash",
+		Branch:               "work/shared-name-11111111",
+		Status:               sessionStatusRunning,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	if err := store.createSession(ctx, project, s1); err != nil {
+		t.Fatal(err)
 	}
 
-	session, err := store.getSession(context.Background(), "legacy-1")
+	// Archiving s1 frees "shared-name" immediately and hides s1 from default listSessions(false).
+	if err := store.archiveSession(ctx, s1.ID, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	active, err := store.listSessions(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if session.SourcePath != "/Users/dev/legacy" {
-		t.Fatalf("backfilled source path = %q", session.SourcePath)
+	if len(active) != 0 {
+		t.Fatalf("expected 0 active sessions after archive, got %d", len(active))
 	}
-	if session.WorkspaceMode != workspaceModeClone {
-		t.Fatalf("legacy workspace mode = %q, want clone", session.WorkspaceMode)
+	all, err := store.listSessions(ctx, true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if session.ContainerHome != defaultContainerHome {
-		t.Fatalf("legacy container home = %q, want %q", session.ContainerHome, defaultContainerHome)
+	if len(all) != 1 || all[0].Status != sessionStatusArchived {
+		t.Fatalf("expected 1 archived session, got %+v", all)
 	}
-	if len(session.AttachedRepos) != 0 {
-		t.Fatalf("legacy attached repos = %+v, want empty", session.AttachedRepos)
+
+	// Creating a new active session with the same name succeeds because of the partial unique index!
+	s2 := s1
+	s2.ID = "22222222-0000-4000-8000-000000000002"
+	s2.ContainerName = "work-22222222"
+	s2.RepoPath = "/state/s2/workspace"
+	s2.Branch = "work/shared-name-22222222"
+	if err := store.createSession(ctx, project, s2); err != nil {
+		t.Fatalf("expected archived name to be reusable, got: %v", err)
+	}
+
+	// Restoring s1 without --name fails with ExitConflict while s2 holds "shared-name".
+	if _, err := store.restoreSession(ctx, s1.ID, "", now.Add(2*time.Minute)); err == nil {
+		t.Fatal("expected restore collision while s2 holds shared-name")
+	}
+
+	// Restoring s1 with --name succeeds!
+	restored, err := store.restoreSession(ctx, s1.ID, "shared-name-old", now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("restore with new name failed: %v", err)
+	}
+	if restored.Name != "shared-name-old" || restored.Status != sessionStatusStopped {
+		t.Fatalf("restored = %+v", restored)
 	}
 }
 
@@ -149,7 +209,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 		Runtime:              runtimeDocker,
 		WorkspaceMode:        workspaceModeWorkspace,
 		AttachedRepos: []attachedRepo{
-			{Name: "api", SourcePath: "/Users/dev/example/api", WorktreePath: "/state/workspace/api", Branch: "work/feature-x-abcd1234", GitDir: "/Users/dev/example/api/.git"},
+			{Name: "api", SourcePath: "/Users/dev/example/api", WorktreePath: "/state/workspace/api", Branch: "work/feature-x-abcd1234"},
 		},
 		Image:     "debian:13-slim",
 		Shell:     "/bin/bash",
@@ -163,7 +223,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions, err := store.listSessions(ctx)
+	sessions, err := store.listSessions(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +243,7 @@ func TestStateStoreCreateListResolveUpdateAndDeleteSession(t *testing.T) {
 	}
 
 	// Update attached repos and status.
-	updatedRepos := append(session.AttachedRepos, attachedRepo{Name: "web", SourcePath: "/Users/dev/example/web", WorktreePath: "/state/workspace/web", Branch: session.Branch, GitDir: "/Users/dev/example/web/.git"})
+	updatedRepos := append(session.AttachedRepos, attachedRepo{Name: "web", SourcePath: "/Users/dev/example/web", WorktreePath: "/state/workspace/web", Branch: session.Branch})
 	if err := store.updateSessionAttachedRepos(ctx, session.ID, updatedRepos, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -220,100 +280,44 @@ func TestStateStoreMissingSession(t *testing.T) {
 	}
 }
 
-func TestStateStoreMigratesV2ToV3WithDuplicateNamesAndMetadata(t *testing.T) {
+func TestStateStoreActiveNameUniquenessAndMetadataRoundTrip(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	dbPath := stateDBPath(root)
-	if err := createPrivateFileIfMissing(dbPath, "state database"); err != nil {
-		t.Fatal(err)
-	}
-
-	rawDB, err := sql.Open("sqlite3", stateSQLiteDSN(dbPath))
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2Statements := []string{
-		`CREATE TABLE projects (
-	project_key TEXT PRIMARY KEY,
-	source_path TEXT NOT NULL UNIQUE,
-	created_at_unix INTEGER NOT NULL,
-	updated_at_unix INTEGER NOT NULL
-)`,
-		`CREATE TABLE sessions (
-	id TEXT PRIMARY KEY,
-	project_key TEXT NOT NULL REFERENCES projects(project_key) ON DELETE CASCADE,
-	source_path TEXT NOT NULL DEFAULT '',
-	name TEXT NOT NULL,
-	repo_path TEXT NOT NULL,
-	home_path TEXT NOT NULL,
-	logs_path TEXT NOT NULL,
-	container_project_path TEXT NOT NULL,
-	container_home TEXT NOT NULL DEFAULT '/home/work',
-	container_name TEXT NOT NULL UNIQUE,
-	runtime TEXT NOT NULL DEFAULT '',
-	workspace_mode TEXT NOT NULL DEFAULT 'worktree',
-	attached_repos_json TEXT NOT NULL DEFAULT '[]',
-	image TEXT NOT NULL,
-	shell TEXT NOT NULL,
-	branch TEXT NOT NULL,
-	status TEXT NOT NULL,
-	created_at_unix INTEGER NOT NULL,
-	updated_at_unix INTEGER NOT NULL
-)`,
-		`CREATE INDEX sessions_name_idx ON sessions(name)`,
-		`INSERT INTO projects VALUES ('--tmp-p--', '/tmp/p', 1700000000, 1700000000)`,
-		`INSERT INTO sessions VALUES ('older-1111', '--tmp-p--', '/tmp/p', 'dup', '/state/r1', '/state/h1', '/state/l1', '/dev/p', '/home/work', 'work-1', 'docker', 'worktree', '[]', 'img', '/bin/bash', 'b1', 'stopped', 1700000000, 1700000001)`,
-		`INSERT INTO sessions VALUES ('newer-2222', '--tmp-p--', '/tmp/p', 'dup', '/state/r2', '/state/h2', '/state/l2', '/dev/p', '/home/work', 'work-2', 'docker', 'worktree', '[]', 'img', '/bin/bash', 'b2', 'running', 1700000000, 1700000010)`,
-		`PRAGMA user_version = 2`,
-	}
-	for _, stmt := range v2Statements {
-		if _, err := rawDB.Exec(stmt); err != nil {
-			_ = rawDB.Close()
-			t.Fatal(err)
-		}
-	}
-	if err := rawDB.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	store, err := openStateStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.close() }()
 
-	version, err := readStateDBVersion(store.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if version != stateDBVersion {
-		t.Fatalf("version = %d, want %d", version, stateDBVersion)
-	}
-
 	ctx := context.Background()
-	newer, err := store.getSession(ctx, "newer-2222")
-	if err != nil {
+	now := time.Unix(1_800_000_000, 0)
+	proj := projectRecord{Key: "--tmp-p--", SourcePath: "/tmp/p", CreatedAt: now, UpdatedAt: now}
+	first := sessionRecord{
+		ID:                   "first-1111",
+		ProjectKey:           proj.Key,
+		SourcePath:           proj.SourcePath,
+		Name:                 "dup",
+		RepoPath:             "/state/r1",
+		HomePath:             "/state/h1",
+		LogsPath:             "/state/l1",
+		ContainerProjectPath: "/dev/p",
+		ContainerHome:        "/home/work",
+		ContainerName:        "work-1",
+		Image:                "img",
+		Shell:                "/bin/bash",
+		Branch:               "b1",
+		Status:               sessionStatusRunning,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	if err := store.createSession(ctx, proj, first); err != nil {
 		t.Fatal(err)
-	}
-	if newer.Name != "dup" {
-		t.Fatalf("newest duplicate session name = %q, want dup", newer.Name)
-	}
-	older, err := store.getSession(ctx, "older-1111")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if older.Name == "dup" {
-		t.Fatalf("older duplicate session should have been disambiguated, got %q", older.Name)
 	}
 
-	// Verify UNIQUE index prevents inserting a duplicate name.
-	now := time.Unix(1_800_000_000, 0)
-	err = store.createSession(ctx, projectRecord{Key: "--tmp-p--", SourcePath: "/tmp/p", CreatedAt: now, UpdatedAt: now}, sessionRecord{
+	// Verify partial UNIQUE index prevents inserting a second active session with the same name.
+	err = store.createSession(ctx, proj, sessionRecord{
 		ID:                   "third-3333",
-		ProjectKey:           "--tmp-p--",
-		SourcePath:           "/tmp/p",
+		ProjectKey:           proj.Key,
+		SourcePath:           proj.SourcePath,
 		Name:                 "dup",
 		RepoPath:             "/state/r3",
 		HomePath:             "/state/h3",
@@ -329,14 +333,14 @@ func TestStateStoreMigratesV2ToV3WithDuplicateNamesAndMetadata(t *testing.T) {
 		UpdatedAt:            now,
 	})
 	if err == nil {
-		t.Fatal("expected UNIQUE constraint error on duplicate session name")
+		t.Fatal("expected UNIQUE constraint error on duplicate active session name")
 	}
 
 	// Verify BaseCommit, Owner, and Labels round-trip.
 	meta := sessionRecord{
 		ID:                   "meta-4444",
-		ProjectKey:           "--tmp-p--",
-		SourcePath:           "/tmp/p",
+		ProjectKey:           proj.Key,
+		SourcePath:           proj.SourcePath,
 		Name:                 "with-meta",
 		RepoPath:             "/state/r4",
 		HomePath:             "/state/h4",
@@ -354,7 +358,7 @@ func TestStateStoreMigratesV2ToV3WithDuplicateNamesAndMetadata(t *testing.T) {
 		CreatedAt:            now,
 		UpdatedAt:            now,
 	}
-	if err := store.createSession(ctx, projectRecord{Key: "--tmp-p--", SourcePath: "/tmp/p", CreatedAt: now, UpdatedAt: now}, meta); err != nil {
+	if err := store.createSession(ctx, proj, meta); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := store.getSession(ctx, "meta-4444")

@@ -39,33 +39,14 @@ func (a *App) newDoctorCommand() *cobra.Command {
 	jsonOutput := false
 	strict := false
 	runtimeFlag := ""
-	host := ""
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check work configuration and local prerequisites",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, hostRuntime := a.loadOptionalConfig().ResolveHostAlias(host)
-				effectiveRuntime := runtimeFlag
-				if effectiveRuntime == "" {
-					effectiveRuntime = hostRuntime
-				}
-				remoteArgs := []string{"doctor"}
-				if effectiveRuntime != "" {
-					remoteArgs = append(remoteArgs, "--runtime", effectiveRuntime)
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-				}
-				if strict {
-					remoteArgs = append(remoteArgs, "--strict")
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
 			if runtimeFlag != "" {
 				if err := validateRuntimeName(runtimeFlag, false); err != nil {
-					return err
+					return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 				}
 			}
 			report := a.runDoctor(cmd.Context(), runtimeFlag)
@@ -85,7 +66,6 @@ func (a *App) newDoctorCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	cmd.Flags().BoolVar(&strict, "strict", false, "exit non-zero when warnings are present")
 	cmd.Flags().StringVar(&runtimeFlag, "runtime", "", "container runtime to check: auto, docker, or apple")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host")
 	return cmd
 }
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -24,6 +23,9 @@ const (
 	eventSessionKilled    = "session.killed"
 	eventSnapshotSaved    = "snapshot.saved"
 	eventSnapshotRestored = "snapshot.restored"
+	eventSessionArchived  = "session.archived"
+	eventSessionRestored  = "session.restored"
+	eventSessionPurged    = "session.purged"
 	eventSessionRemoved   = "session.removed"
 
 	eventFollowPollInterval = 200 * time.Millisecond
@@ -59,14 +61,19 @@ func ensureEventsSchemaInTx(tx *sql.Tx) error {
 	return nil
 }
 
-func (s *stateStore) appendEvent(
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func appendEventWithExecer(
 	ctx context.Context,
+	execer sqlExecer,
 	sessionID string,
 	sessionName string,
 	eventType string,
 	payload map[string]any,
 ) (int64, error) {
-	if s == nil || s.db == nil {
+	if execer == nil {
 		return 0, errors.New("state store is not initialized")
 	}
 	trimmedID := strings.TrimSpace(sessionID)
@@ -86,7 +93,7 @@ func (s *stateStore) appendEvent(
 	}
 
 	createdAt := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `INSERT INTO session_events(
+	res, err := execer.ExecContext(ctx, `INSERT INTO session_events(
 	session_id, session_name, type, payload_json, created_at
 ) VALUES (?, ?, ?, ?, ?)`, trimmedID, trimmedName, trimmedType, payloadJSON, createdAt)
 	if err != nil {
@@ -97,6 +104,30 @@ func (s *stateStore) appendEvent(
 		return 0, fmt.Errorf("read inserted event id: %w", err)
 	}
 	return id, nil
+}
+
+func appendEventInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	sessionName string,
+	eventType string,
+	payload map[string]any,
+) (int64, error) {
+	return appendEventWithExecer(ctx, tx, sessionID, sessionName, eventType, payload)
+}
+
+func (s *stateStore) appendEvent(
+	ctx context.Context,
+	sessionID string,
+	sessionName string,
+	eventType string,
+	payload map[string]any,
+) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("state store is not initialized")
+	}
+	return appendEventWithExecer(ctx, s.db, sessionID, sessionName, eventType, payload)
 }
 
 func (s *stateStore) listEvents(
@@ -165,39 +196,10 @@ func unmarshalEventPayload(raw string) (map[string]any, error) {
 	return payload, nil
 }
 
-type eventsRemoteArgsSpec struct {
-	SessionRef string
-	AfterID    int64
-	Limit      int
-	Follow     bool
-	JSONOutput bool
-}
-
-func buildEventsRemoteArgs(spec eventsRemoteArgsSpec) []string {
-	args := []string{"events"}
-	if strings.TrimSpace(spec.SessionRef) != "" {
-		args = append(args, strings.TrimSpace(spec.SessionRef))
-	}
-	if spec.AfterID > 0 {
-		args = append(args, "--after", strconv.FormatInt(spec.AfterID, 10))
-	}
-	if spec.Limit > 0 {
-		args = append(args, "--limit", strconv.Itoa(spec.Limit))
-	}
-	if spec.Follow {
-		args = append(args, "--follow")
-	}
-	if spec.JSONOutput {
-		args = append(args, "--json")
-	}
-	return args
-}
-
 func (a *App) newEventsCommand() *cobra.Command {
 	var afterID int64
 	var limit int
 	var follow bool
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -218,24 +220,6 @@ func (a *App) newEventsCommand() *cobra.Command {
 			var sessionRef string
 			if len(args) == 1 {
 				sessionRef = strings.TrimSpace(args[0])
-			}
-
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := buildEventsRemoteArgs(eventsRemoteArgsSpec{
-					SessionRef: sessionRef,
-					AfterID:    afterID,
-					Limit:      limit,
-					Follow:     follow,
-					JSONOutput: jsonOutput,
-				})
-				if follow {
-					return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-				}
-				if jsonOutput {
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
 			}
 
 			cfg, err := a.loadConfig()
@@ -272,7 +256,6 @@ func (a *App) newEventsCommand() *cobra.Command {
 	cmd.Flags().Int64Var(&afterID, "after", 0, "return only events with ID greater than this cursor")
 	cmd.Flags().IntVar(&limit, "limit", 0, "maximum number of events to return (0 for unlimited)")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream new events continuously as they are recorded")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output (JSON array in one-shot mode, NDJSON with --follow)")
 	return cmd
 }

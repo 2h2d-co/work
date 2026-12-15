@@ -1,54 +1,18 @@
 package work
 
 import (
-	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
-	currentClientProtocol    = 1
+	currentClientProtocol    = 2
 	clientProtocolFlag       = "--client-protocol"
 	remoteStderrCaptureLimit = 16 * 1024
-	remoteErrorNonceEnv      = "WORK_REMOTE_ERROR_NONCE"
-	remoteErrorFramePrefix   = "__WORK_ERR__:"
 )
-
-type remoteErrorNonceCtxKey struct{}
-
-func newRemoteErrorNonce() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("generate remote error nonce: %w", err)
-	}
-	return hex.EncodeToString(raw[:]), nil
-}
-
-func withRemoteErrorNonce(ctx context.Context, nonce string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if strings.TrimSpace(nonce) == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, remoteErrorNonceCtxKey{}, strings.TrimSpace(nonce))
-}
-
-func remoteErrorNonceFromContextOrEnv(ctx context.Context) string {
-	if ctx != nil {
-		if val, ok := ctx.Value(remoteErrorNonceCtxKey{}).(string); ok && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val)
-		}
-	}
-	return strings.TrimSpace(os.Getenv(remoteErrorNonceEnv))
-}
 
 func decodeErrorEnvelopeBytes(raw []byte) (ErrorEnvelope, bool) {
 	var env ErrorEnvelope
@@ -59,39 +23,6 @@ func decodeErrorEnvelopeBytes(raw []byte) (ErrorEnvelope, bool) {
 		return ErrorEnvelope{}, false
 	}
 	return env, true
-}
-
-func writeRemoteJSONError(w io.Writer, err error, nonce string) {
-	if err == nil {
-		return
-	}
-	cleanNonce := strings.TrimSpace(nonce)
-	if cleanNonce == "" {
-		_ = WriteCLIError(w, err, true)
-		return
-	}
-	exitCode := ExitCodeForError(err)
-	if w == nil || IsAlreadyReportedError(err) {
-		return
-	}
-	payload, marshalErr := json.Marshal(ErrorEnvelope{
-		Error: ErrorEnvelopeDetail{
-			Code:     ErrorCodeForError(err),
-			ExitCode: exitCode,
-			Message:  err.Error(),
-		},
-	})
-	if marshalErr != nil {
-		_ = WriteCLIError(w, err, false)
-		return
-	}
-	line := make([]byte, 0, len(remoteErrorFramePrefix)+len(cleanNonce)+1+len(payload)+1)
-	line = append(line, remoteErrorFramePrefix...)
-	line = append(line, cleanNonce...)
-	line = append(line, ':')
-	line = append(line, payload...)
-	line = append(line, '\n')
-	_, _ = w.Write(line)
 }
 
 func prependClientProtocolArgs(args []string) []string {
@@ -110,12 +41,24 @@ func validateClientProtocol(version int) error {
 	if version < 0 {
 		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid %s %d: must be >= 0", clientProtocolFlag, version), nil)
 	}
-	if version == 0 || version <= currentClientProtocol {
+	if version == 0 || version == currentClientProtocol {
 		return nil
+	}
+	if version < currentClientProtocol {
+		return newCLIError(
+			ExitRuntimeUnavailable,
+			ErrCodeProtocolMismatch,
+			fmt.Sprintf(
+				"client protocol v%d is older than required protocol v%d on this host; upgrade the local work client to match this host",
+				version,
+				currentClientProtocol,
+			),
+			nil,
+		)
 	}
 	return newCLIError(
 		ExitRuntimeUnavailable,
-		ErrCodeTransportError,
+		ErrCodeProtocolMismatch,
 		fmt.Sprintf(
 			"client protocol v%d is newer than supported protocol v%d on this host; upgrade work on this host to match the client version",
 			version,
@@ -153,7 +96,7 @@ func translateRemoteProtocolError(host string, err error, stderrOutput string) e
 	if mismatch := extractRemoteProtocolMismatchLine(combined); mismatch != "" {
 		return newCLIError(
 			ExitRuntimeUnavailable,
-			ErrCodeTransportError,
+			ErrCodeProtocolMismatch,
 			fmt.Sprintf("remote work on %s rejected client protocol v%d: %s", host, currentClientProtocol, mismatch),
 			err,
 		)
@@ -172,7 +115,8 @@ func extractRemoteProtocolMismatchLine(output string) string {
 		}
 		line = strings.TrimPrefix(line, "Error:")
 		line = strings.TrimSpace(line)
-		if strings.Contains(line, "client protocol v") && strings.Contains(line, "supported protocol v") {
+		if strings.Contains(line, "client protocol v") &&
+			(strings.Contains(line, "supported protocol v") || strings.Contains(line, "required protocol v")) {
 			return line
 		}
 	}

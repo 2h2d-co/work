@@ -37,49 +37,19 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func hasNonEmptyTrimmedString(items []string) bool {
-	for _, s := range items {
-		if strings.TrimSpace(s) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func projectConfigHasCustomDepOverrides(cfg ProjectConfig) bool {
-	for _, auto := range cfg.Deps.Auto {
-		if strings.TrimSpace(auto.Command) != "" ||
-			strings.TrimSpace(auto.Lockfile) != "" ||
-			hasNonEmptyTrimmedString(auto.Paths) {
-			return true
-		}
-	}
-	for _, target := range cfg.Deps.Targets {
-		if strings.TrimSpace(target.Command) != "" ||
-			strings.TrimSpace(target.Lockfile) != "" ||
-			hasNonEmptyTrimmedString(target.Paths) {
-			return true
-		}
-	}
-	return false
-}
-
 // childRepoConfigRequiresTrust reports whether a child repository's work.toml
-// defines behavior active for child repos (on_attach hooks or custom [deps]
-// commands, paths, or lockfiles) that requires explicit user trust.
-// Container-level fields (image, containerfile, shell, runtime, ssh, on_create,
-// on_start) are ignored for child repos and do not require trust.
+// defines behavior active for child repos (on_attach hooks) that requires
+// explicit user trust. Container-level fields (image, containerfile, shell,
+// runtime, ssh, on_create, on_start) are ignored for child repos and do not
+// require trust.
 func childRepoConfigRequiresTrust(cfg ProjectConfig) bool {
-	if len(cfg.effectiveOnAttachHooks()) > 0 {
-		return true
-	}
-	return projectConfigHasCustomDepOverrides(cfg)
+	return len(cfg.effectiveOnAttachHooks()) > 0
 }
 
 // projectConfigRequiresTrust reports whether a project's work.toml defines
 // executable or privileged behavior (lifecycle hooks/init commands, custom
-// [deps] overrides, custom container image/containerfile/shell/runtime/
-// canonical_root/home, or enabling SSH) that requires explicit user trust.
+// container image/containerfile/shell/runtime/canonical_root/home, or enabling
+// SSH) that requires explicit user trust.
 func projectConfigRequiresTrust(cfg ProjectConfig) bool {
 	if cfg.hasConfiguredHooks() {
 		return true
@@ -95,12 +65,27 @@ func projectConfigRequiresTrust(cfg ProjectConfig) bool {
 	if cfg.Container.SSH != nil && *cfg.Container.SSH {
 		return true
 	}
-	return projectConfigHasCustomDepOverrides(cfg)
+	return false
 }
 
 func canonicalWorkTOMLPath(root string) (string, error) {
-	cleaned := filepath.Clean(filepath.Join(root, "work.toml"))
-	return evalSymlinksOrAbs(cleaned)
+	canonicalRoot, err := evalSymlinksOrAbs(root)
+	if err != nil {
+		return "", err
+	}
+	cleaned := filepath.Clean(filepath.Join(canonicalRoot, "work.toml"))
+	info, lstatErr := os.Lstat(cleaned)
+	if lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refuse symlinked project config %s", cleaned)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("project config %s must be a regular file", cleaned)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return "", fmt.Errorf("stat project config %s: %w", cleaned, lstatErr)
+	}
+	return cleaned, nil
 }
 
 func isPathInTrustedRoots(cfg *Config, canonicalFile string) bool {
@@ -240,50 +225,49 @@ func resolveWorkTOMLTarget(arg string, mustExist bool) (string, error) {
 	if info.IsDir() {
 		candidate = filepath.Join(expanded, "work.toml")
 	}
-	fileInfo, err := os.Stat(candidate)
+	fileInfo, err := os.Lstat(candidate)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if !mustExist {
-				return evalSymlinksOrAbs(candidate)
+				canonicalDir, dirErr := evalSymlinksOrAbs(filepath.Dir(candidate))
+				if dirErr != nil {
+					return "", dirErr
+				}
+				return filepath.Join(canonicalDir, filepath.Base(candidate)), nil
 			}
 			return "", fmt.Errorf("no work.toml found at %s", candidate)
 		}
 		return "", fmt.Errorf("stat %s: %w", candidate, err)
 	}
+	if fileInfo.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refuse symlinked project config %s", candidate)
+	}
 	if fileInfo.IsDir() {
 		return "", fmt.Errorf("%s is a directory, not a work.toml file", candidate)
 	}
-	return evalSymlinksOrAbs(candidate)
+	if !fileInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", candidate)
+	}
+	canonicalDir, err := evalSymlinksOrAbs(filepath.Dir(candidate))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(canonicalDir, filepath.Base(candidate)), nil
 }
 
 func (a *App) newTrustCommand() *cobra.Command {
 	var list bool
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:     "trust [PATH]",
 		Short:   "Trust a repository's work.toml configuration or list trusted configs",
-		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, custom dependency commands, or custom container image, shell, runtime, canonical_root, home, SSH, or Containerfile. Defaults to the current directory.",
+		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, or custom container image, shell, runtime, canonical_root, home, SSH, or Containerfile. Defaults to the current directory.",
 		Example: "  work trust\n  work trust ~/dev/my-repo\n  work trust --list --json",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if list && len(args) > 0 {
-				return errors.New("cannot specify PATH with --list")
-			}
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"trust"}
-				if list {
-					remoteArgs = append(remoteArgs, "--list")
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-				}
-				if len(args) == 1 {
-					remoteArgs = append(remoteArgs, args[0])
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "cannot specify PATH with --list", nil)
 			}
 
 			cfg, err := a.loadConfig()
@@ -350,13 +334,11 @@ func (a *App) newTrustCommand() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&list, "list", false, "list all trusted work.toml paths and SHA-256 hashes")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }
 
 func (a *App) newUntrustCommand() *cobra.Command {
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -366,18 +348,6 @@ func (a *App) newUntrustCommand() *cobra.Command {
 		Example: "  work untrust\n  work untrust ~/dev/my-repo",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"untrust"}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-				}
-				if len(args) == 1 {
-					remoteArgs = append(remoteArgs, args[0])
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
-
 			cfg, err := a.loadConfig()
 			if err != nil {
 				return err
@@ -415,7 +385,6 @@ func (a *App) newUntrustCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
 }

@@ -27,23 +27,22 @@ type sessionManifestRepo struct {
 }
 
 type sessionManifest struct {
-	SchemaVersion       int                   `json:"schema_version"`
-	SessionID           string                `json:"session_id"`
-	Name                string                `json:"name"`
-	WorkspaceMode       string                `json:"workspace_mode"`
-	IsolationMode       string                `json:"isolation_mode"`
-	Profile             string                `json:"profile,omitempty"`
-	Offline             bool                  `json:"offline"`
-	CanonicalPath       string                `json:"canonical_path"`
-	ContainerHome       string                `json:"container_home"`
-	Branch              string                `json:"branch"`
-	BaseCommit          string                `json:"base_commit"`
-	Owner               string                `json:"owner"`
-	Labels              map[string]string     `json:"labels"`
-	AttachedRepos       []sessionManifestRepo `json:"attached_repos"`
-	AvailableRepos      []string              `json:"available_repos"`
-	ControlAttachHelper string                `json:"control_attach_helper,omitempty"`
-	UpdatedAt           string                `json:"updated_at"`
+	SchemaVersion  int                   `json:"schema_version"`
+	SessionID      string                `json:"session_id"`
+	Name           string                `json:"name"`
+	WorkspaceMode  string                `json:"workspace_mode"`
+	IsolationMode  string                `json:"isolation_mode"`
+	Profile        string                `json:"profile,omitempty"`
+	Offline        bool                  `json:"offline"`
+	CanonicalPath  string                `json:"canonical_path"`
+	ContainerHome  string                `json:"container_home"`
+	Branch         string                `json:"branch"`
+	BaseCommit     string                `json:"base_commit"`
+	Owner          string                `json:"owner"`
+	Labels         map[string]string     `json:"labels"`
+	AttachedRepos  []sessionManifestRepo `json:"attached_repos"`
+	AvailableRepos []string              `json:"available_repos"`
+	UpdatedAt      string                `json:"updated_at"`
 }
 
 func sessionManifestDir(stateRoot string, session sessionRecord) string {
@@ -109,29 +108,23 @@ func buildSessionManifest(cfg *Config, session sessionRecord) sessionManifest {
 		updatedAt = time.Now()
 	}
 
-	var controlHelper string
-	if sessionControlEnabled(cfg, session) {
-		controlHelper = containerControlAttachHelperPath
-	}
-
 	return sessionManifest{
-		SchemaVersion:       sessionManifestSchemaVersion,
-		SessionID:           session.ID,
-		Name:                session.Name,
-		WorkspaceMode:       session.WorkspaceMode,
-		IsolationMode:       effectiveSessionIsolationMode(session),
-		Profile:             strings.TrimSpace(session.Profile),
-		Offline:             effectiveSessionOffline(cfg, session),
-		CanonicalPath:       session.ContainerProjectPath,
-		ContainerHome:       containerHome,
-		Branch:              session.Branch,
-		BaseCommit:          session.BaseCommit,
-		Owner:               session.Owner,
-		Labels:              labels,
-		AttachedRepos:       attached,
-		AvailableRepos:      available,
-		ControlAttachHelper: controlHelper,
-		UpdatedAt:           updatedAt.UTC().Format(time.RFC3339),
+		SchemaVersion:  sessionManifestSchemaVersion,
+		SessionID:      session.ID,
+		Name:           session.Name,
+		WorkspaceMode:  session.WorkspaceMode,
+		IsolationMode:  "private",
+		Profile:        strings.TrimSpace(session.Profile),
+		Offline:        effectiveSessionOffline(cfg, session),
+		CanonicalPath:  session.ContainerProjectPath,
+		ContainerHome:  containerHome,
+		Branch:         session.Branch,
+		BaseCommit:     session.BaseCommit,
+		Owner:          session.Owner,
+		Labels:         labels,
+		AttachedRepos:  attached,
+		AvailableRepos: available,
+		UpdatedAt:      updatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -173,15 +166,12 @@ func writeSessionManifest(stateRoot string, cfg *Config, session sessionRecord) 
 	if err := atomicWriteFileWithMode(manifestPath, data, fileMode); err != nil {
 		return "", fmt.Errorf("write session manifest %s: %w", manifestPath, err)
 	}
-	if err := writeControlAttachHelper(dir, sessionControlEnabled(cfg, session)); err != nil {
-		return "", err
-	}
 	return dir, nil
 }
 
 func atomicWriteFileWithMode(path string, data []byte, mode os.FileMode) (err error) {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	tmp, err := os.CreateTemp(dir, ".work-tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}

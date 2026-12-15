@@ -3,10 +3,8 @@ package work
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -35,6 +33,7 @@ type sessionStatusOutput struct {
 	Repos               []repoGitStatus   `json:"repos"`
 	ControlFilesDirty   bool              `json:"control_files_dirty,omitempty"`
 	ChangedControlFiles []string          `json:"changed_control_files,omitempty"`
+	ControlFilesError   string            `json:"control_files_error,omitempty"`
 }
 
 func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sessions []sessionRecord) []sessionRecord {
@@ -67,6 +66,9 @@ func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sess
 	reconciled := make([]sessionRecord, len(sessions))
 	copy(reconciled, sessions)
 	for i := range reconciled {
+		if reconciled[i].Status == sessionStatusArchived {
+			continue
+		}
 		if strings.TrimSpace(reconciled[i].ContainerName) == "" {
 			continue
 		}
@@ -78,7 +80,13 @@ func (a *App) reconcileSessionsLiveStatus(ctx context.Context, cfg *Config, sess
 		if err != nil {
 			continue
 		}
-		reconciled[i].Status = string(state)
+		// Stateless 2-state containers are removed when stopped/killed; map an
+		// absent container on an active session to "stopped" rather than "missing".
+		if state == containerStateMissing {
+			reconciled[i].Status = sessionStatusStopped
+		} else {
+			reconciled[i].Status = string(state)
+		}
 	}
 	return reconciled
 }
@@ -91,57 +99,65 @@ func (a *App) inspectPortsForSessionStatus(ctx context.Context, cfg *Config, ses
 	if err != nil || rt.Available(ctx) != nil {
 		return nil
 	}
-	return a.inspectSessionPublishedPorts(ctx, cfg, rt, session, false, false)
+	return a.inspectSessionPublishedPorts(ctx, cfg, rt, session)
 }
 
-func buildSessionStatusOutput(ctx context.Context, stateRoot string, session sessionRecord, host string, ports []publishedPort) sessionStatusOutput {
+func (a *App) buildSessionStatusOutput(ctx context.Context, cfg *Config, session sessionRecord, host string, ports []publishedPort) sessionStatusOutput {
 	if host == "" {
 		host = "local"
 	}
-	isolationMode := effectiveRepoGitIsolationMode(session)
+
 	sessionRepos := sessionReposForSnapshot(session)
-	repos := make([]repoGitStatus, 0, len(sessionRepos))
-	for _, repo := range sessionRepos {
-		checkedRepo := repo
-		var st repoGitStatus
-		var err error
-		if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
-			canonicalRoot, rel, relErr := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
-			if relErr != nil {
-				err = relErr
-			} else if rel == "." {
-				checkedRepo.WorktreePath = canonicalRoot
+	var repos []repoGitStatus
+	var controlFilesDirty bool
+	var changedControlFiles []string
+	var controlFilesError string
+
+	image := strings.TrimSpace(session.Image)
+	if image == "" && cfg != nil {
+		image = cfg.Container.BaseImage
+	}
+
+	var inspectErr error
+	if len(sessionRepos) > 0 || session.WorkspaceMode == workspaceModeWorkspace {
+		rt, rtErr := a.resolveSessionRuntime(ctx, cfg, session, "")
+		if rtErr != nil {
+			inspectErr = rtErr
+		} else if availErr := rt.Available(ctx); availErr != nil {
+			inspectErr = availErr
+		} else {
+			res, sErr := inspectSessionWorkspaceInSandbox(ctx, rt, image, session)
+			if sErr != nil {
+				inspectErr = sErr
 			} else {
-				checkedRepo.WorktreePath = filepath.Join(canonicalRoot, rel)
+				repos = res.Repos
+				controlFilesDirty = res.ControlFilesDirty
+				changedControlFiles = res.ChangedControlFiles
+				controlFilesError = res.ControlFilesError
 			}
 		}
-		if err == nil {
-			st, err = inspectRepoGitStatus(ctx, isolationMode, checkedRepo, session.BaseCommit)
-		}
-		if err != nil {
-			// Preserve repo metadata and surface inspection failures instead of reporting clean.
-			st = repoGitStatus{
+	}
+
+	if inspectErr != nil {
+		repos = make([]repoGitStatus, 0, len(sessionRepos))
+		for _, repo := range sessionRepos {
+			repos = append(repos, repoGitStatus{
 				Name:            repo.Name,
 				Branch:          repo.Branch,
 				BaseCommit:      repo.BaseCommit,
 				Status:          repoStatusUnknown,
 				ChangedFiles:    []string{},
-				InspectionError: err.Error(),
-			}
+				InspectionError: inspectErr.Error(),
+			})
 		}
-		repos = append(repos, st)
-	}
-	var controlFilesDirty bool
-	var changedControlFiles []string
-	if strings.TrimSpace(stateRoot) != "" && session.WorkspaceMode == workspaceModeWorkspace {
-		cfChanges, cfErr := inspectWorkspaceControlFileChanges(sessionDirForRecord(stateRoot, session), session)
-		if cfErr != nil {
-			controlFilesDirty = true
-		} else if cfChanges.Dirty() {
-			controlFilesDirty = true
-			changedControlFiles = cfChanges.AllChanged()
+		if session.WorkspaceMode == workspaceModeWorkspace {
+			controlFilesError = inspectErr.Error()
 		}
 	}
+	if repos == nil {
+		repos = []repoGitStatus{}
+	}
+
 	return sessionStatusOutput{
 		ID:                  session.ID,
 		Name:                session.Name,
@@ -164,11 +180,11 @@ func buildSessionStatusOutput(ctx context.Context, stateRoot string, session ses
 		Repos:               repos,
 		ControlFilesDirty:   controlFilesDirty,
 		ChangedControlFiles: changedControlFiles,
+		ControlFilesError:   controlFilesError,
 	}
 }
 
 func (a *App) newStatusCommand() *cobra.Command {
-	var host string
 	var allHosts bool
 	var jsonOutput bool
 
@@ -178,32 +194,13 @@ func (a *App) newStatusCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if allHosts {
-				if cmd.Flags().Changed("host") || strings.TrimSpace(host) != "" {
-					return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--all-hosts cannot be combined with --host", nil)
-				}
 				if len(args) > 0 {
 					return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--all-hosts cannot be combined with a SESSION argument", nil)
 				}
 				return a.runAllHostsStatus(cmd.Context(), jsonOutput)
 			}
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"status"}
-				if len(args) == 1 {
-					remoteArgs = append(remoteArgs, args[0])
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-					return a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
 
 			cfg, err := a.loadConfig()
-			if err != nil {
-				return err
-			}
-			stateRoot, err := cfg.StateRootPath()
 			if err != nil {
 				return err
 			}
@@ -220,7 +217,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 				}
 				reconciled := a.reconcileSessionsLiveStatus(cmd.Context(), cfg, []sessionRecord{session})
 				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, reconciled[0])
-				out := buildSessionStatusOutput(cmd.Context(), stateRoot, reconciled[0], "local", ports)
+				out := a.buildSessionStatusOutput(cmd.Context(), cfg, reconciled[0], "local", ports)
 				if jsonOutput {
 					return json.NewEncoder(a.out).Encode(out)
 				}
@@ -228,7 +225,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 				return nil
 			}
 
-			sessions, err := store.listSessions(cmd.Context())
+			sessions, err := store.listSessions(cmd.Context(), false)
 			if err != nil {
 				return err
 			}
@@ -236,7 +233,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 			results := make([]sessionStatusOutput, 0, len(reconciled))
 			for _, session := range reconciled {
 				ports := a.inspectPortsForSessionStatus(cmd.Context(), cfg, session)
-				results = append(results, buildSessionStatusOutput(cmd.Context(), stateRoot, session, "local", ports))
+				results = append(results, a.buildSessionStatusOutput(cmd.Context(), cfg, session, "local", ports))
 			}
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(results)
@@ -254,7 +251,6 @@ func (a *App) newStatusCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&allHosts, "all-hosts", false, "query local and all configured remote hosts in parallel")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
@@ -301,9 +297,15 @@ func (a *App) printSessionStatusWithHost(s sessionStatusOutput, hostPrefix strin
 		default:
 			state = repoStatusClean
 		}
-		_, _ = fmt.Fprintf(a.out, "  repo %-20s branch=%-24s ahead=%d behind=%d %s\n", r.Name, r.Branch, r.Ahead, r.Behind, state)
+		branchLabel := r.Branch
+		if branchLabel == "" {
+			branchLabel = "(detached)"
+		}
+		_, _ = fmt.Fprintf(a.out, "  repo %-20s branch=%-24s ahead=%d behind=%d %s\n", r.Name, branchLabel, r.Ahead, r.Behind, state)
 	}
-	if s.ControlFilesDirty || len(s.ChangedControlFiles) > 0 {
+	if s.ControlFilesError != "" {
+		_, _ = fmt.Fprintf(a.out, "  control-files unknown (%s)\n", s.ControlFilesError)
+	} else if s.ControlFilesDirty || len(s.ChangedControlFiles) > 0 {
 		if len(s.ChangedControlFiles) > 0 {
 			_, _ = fmt.Fprintf(a.out, "  control-files dirty (%d changed: %s)\n", len(s.ChangedControlFiles), strings.Join(s.ChangedControlFiles, ", "))
 		} else {
@@ -315,35 +317,16 @@ func (a *App) printSessionStatusWithHost(s sessionStatusOutput, hostPrefix strin
 func (a *App) newDiffCommand() *cobra.Command {
 	var repoFilter []string
 	var statOnly bool
-	var host string
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "diff SESSION",
-		Short: "Show multi-repo Git diff across attached worktrees in a session",
+		Short: "Show multi-repo Git diff across attached repositories in a session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionRef := args[0]
-			if isRemoteHost(host) {
-				sshTarget, forwardAgent, _ := a.loadOptionalConfig().ResolveHostAlias(host)
-				remoteArgs := []string{"diff", sessionRef}
-				for _, r := range parseRepoList(repoFilter) {
-					remoteArgs = append(remoteArgs, "--repo", r)
-				}
-				if statOnly {
-					remoteArgs = append(remoteArgs, "--stat")
-				}
-				if jsonOutput {
-					remoteArgs = append(remoteArgs, "--json")
-				}
-				return a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, false, forwardAgent, remoteArgs)
-			}
 
 			cfg, err := a.loadConfig()
-			if err != nil {
-				return err
-			}
-			stateRoot, err := cfg.StateRootPath()
 			if err != nil {
 				return err
 			}
@@ -363,48 +346,27 @@ func (a *App) newDiffCommand() *cobra.Command {
 				return err
 			}
 
-			isolationMode := effectiveRepoGitIsolationMode(session)
-			result := make(map[string]repoDiffOutput, len(selected)+1)
-			names := make([]string, 0, len(selected)+1)
-			for _, repo := range selected {
-				checkedRepo := repo
-				if strings.TrimSpace(session.RepoPath) != "" && strings.TrimSpace(repo.WorktreePath) != "" {
-					canonicalRoot, rel, relErr := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
-					if relErr != nil {
-						return fmt.Errorf("validate repo %q path: %w", repo.Name, relErr)
-					}
-					if rel == "." {
-						checkedRepo.WorktreePath = canonicalRoot
-					} else {
-						checkedRepo.WorktreePath = filepath.Join(canonicalRoot, rel)
-					}
-				}
-				diffOut, diffErr := computeRepoGitDiff(cmd.Context(), isolationMode, checkedRepo, session.BaseCommit, statOnly)
-				if diffErr != nil {
-					return diffErr
-				}
-				result[repo.Name] = diffOut
-				names = append(names, repo.Name)
+			rt, err := a.resolveSessionRuntime(cmd.Context(), cfg, session, "")
+			if err != nil {
+				return classifyRuntimeResolveError(err)
 			}
-			var controlKey string
-			if len(parseRepoList(repoFilter)) == 0 && session.WorkspaceMode == workspaceModeWorkspace {
-				cfChanges, cfErr := inspectWorkspaceControlFileChanges(sessionDirForRecord(stateRoot, session), session)
-				if cfErr != nil {
-					if !errors.Is(cfErr, errControlFilesManifestMissing) {
-						return cfErr
-					}
-				} else if cfChanges.Dirty() {
-					cfDiff, diffErr := computeWorkspaceControlFilesDiff(cmd.Context(), session, cfChanges, statOnly)
-					if diffErr != nil {
-						return diffErr
-					}
-					controlKey = controlFilesDiffKey
-					if _, exists := result[controlKey]; exists {
-						controlKey = "(" + controlFilesDiffKey + ")"
-					}
-					result[controlKey] = cfDiff
-					names = append(names, controlKey)
-				}
+			if err := rt.Available(cmd.Context()); err != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			}
+			image := strings.TrimSpace(session.Image)
+			if image == "" {
+				image = cfg.Container.BaseImage
+			}
+
+			includeControl := len(parseRepoList(repoFilter)) == 0 && session.WorkspaceMode == workspaceModeWorkspace
+			result, controlKey, err := diffSessionWorkspaceInSandbox(cmd.Context(), rt, image, session, selected, includeControl, statOnly)
+			if err != nil {
+				return err
+			}
+
+			names := make([]string, 0, len(result))
+			for name := range result {
+				names = append(names, name)
 			}
 			sort.Strings(names)
 
@@ -420,8 +382,10 @@ func (a *App) newDiffCommand() *cobra.Command {
 					}
 					if controlKey != "" && name == controlKey {
 						_, _ = fmt.Fprintln(a.out, "=== control-files ===")
-					} else {
+					} else if entry.Branch != "" {
 						_, _ = fmt.Fprintf(a.out, "=== %s (%s) ===\n", name, entry.Branch)
+					} else {
+						_, _ = fmt.Fprintf(a.out, "=== %s (detached HEAD) ===\n", name)
 					}
 				}
 				if statOnly {
@@ -436,7 +400,6 @@ func (a *App) newDiffCommand() *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&repoFilter, "repo", nil, "limit diff to specific attached repository name(s)")
 	cmd.Flags().BoolVar(&statOnly, "stat", false, "show diffstat summary only")
-	cmd.Flags().StringVar(&host, "host", "", "run command on a remote SSH host or configured host alias")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output keyed by repository name")
 	return cmd
 }
@@ -458,7 +421,7 @@ func selectReposForDiff(attached []attachedRepo, filter []string) ([]attachedRep
 		}
 		repo, ok := byName[name]
 		if !ok {
-			return nil, fmt.Errorf("repository %q is not attached to this session", name)
+			return nil, newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("repository %q is not attached to this session", name), nil)
 		}
 		seen[name] = struct{}{}
 		selected = append(selected, repo)

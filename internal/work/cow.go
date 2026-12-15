@@ -142,13 +142,23 @@ func cloneFileCoW(srcPath string, dstPath string, perm os.FileMode) error {
 // cloneFileBetweenRoots copies a regular file from srcRoot/srcName into
 // dstRoot/dstName using FD-pinned descriptors (O_NOFOLLOW on source, atomic
 // temp-file + Rename inside dstRoot), preferring native CoW cloning when
-// supported.
+// supported and rejecting symlink or directory destinations.
 func cloneFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
 	if err := validateRootEntryName(srcName); err != nil {
 		return err
 	}
 	if err := validateRootEntryName(dstName); err != nil {
 		return err
+	}
+	if existing, lstatErr := dstRoot.Lstat(dstName); lstatErr == nil {
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("destination %q must not be a symlink", dstName)
+		}
+		if existing.IsDir() {
+			return fmt.Errorf("destination %q is a directory", dstName)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
 	}
 	in, err := srcRoot.OpenFile(srcName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -179,7 +189,7 @@ func cloneFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, d
 	if err != nil {
 		return err
 	}
-	tmpName := "." + dstName + "." + suffix + ".tmp"
+	tmpName := ".work-tmp-" + suffix
 	defer func() {
 		if removeErr := dstRoot.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			err = errors.Join(err, removeErr)
@@ -224,10 +234,51 @@ func validateInternalRelativeSymlink(relDir string, target string) error {
 	return nil
 }
 
+func validateContainerAbsSymlinkTarget(target string) error {
+	if target == "" || strings.ContainsRune(target, '\x00') || !strings.HasPrefix(target, "/") {
+		return fmt.Errorf("symlink target %q must be a clean absolute path", target)
+	}
+	return nil
+}
+
+func hardlinkKeyForInfo(info os.FileInfo) (string, bool) {
+	if info == nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink <= 1 {
+		return "", false
+	}
+	return fmt.Sprintf("%d:%d", stat.Dev, stat.Ino), true
+}
+
 // cloneTreeBetweenRoots recursively clones regular files, directories, and
 // internal relative symlinks from srcRoot into dstRoot strictly through
 // FD-pinned *os.Root handles without ever following symlinks during traversal.
 func cloneTreeBetweenRoots(srcRoot *os.Root, dstRoot *os.Root, relDir string) error {
+	return cloneTreeBetweenRootsWithOptions(srcRoot, dstRoot, relDir, false)
+}
+
+// cloneTreeBetweenRootsWithOptions recursively clones a directory tree through
+// FD-pinned *os.Root handles (never following symlinks on the host), restoring
+// exact directory permissions and preserving hardlinks. When allowAbsSymlinks
+// is true (used strictly by builder-only dependency cache capture/apply), clean
+// container-absolute symlink targets such as /mise/installs/python/.../python3
+// are preserved without ever resolving them on the host.
+func cloneTreeBetweenRootsWithOptions(srcRoot *os.Root, dstRoot *os.Root, relDir string, allowAbsSymlinks bool) error {
+	hardlinks := make(map[string]string)
+	return cloneTreeBetweenRootsRec(srcRoot, dstRoot, dstRoot, relDir, "", allowAbsSymlinks, hardlinks)
+}
+
+func cloneTreeBetweenRootsRec(
+	srcRoot *os.Root,
+	dstRoot *os.Root,
+	topDstRoot *os.Root,
+	relDir string,
+	rootRelDir string,
+	allowAbsSymlinks bool,
+	hardlinks map[string]string,
+) error {
 	entries, err := readDirInRoot(srcRoot)
 	if err != nil {
 		return err
@@ -245,13 +296,21 @@ func cloneTreeBetweenRoots(srcRoot *os.Root, dstRoot *os.Root, relDir string) er
 		if relDir != "" && relDir != "." {
 			childRel = path.Join(relDir, name)
 		}
+		childRootRel := name
+		if rootRelDir != "" {
+			childRootRel = path.Join(rootRelDir, name)
+		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
 			target, linkErr := srcRoot.Readlink(name)
 			if linkErr != nil {
 				return linkErr
 			}
-			if valErr := validateInternalRelativeSymlink(relDir, target); valErr != nil {
+			if allowAbsSymlinks && strings.HasPrefix(target, "/") {
+				if valErr := validateContainerAbsSymlinkTarget(target); valErr != nil {
+					return fmt.Errorf("refuse symlink %q: %w", childRel, valErr)
+				}
+			} else if valErr := validateInternalRelativeSymlink(relDir, target); valErr != nil {
 				return fmt.Errorf("refuse symlink %q: %w", childRel, valErr)
 			}
 			if symErr := dstRoot.Symlink(target, name); symErr != nil {
@@ -275,8 +334,8 @@ func cloneTreeBetweenRoots(srcRoot *os.Root, dstRoot *os.Root, relDir string) er
 				_ = srcChild.Close()
 				return err
 			}
-			walkErr := cloneTreeBetweenRoots(srcChild, dstChild, childRel)
-			if walkErr == nil && origMode != workMode {
+			walkErr := cloneTreeBetweenRootsRec(srcChild, dstChild, topDstRoot, childRel, childRootRel, allowAbsSymlinks, hardlinks)
+			if walkErr == nil {
 				walkErr = dstChild.Chmod(".", origMode)
 			}
 			_ = srcChild.Close()
@@ -285,8 +344,21 @@ func cloneTreeBetweenRoots(srcRoot *os.Root, dstRoot *os.Root, relDir string) er
 				return walkErr
 			}
 		case info.Mode().IsRegular():
+			hlKey, isHL := hardlinkKeyForInfo(info)
+			if isHL {
+				if existingRel, seen := hardlinks[hlKey]; seen {
+					if linkErr := topDstRoot.Link(filepath.FromSlash(existingRel), filepath.FromSlash(childRootRel)); linkErr == nil {
+						continue
+					}
+				}
+			}
 			if fileErr := cloneFileBetweenRoots(srcRoot, name, dstRoot, name, info.Mode().Perm()); fileErr != nil {
 				return fileErr
+			}
+			if isHL {
+				if _, seen := hardlinks[hlKey]; !seen {
+					hardlinks[hlKey] = childRootRel
+				}
 			}
 		}
 	}
@@ -341,6 +413,13 @@ type cloneFileJob struct {
 	perm    os.FileMode
 }
 
+type cloneHardlinkJob struct {
+	existingDst string
+	dstPath     string
+	srcPath     string
+	perm        os.FileMode
+}
+
 type dirPermFix struct {
 	path string
 	mode os.FileMode
@@ -354,7 +433,15 @@ func cloneWorkerCount(jobCount int) int {
 	return min(workers, jobCount)
 }
 
-func collectCloneTreeJobs(srcDir string, dstDir string, skipSymlinks bool, jobs *[]cloneFileJob, permFixes *[]dirPermFix) error {
+func collectCloneTreeJobs(
+	srcDir string,
+	dstDir string,
+	skipSymlinks bool,
+	jobs *[]cloneFileJob,
+	hardlinks *[]cloneHardlinkJob,
+	seenHardlinks map[string]string,
+	permFixes *[]dirPermFix,
+) error {
 	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
 		return err
@@ -363,11 +450,8 @@ func collectCloneTreeJobs(srcDir string, dstDir string, skipSymlinks bool, jobs 
 	if mode == 0 {
 		mode = 0o750
 	}
-	mkdirMode := mode
-	if mode&0o700 != 0o700 {
-		mkdirMode = mode | 0o700
-		*permFixes = append(*permFixes, dirPermFix{path: dstDir, mode: mode})
-	}
+	mkdirMode := mode | 0o700
+	*permFixes = append(*permFixes, dirPermFix{path: dstDir, mode: mode})
 	if err := os.MkdirAll(dstDir, mkdirMode); err != nil {
 		return err
 	}
@@ -396,10 +480,22 @@ func collectCloneTreeJobs(srcDir string, dstDir string, skipSymlinks bool, jobs 
 				return symErr
 			}
 		case info.IsDir():
-			if dirErr := collectCloneTreeJobs(srcPath, dstPath, skipSymlinks, jobs, permFixes); dirErr != nil {
+			if dirErr := collectCloneTreeJobs(srcPath, dstPath, skipSymlinks, jobs, hardlinks, seenHardlinks, permFixes); dirErr != nil {
 				return dirErr
 			}
 		case info.Mode().IsRegular():
+			if hlKey, isHL := hardlinkKeyForInfo(info); isHL {
+				if firstDst, seen := seenHardlinks[hlKey]; seen {
+					*hardlinks = append(*hardlinks, cloneHardlinkJob{
+						existingDst: firstDst,
+						dstPath:     dstPath,
+						srcPath:     srcPath,
+						perm:        info.Mode().Perm(),
+					})
+					continue
+				}
+				seenHardlinks[hlKey] = dstPath
+			}
 			*jobs = append(*jobs, cloneFileJob{
 				srcPath: srcPath,
 				dstPath: dstPath,
@@ -473,12 +569,21 @@ func cloneTreeWalk(srcDir string, dstDir string) error {
 
 func cloneTreeWalkWithOptions(srcDir string, dstDir string, skipSymlinks bool) error {
 	var jobs []cloneFileJob
+	var hardlinks []cloneHardlinkJob
+	seenHardlinks := make(map[string]string)
 	var permFixes []dirPermFix
-	if err := collectCloneTreeJobs(srcDir, dstDir, skipSymlinks, &jobs, &permFixes); err != nil {
+	if err := collectCloneTreeJobs(srcDir, dstDir, skipSymlinks, &jobs, &hardlinks, seenHardlinks, &permFixes); err != nil {
 		return err
 	}
 	if err := runCloneFileJobs(jobs, cloneFileCoW); err != nil {
 		return err
+	}
+	for _, hl := range hardlinks {
+		if err := os.Link(hl.existingDst, hl.dstPath); err != nil {
+			if cloneErr := cloneFileCoW(hl.srcPath, hl.dstPath, hl.perm); cloneErr != nil {
+				return cloneErr
+			}
+		}
 	}
 	for i := len(permFixes) - 1; i >= 0; i-- {
 		if err := os.Chmod(permFixes[i].path, permFixes[i].mode); err != nil {
@@ -507,31 +612,6 @@ func acquireFileLock(lockPath string) (func(), error) {
 		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
 		_ = file.Close()
 	}, nil
-}
-
-// acquireFileLockNonBlocking attempts a non-blocking exclusive advisory flock
-// on lockPath. It returns (unlock, true, nil) when acquired, or (nil, false, nil)
-// when another holder currently owns the lock.
-func acquireFileLockNonBlocking(lockPath string) (func(), bool, error) {
-	cleaned := filepath.Clean(lockPath)
-	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
-		return nil, false, fmt.Errorf("create lock directory for %s: %w", cleaned, err)
-	}
-	file, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, false, fmt.Errorf("open lock file %s: %w", cleaned, err)
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = file.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("lock %s: %w", cleaned, err)
-	}
-	return func() {
-		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
-		_ = file.Close()
-	}, true, nil
 }
 
 // acquireFileLockIfParentExists acquires an exclusive advisory flock on

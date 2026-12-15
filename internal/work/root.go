@@ -16,6 +16,7 @@ type remoteRunnerFunc func(ctx context.Context, host string, allocateTTY bool, a
 // App holds process-wide CLI settings shared by work commands.
 type App struct {
 	configPath      string
+	host            string
 	verbose         bool
 	debug           bool
 	clientProtocol  int
@@ -25,8 +26,8 @@ type App struct {
 	errOut          io.Writer
 	runtimeFactory  func(name string) (containerRuntime, error)
 	remoteRunner    remoteRunnerFunc
+	sshControlCheck sshControlCheckFunc
 	hookTrustCheck  hookTrustFunc
-	pitchforkRunner pitchforkRunnerFunc
 }
 
 // NewRootCommand builds the root work command tree.
@@ -116,7 +117,7 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "work",
 		Short:         "Run coding-agent work inside isolated containers",
-		Long:          "work creates isolated container sessions with lazy Git worktrees or private CoW-cloned repositories, canonical container paths, copy-on-write dependency caching and snapshots, permission profiles, loopback port publishing, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
+		Long:          "work creates isolated container sessions with CoW-cloned private Git repositories, canonical container paths, copy-on-write dependency caching and snapshots, permission profiles, loopback port publishing, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
 		Version:       a.version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -127,6 +128,7 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
 	root.PersistentFlags().StringVar(&a.configPath, "config", "", "config file path (overrides WORK_CONFIG; default $XDG_CONFIG_HOME/work/config.toml or ~/.config/work/config.toml)")
+	root.PersistentFlags().StringVar(&a.host, "host", "", "run command on a remote SSH host or configured host alias")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "print diagnostics to stderr")
 	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
 	root.PersistentFlags().IntVar(&a.clientProtocol, "client-protocol", 0, "remote client protocol version")
@@ -151,6 +153,8 @@ func (a *App) buildRootCommand() *cobra.Command {
 	addGroupedCommand(root, commandGroupSessions, a.newPathCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newEventsCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newRemoveCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newRestoreCommand())
+	addGroupedCommand(root, commandGroupSessions, a.newPurgeCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newPruneCommand())
 
 	// Workspace & Git
@@ -172,6 +176,7 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root.AddCommand(newCompletionCommand(root))
 	root.AddCommand(a.newManCommand(root))
 
+	a.wrapRemoteForwarding(root)
 	return root
 }
 

@@ -18,8 +18,8 @@ type depsFakeRuntime struct {
 	state            containerState
 	imageID          string
 	containerImageID string
-	execCalls        []containerExecSpec
-	execHandler      func(spec containerExecSpec) error
+	ephemeralCalls   []containerEphemeralSpec
+	ephemeralHandler func(spec containerEphemeralSpec) error
 }
 
 func (f *depsFakeRuntime) Name() string                                          { return runtimeDocker }
@@ -46,11 +46,7 @@ func (f *depsFakeRuntime) BuildImage(_ context.Context, _ buildImageOptions, _, 
 }
 func (f *depsFakeRuntime) StartContainer(_ context.Context, _ containerStartSpec) error { return nil }
 func (f *depsFakeRuntime) StopContainer(_ context.Context, _ string) error              { return nil }
-func (f *depsFakeRuntime) EnsureStarted(_ context.Context, _ string) error              { return nil }
 func (f *depsFakeRuntime) Remove(_ context.Context, _ string) error                     { return nil }
-func (f *depsFakeRuntime) HasMount(_ context.Context, _ string, _ string) (bool, error) {
-	return true, nil
-}
 func (f *depsFakeRuntime) InspectState(_ context.Context, _ string) (containerState, error) {
 	if f.state == "" {
 		return containerStateRunning, nil
@@ -60,10 +56,13 @@ func (f *depsFakeRuntime) InspectState(_ context.Context, _ string) (containerSt
 func (f *depsFakeRuntime) InspectPorts(_ context.Context, _ string) ([]publishedPort, error) {
 	return nil, nil
 }
-func (f *depsFakeRuntime) Exec(_ context.Context, spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-	f.execCalls = append(f.execCalls, spec)
-	if f.execHandler != nil {
-		return f.execHandler(spec)
+func (f *depsFakeRuntime) Exec(_ context.Context, _ containerExecSpec, _ io.Reader, _, _ io.Writer) error {
+	return nil
+}
+func (f *depsFakeRuntime) RunEphemeral(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+	f.ephemeralCalls = append(f.ephemeralCalls, spec)
+	if f.ephemeralHandler != nil {
+		return f.ephemeralHandler(spec)
 	}
 	return nil
 }
@@ -106,7 +105,7 @@ func TestCoWProbeAndCloneTreePreservesSymlinksAndFiles(t *testing.T) {
 	}
 }
 
-func TestParseHumanDurationAndLegacyAutoSeedFallback(t *testing.T) {
+func TestParseHumanDurationAndDepsConfig(t *testing.T) {
 	cases := map[string]time.Duration{
 		"14d":   14 * 24 * time.Hour,
 		"72h":   72 * time.Hour,
@@ -126,21 +125,22 @@ func TestParseHumanDurationAndLegacyAutoSeedFallback(t *testing.T) {
 		}
 	}
 
-	// Legacy container.auto_seed = false is respected when [deps].auto is unset.
 	dir := filepath.Join(t.TempDir(), "cfg")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(dir, "config.toml")
-	legacyTOML := `[container]
+	cfgTOML := `[container]
 base_image = "work-base:debian13-mise"
 shell = "/bin/bash"
-auto_seed = false
+
+[deps]
+auto = false
 
 [state]
 root = "~/.local/state/work"
 `
-	if err := os.WriteFile(cfgPath, []byte(legacyTOML), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(cfgPath)
@@ -148,7 +148,7 @@ root = "~/.local/state/work"
 		t.Fatal(err)
 	}
 	if cfg.DepsAutoEnabled() {
-		t.Fatal("expected legacy container.auto_seed = false to disable DepsAutoEnabled")
+		t.Fatal("expected [deps].auto = false to disable DepsAutoEnabled")
 	}
 	dur, err := cfg.Deps.EffectivePruneAfter()
 	if err != nil || dur != 14*24*time.Hour {
@@ -317,7 +317,7 @@ func TestComputeDepCacheHashIncludesWorkdirImageAndSiblingFiles(t *testing.T) {
 	}
 }
 
-func TestCacheDepsPolyglotColdHitNearHitNpmCiSkipAndMtimeTouch(t *testing.T) {
+func TestHydrateDepsBuilderColdExactHitAndNoDeps(t *testing.T) {
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	if !supportsCoW(stateRoot) {
 		t.Skip("filesystem does not support CoW; skipping CoW dependency caching test")
@@ -339,8 +339,8 @@ dir = "box"
 		State:     StateConfig{Root: stateRoot},
 	}
 
-	makeWorktree := func(name, npmLock, uvLock, boxPnpmLock string) string {
-		wt := filepath.Join(stateRoot, "proj", name, "workspace", "poly-app")
+	makeStagedRepo := func(name, npmLock, uvLock, boxPnpmLock string) string {
+		wt := filepath.Join(stateRoot, "proj", name, ".stage", "poly-app")
 		if err := os.MkdirAll(filepath.Join(wt, "box"), 0o750); err != nil {
 			t.Fatal(err)
 		}
@@ -351,6 +351,9 @@ dir = "box"
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(wt, "box", "pnpm-lock.yaml"), []byte(boxPnpmLock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "work.toml"), []byte(workTOML), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return wt
@@ -364,27 +367,41 @@ dir = "box"
 		Shell:                "/bin/bash",
 	}
 
-	// 1. Cold miss builds all 3 targets in deterministic order: auto-npm, auto-uv, target-box.
-	wt1 := makeWorktree("s1", `{"v":1}`, "uv=1", "pnpm=1")
+	// 1. Cold miss builds all 3 targets inside credential-free throwaway builder containers
+	//    in deterministic order: auto-npm, auto-uv, target-box.
+	wt1 := makeStagedRepo("s1", `{"v":1}`, "uv=1", "pnpm=1")
 	rt1 := &depsFakeRuntime{
-		execHandler: func(spec containerExecSpec) error {
+		ephemeralHandler: func(spec containerEphemeralSpec) error {
+			// Verify credential-free builder: zero SSH / host-home mounts, only repo + cache.
+			var repoHostDir string
+			for _, m := range spec.Mounts {
+				if strings.Contains(m.Target, "ssh") || strings.Contains(m.Target, ".pi") || strings.Contains(m.Target, ".claude") || strings.Contains(m.Target, ".codex") {
+					t.Fatalf("builder container must be credential-free, unexpected mount: %+v", m)
+				}
+				if m.Target == "/dev/ws/poly-app" {
+					repoHostDir = m.Source
+				}
+			}
+			if repoHostDir == "" {
+				t.Fatalf("builder missing canonical repo mount /dev/ws/poly-app: %+v", spec.Mounts)
+			}
 			switch spec.Workdir {
 			case "/dev/ws/poly-app":
 				if strings.Contains(spec.Command[2], "npm ci") {
-					if err := os.MkdirAll(filepath.Join(wt1, "node_modules", "root-pkg"), 0o750); err != nil {
+					if err := os.MkdirAll(filepath.Join(repoHostDir, "node_modules", "root-pkg"), 0o750); err != nil {
 						return err
 					}
-					return os.WriteFile(filepath.Join(wt1, "node_modules", "root-pkg", "v.txt"), []byte("npm-v1"), 0o600)
+					return os.WriteFile(filepath.Join(repoHostDir, "node_modules", "root-pkg", "v.txt"), []byte("npm-v1"), 0o600)
 				}
-				if err := os.MkdirAll(filepath.Join(wt1, ".venv", "bin"), 0o750); err != nil {
+				if err := os.MkdirAll(filepath.Join(repoHostDir, ".venv", "bin"), 0o750); err != nil {
 					return err
 				}
-				return os.WriteFile(filepath.Join(wt1, ".venv", "bin", "py"), []byte("uv-v1"), 0o600)
+				return os.WriteFile(filepath.Join(repoHostDir, ".venv", "bin", "py"), []byte("uv-v1"), 0o600)
 			case "/dev/ws/poly-app/box":
-				if err := os.MkdirAll(filepath.Join(wt1, "box", "node_modules", "box-pkg"), 0o750); err != nil {
+				if err := os.MkdirAll(filepath.Join(repoHostDir, "box", "node_modules", "box-pkg"), 0o750); err != nil {
 					return err
 				}
-				return os.WriteFile(filepath.Join(wt1, "box", "node_modules", "box-pkg", "v.txt"), []byte("box-v1"), 0o600)
+				return os.WriteFile(filepath.Join(repoHostDir, "box", "node_modules", "box-pkg", "v.txt"), []byte("box-v1"), 0o600)
 			}
 			return nil
 		},
@@ -392,25 +409,25 @@ dir = "box"
 	var errOut bytes.Buffer
 	app := &App{out: io.Discard, errOut: &errOut, stdin: strings.NewReader("")}
 	repo1 := attachedRepo{Name: "poly-app", SourcePath: sourceRepo, WorktreePath: wt1}
-	if err := app.cacheDepsForAttachedRepos(context.Background(), cfg, rt1, session, []attachedRepo{repo1}, false); err != nil {
+	if err := app.hydrateRepoDepsInStage(context.Background(), cfg, nil, rt1, session, wt1, repo1, false); err != nil {
 		t.Fatalf("cold miss failed: %v", err)
 	}
-	if len(rt1.execCalls) != 3 {
-		t.Fatalf("expected 3 exec calls, got %d: %+v", len(rt1.execCalls), rt1.execCalls)
+	if len(rt1.ephemeralCalls) != 3 {
+		t.Fatalf("expected 3 ephemeral builder calls, got %d: %+v", len(rt1.ephemeralCalls), rt1.ephemeralCalls)
 	}
-	if rt1.execCalls[0].Workdir != "/dev/ws/poly-app" || !strings.Contains(rt1.execCalls[0].Command[2], "npm ci") {
-		t.Fatalf("exec[0] = %+v", rt1.execCalls[0])
+	if rt1.ephemeralCalls[0].Workdir != "/dev/ws/poly-app" || !strings.Contains(rt1.ephemeralCalls[0].Command[2], "npm ci") {
+		t.Fatalf("builder[0] = %+v", rt1.ephemeralCalls[0])
 	}
-	if rt1.execCalls[1].Workdir != "/dev/ws/poly-app" || !strings.Contains(rt1.execCalls[1].Command[2], "uv sync") {
-		t.Fatalf("exec[1] = %+v", rt1.execCalls[1])
+	if rt1.ephemeralCalls[1].Workdir != "/dev/ws/poly-app" || !strings.Contains(rt1.ephemeralCalls[1].Command[2], "uv sync") {
+		t.Fatalf("builder[1] = %+v", rt1.ephemeralCalls[1])
 	}
-	if rt1.execCalls[2].Workdir != "/dev/ws/poly-app/box" || !strings.Contains(rt1.execCalls[2].Command[2], "pnpm install") {
-		t.Fatalf("exec[2] = %+v", rt1.execCalls[2])
+	if rt1.ephemeralCalls[2].Workdir != "/dev/ws/poly-app/box" || !strings.Contains(rt1.ephemeralCalls[2].Command[2], "pnpm install") {
+		t.Fatalf("builder[2] = %+v", rt1.ephemeralCalls[2])
 	}
 
 	// Age cached entry mtime so we can verify exact hit touches mtime!
 	linuxPlatform := targetLinuxPlatformForArch(runtime.GOARCH)
-	uvTargetDir := depsTargetCacheDir(stateRoot, depCacheTierUntrusted, linuxPlatform, sourceRepo, "auto-uv")
+	uvTargetDir := depsTargetCacheDir(stateRoot, linuxPlatform, sourceRepo, "auto-uv")
 	entries, err := os.ReadDir(uvTargetDir)
 	if err != nil {
 		t.Fatal(err)
@@ -427,15 +444,15 @@ dir = "box"
 		t.Fatal(err)
 	}
 
-	// 2. Exact hit on second session: 0 execs, all 3 target trees cloned, mtime touched!
-	wt2 := makeWorktree("s2", `{"v":1}`, "uv=1", "pnpm=1")
+	// 2. Exact hit on second session: 0 builder calls, all 3 target trees CoW-cloned, mtime touched!
+	wt2 := makeStagedRepo("s2", `{"v":1}`, "uv=1", "pnpm=1")
 	rt2 := &depsFakeRuntime{}
 	repo2 := attachedRepo{Name: "poly-app", SourcePath: sourceRepo, WorktreePath: wt2}
-	if err := app.cacheDepsForAttachedRepos(context.Background(), cfg, rt2, session, []attachedRepo{repo2}, false); err != nil {
+	if err := app.hydrateRepoDepsInStage(context.Background(), cfg, nil, rt2, session, wt2, repo2, false); err != nil {
 		t.Fatalf("exact hit failed: %v", err)
 	}
-	if len(rt2.execCalls) != 0 {
-		t.Fatalf("expected 0 exec calls on exact hit, got %d", len(rt2.execCalls))
+	if len(rt2.ephemeralCalls) != 0 {
+		t.Fatalf("expected 0 builder calls on exact hit, got %d", len(rt2.ephemeralCalls))
 	}
 	for rel, want := range map[string]string{
 		"node_modules/root-pkg/v.txt":    "npm-v1",
@@ -455,46 +472,44 @@ dir = "box"
 		t.Fatalf("expected exact hit to touch mtime, got %v", infoAfterHit.ModTime())
 	}
 
-	// 3. Near-hit: box pnpm pre-clones prior v1 before install, while root npm ci SKIPS pre-cloning!
-	wt3 := makeWorktree("s3", `{"v":2}`, "uv=1", "pnpm=2")
-	sawNpmPreClone := false
-	sawBoxPreClone := false
+	// 3. Lockfile change triggers fresh builder run (no near-hit mutation).
+	wt3 := makeStagedRepo("s3", `{"v":2}`, "uv=1", "pnpm=2")
 	rt3 := &depsFakeRuntime{
-		execHandler: func(spec containerExecSpec) error {
-			if spec.Workdir == "/dev/ws/poly-app" && strings.Contains(spec.Command[2], "npm ci") {
-				if _, statErr := os.Stat(filepath.Join(wt3, "node_modules", "root-pkg", "v.txt")); statErr == nil {
-					sawNpmPreClone = true
+		ephemeralHandler: func(spec containerEphemeralSpec) error {
+			var repoHostDir string
+			for _, m := range spec.Mounts {
+				if m.Target == "/dev/ws/poly-app" {
+					repoHostDir = m.Source
 				}
-				if err := os.MkdirAll(filepath.Join(wt3, "node_modules", "root-pkg"), 0o750); err != nil {
+			}
+			if spec.Workdir == "/dev/ws/poly-app" && strings.Contains(spec.Command[2], "npm ci") {
+				if err := os.MkdirAll(filepath.Join(repoHostDir, "node_modules", "root-pkg"), 0o750); err != nil {
 					return err
 				}
-				return os.WriteFile(filepath.Join(wt3, "node_modules", "root-pkg", "v.txt"), []byte("npm-v2"), 0o600)
+				return os.WriteFile(filepath.Join(repoHostDir, "node_modules", "root-pkg", "v.txt"), []byte("npm-v2"), 0o600)
 			}
 			if spec.Workdir == "/dev/ws/poly-app/box" {
-				if data, rErr := os.ReadFile(filepath.Clean(filepath.Join(wt3, "box", "node_modules", "box-pkg", "v.txt"))); rErr == nil && string(data) == "box-v1" {
-					sawBoxPreClone = true
+				if err := os.MkdirAll(filepath.Join(repoHostDir, "box", "node_modules", "box-pkg"), 0o750); err != nil {
+					return err
 				}
-				return os.WriteFile(filepath.Join(wt3, "box", "node_modules", "box-pkg", "v.txt"), []byte("box-v2"), 0o600)
+				return os.WriteFile(filepath.Join(repoHostDir, "box", "node_modules", "box-pkg", "v.txt"), []byte("box-v2"), 0o600)
 			}
 			return nil
 		},
 	}
 	repo3 := attachedRepo{Name: "poly-app", SourcePath: sourceRepo, WorktreePath: wt3}
-	if err := app.cacheDepsForAttachedRepos(context.Background(), cfg, rt3, session, []attachedRepo{repo3}, false); err != nil {
-		t.Fatalf("near-hit failed: %v", err)
+	if err := app.hydrateRepoDepsInStage(context.Background(), cfg, nil, rt3, session, wt3, repo3, false); err != nil {
+		t.Fatalf("changed lockfile build failed: %v", err)
 	}
-	if sawNpmPreClone {
-		t.Fatal("npm ci must skip near-hit pre-cloning")
-	}
-	if !sawBoxPreClone {
-		t.Fatal("pnpm target should pre-clone previous cache on near-hit")
+	if len(rt3.ephemeralCalls) != 2 {
+		t.Fatalf("expected 2 builder calls (auto-npm + target-box, exact hit on auto-uv), got %d", len(rt3.ephemeralCalls))
 	}
 
 	// 4. --no-deps skips caching completely.
-	wt4 := makeWorktree("s4", `{"v":1}`, "uv=1", "pnpm=1")
+	wt4 := makeStagedRepo("s4", `{"v":1}`, "uv=1", "pnpm=1")
 	rt4 := &depsFakeRuntime{}
 	repo4 := attachedRepo{Name: "poly-app", SourcePath: sourceRepo, WorktreePath: wt4}
-	if err := app.cacheDepsForAttachedRepos(context.Background(), cfg, rt4, session, []attachedRepo{repo4}, true); err != nil {
+	if err := app.hydrateRepoDepsInStage(context.Background(), cfg, nil, rt4, session, wt4, repo4, true); err != nil {
 		t.Fatalf("--no-deps failed: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(wt4, ".venv")); !errors.Is(statErr, os.ErrNotExist) {

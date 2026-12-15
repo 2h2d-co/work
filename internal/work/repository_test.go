@@ -54,30 +54,26 @@ func TestSingleRepoLazyWorktreeAndCleanup(t *testing.T) {
 		t.Fatalf("attached repos = %+v, want 1", session.AttachedRepos)
 	}
 
-	// Verify .env was copied and worktree is a real linked worktree pointing at source .git.
+	// Verify .env was copied and workspace repo has a standalone private .git directory.
 	envData, err := os.ReadFile(filepath.Join(session.RepoPath, ".env"))
 	if err != nil || string(envData) != "API_KEY=local\n" {
 		t.Fatalf("copied .env = %q, %v", string(envData), err)
 	}
-	dotGit, err := os.ReadFile(filepath.Join(session.RepoPath, ".git"))
-	if err != nil || !strings.Contains(string(dotGit), session.AttachedRepos[0].GitDir) {
-		t.Fatalf("worktree .git file = %q, want gitdir containing %q", string(dotGit), session.AttachedRepos[0].GitDir)
+	dotGitInfo, err := os.Lstat(filepath.Join(session.RepoPath, ".git"))
+	if err != nil || !dotGitInfo.IsDir() {
+		t.Fatalf("expected standalone private .git directory, got info=%v err=%v", dotGitInfo, err)
 	}
 	gotBranch, err := runGit(ctx, session.RepoPath, "branch", "--show-current")
 	if err != nil || gotBranch != session.Branch {
 		t.Fatalf("worktree branch = %q (%v), want %q", gotBranch, err, session.Branch)
 	}
-
-	// Clean removal via removeLinkedWorktree.
-	if err := removeLinkedWorktree(ctx, session.AttachedRepos[0].SourcePath, session.AttachedRepos[0].WorktreePath); err != nil {
-		t.Fatal(err)
-	}
+	// Host repo must have zero worktree registrations for the session.
 	wtList, err := runGit(ctx, source, "worktree", "list", "--porcelain")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(wtList, session.RepoPath) {
-		t.Fatalf("worktree still registered after remove:\n%s", wtList)
+		t.Fatalf("unexpected linked worktree registered in host repo:\n%s", wtList)
 	}
 }
 
@@ -144,7 +140,7 @@ func TestWholeWorkspaceLazyMaterializationAndAttach(t *testing.T) {
 	}
 
 	// Lazily attach alpha and beta.
-	newly, err := attachReposToSession(ctx, &session, []string{"alpha", "beta"}, "", false)
+	newly, err := attachReposToSession(ctx, &session, []string{"alpha", "beta"}, "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +149,7 @@ func TestWholeWorkspaceLazyMaterializationAndAttach(t *testing.T) {
 	}
 
 	// Re-attaching alpha is idempotent.
-	again, err := attachReposToSession(ctx, &session, []string{"alpha"}, "", false)
+	again, err := attachReposToSession(ctx, &session, []string{"alpha"}, "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,14 +224,13 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", "/dev/my-org", hostHome, []string{"/dev/my-org"}, nil, false)
+	mounts, overrides, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", hostHome, []string{"/dev/my-org"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(overrides) == 0 {
 		t.Fatal("expected git config overrides")
 	}
-	// settings.json and sanitized .gitconfig copied, other project's sessions NOT copied!
 	if _, err := os.Stat(filepath.Join(sessionHome, ".gitconfig")); err != nil {
 		t.Fatalf(".gitconfig was not copied into session home: %v", err)
 	}
@@ -244,9 +239,6 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sessionHome, ".pi", "agent", "settings.json")); err != nil {
 		t.Fatalf("settings.json was not copied: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(sessionHome, ".pi", "agent", "sessions", "--other-project--")); !os.IsNotExist(err) {
-		t.Fatal("other project's Pi sessions must not be copied into session home")
 	}
 
 	hasMount := func(target string, ro bool) bool {
@@ -257,11 +249,23 @@ func TestPrepareSessionHomeAndHostCaches(t *testing.T) {
 		}
 		return false
 	}
-	if !hasMount("/home/work/.pi/agent/sessions/"+piKey, false) {
-		t.Fatalf("missing scoped Pi sessions mount: %+v", mounts)
+	if !hasMount("/home/work/.pi/agent/sessions", false) {
+		t.Fatalf("missing static parent Pi sessions mount: %+v", mounts)
 	}
-	if !hasMount("/home/work/.pi/agent/notes-telemetry/"+piKey, false) {
-		t.Fatalf("missing scoped Pi notes-telemetry mount: %+v", mounts)
+	if !hasMount("/home/work/.pi/agent/notes-telemetry", false) {
+		t.Fatalf("missing static parent Pi notes-telemetry mount: %+v", mounts)
+	}
+
+	// Verify isolated mode mounts ZERO host RW dirs!
+	isoHome := filepath.Join(t.TempDir(), "iso-home")
+	isoMounts, _, err := prepareSessionHomeAndMounts(ToolsConfig{}, isoHome, "/home/work", hostHome, []string{"/dev/my-org"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range isoMounts {
+		if !m.ReadOnly {
+			t.Fatalf("isolated mode must have ZERO host RW mounts, got %+v", m)
+		}
 	}
 
 	cacheMounts, cacheEnv := discoverHostCacheMounts(cacheMountOptions{HostHome: hostHome, GOOS: "linux"})

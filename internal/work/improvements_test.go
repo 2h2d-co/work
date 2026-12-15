@@ -215,23 +215,16 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 
 	enable := true
 	tools := ToolsConfig{Azure: &enable, Cloudflare: &enable}
-	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", "/dev/brand-new-ws", hostHome, []string{"/dev/brand-new-ws"}, nil, false)
+	mounts, _, err := prepareSessionHomeAndMounts(tools, sessionHome, "/home/work", hostHome, []string{"/dev/brand-new-ws"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	piKey := projectKeyForPath("/dev/brand-new-ws")
-	wantHostPiSessions := filepath.Join(hostHome, ".pi", "agent", "sessions", piKey)
-	if _, err := os.Stat(wantHostPiSessions); err != nil {
-		t.Fatalf("expected brand-new host Pi sessions dir to be created: %v", err)
+	if _, err := os.Stat(filepath.Join(hostHome, ".pi", "agent", "sessions")); err != nil {
+		t.Fatalf("expected host Pi sessions parent dir to exist: %v", err)
 	}
-	claudeKey := claudeProjectKeyForPath("/dev/brand-new-ws")
-	if claudeKey != "-dev-brand-new-ws" {
-		t.Fatalf("claudeKey = %q, want -dev-brand-new-ws", claudeKey)
-	}
-	wantHostClaudeProj := filepath.Join(hostHome, ".claude", "projects", claudeKey)
-	if _, err := os.Stat(wantHostClaudeProj); err != nil {
-		t.Fatalf("expected host Claude project dir to be created: %v", err)
+	if _, err := os.Stat(filepath.Join(hostHome, ".claude", "projects")); err != nil {
+		t.Fatalf("expected host Claude projects parent dir to exist: %v", err)
 	}
 
 	// Verify copied files (NOT single-file bind-mounted) and excluded Claude ephemeral state.
@@ -247,16 +240,13 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessionHome, ".claude", "history.jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("Claude history.jsonl must not be copied into session home")
 	}
-	if _, err := os.Stat(filepath.Join(sessionHome, ".claude", "projects", "-other-project")); !os.IsNotExist(err) {
-		t.Fatalf("other Claude project sessions must not be copied into session home")
-	}
 
 	targets := make(map[string]mountSpec, len(mounts))
 	for _, m := range mounts {
 		targets[m.Target] = m
 	}
-	if _, ok := targets["/home/work/.pi/agent/sessions/"+piKey]; !ok {
-		t.Fatalf("missing Pi sessions mount: %+v", mounts)
+	if m, ok := targets["/home/work/.pi/agent/sessions"]; !ok || m.ReadOnly {
+		t.Fatalf("missing static parent Pi sessions RW mount: %+v", mounts)
 	}
 	if agyMount, ok := targets["/home/work/.gemini/antigravity-cli"]; !ok || agyMount.ReadOnly {
 		t.Fatalf("expected writable agy mount for SQLite WAL, got %+v", mounts)
@@ -264,7 +254,6 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	for _, roTarget := range []string{
 		"/home/work/.gemini/antigravity-cli/settings.json",
 		"/home/work/.gemini/antigravity-cli/statusline.sh",
-		"/home/work/.gemini/antigravity-cli/bin",
 	} {
 		if m, ok := targets[roTarget]; !ok || !m.ReadOnly {
 			t.Fatalf("expected read-only agy overlay %s, got %+v", roTarget, mounts)
@@ -279,7 +268,6 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	for _, roTarget := range []string{
 		"/home/work/.codex/config.toml",
 		"/home/work/.codex/hooks.json",
-		"/home/work/.codex/skills",
 	} {
 		if m, ok := targets[roTarget]; !ok || !m.ReadOnly {
 			t.Fatalf("expected read-only codex overlay %s, got %+v", roTarget, mounts)
@@ -291,8 +279,8 @@ func TestPrepareSessionHomeCreatesPiSessionsAndMountsTools(t *testing.T) {
 	if _, ok := targets["/home/work/.claude.json"]; ok {
 		t.Fatalf("~/.claude.json must be copied, not single-file bind-mounted: %+v", mounts)
 	}
-	if claudeProj, ok := targets["/home/work/.claude/projects/"+claudeKey]; !ok || claudeProj.ReadOnly {
-		t.Fatalf("expected writable scoped Claude project mount, got %+v", mounts)
+	if claudeProj, ok := targets["/home/work/.claude/projects"]; !ok || claudeProj.ReadOnly {
+		t.Fatalf("expected static parent Claude projects RW mount, got %+v", mounts)
 	}
 	if ghMount, ok := targets["/home/work/.config/gh"]; !ok || !ghMount.ReadOnly {
 		t.Fatalf("expected read-only gh mount, got %+v", mounts)
@@ -463,7 +451,7 @@ repos = ["work"]
 	if remoteHost != "remote-box" {
 		t.Fatalf("remoteHost = %q, want remote-box", remoteHost)
 	}
-	if !slices.Equal(remoteArgs, prependClientProtocolArgs([]string{"on", "fix-auth", "--workspace", "~/dev/2h2d-co", "--repos", "work", "--runtime", "docker", "--detach", "--json"})) {
+	if !slices.Equal(remoteArgs, prependClientProtocolArgs([]string{"on", "fix-auth", "--detach", "--json", "--workspace", "~/dev/2h2d-co", "--repos", "work", "--runtime", "docker"})) {
 		t.Fatalf("remoteArgs = %#v", remoteArgs)
 	}
 

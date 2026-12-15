@@ -67,7 +67,7 @@ func decodeProgressEvents(t *testing.T, raw string) []progressEvent {
 func seedFakeDepCacheEntry(t *testing.T, stateRoot string, sourceRepo string, targetID string, cacheHash string, relPaths []string) {
 	t.Helper()
 	linuxPlatform := currentTargetLinuxPlatform()
-	targetCacheDir := depsTargetCacheDir(stateRoot, depCacheTierTrusted, linuxPlatform, sourceRepo, targetID)
+	targetCacheDir := depsTargetCacheDir(stateRoot, linuxPlatform, sourceRepo, targetID)
 	entryDir := filepath.Join(targetCacheDir, cacheHash)
 	for _, rel := range relPaths {
 		dir := filepath.Join(entryDir, "tree", filepath.FromSlash(rel))
@@ -291,53 +291,14 @@ func TestC3TypedExitCodesAndJSONErrorEnvelope(t *testing.T) {
 		t.Fatalf("failing image build envelope = %+v", env)
 	}
 
-	// Exit 6 (prep_failed): failing explicit [deps] install command under --json.
-	if supportsCoW(t.TempDir()) {
-		depFailRepo := initTestGitRepoAt(t, filepath.Join(t.TempDir(), "dep-fail-repo"))
-		commitFileInRepo(t, depFailRepo, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n", "add pnpm lock")
-		depTOML := "[deps.auto.pnpm]\ncommand = \"pnpm install --frozen-lockfile --strict\"\n"
-		if err := os.WriteFile(filepath.Join(depFailRepo, "work.toml"), []byte(depTOML), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if code, _, errStr := execCLI(configPath, "trust", depFailRepo); code != ExitSuccess {
-			t.Fatalf("trust depFailRepo failed: code=%d stderr=%q", code, errStr)
-		}
-		fakeDocker.execHandler = func(_ containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-			return ExitError{Code: 1, Err: errors.New("pnpm failed")}
-		}
-		code, outStr, errStr = execCLI(configPath, "on", "dep-fail-sess", "--workspace", depFailRepo, "--detach", "--json")
-		fakeDocker.execHandler = nil
-		if code != ExitPrepFailed || strings.TrimSpace(outStr) != "" {
-			t.Fatalf("failing explicit dep = (code=%d, stdout=%q, stderr=%q)", code, outStr, errStr)
-		}
-		env = decodeErrorEnvelope(t, errStr)
-		if env.Error.Code != ErrCodePrepFailed || env.Error.ExitCode != ExitPrepFailed {
-			t.Fatalf("failing explicit dep envelope = %+v", env)
-		}
+	// Exit 7 (policy_refused): refusing `work purge` on a non-archived session.
+	code, outStr, errStr = execCLI(configPath, "purge", created.ID, "--json")
+	if code != ExitPolicyRefused || strings.TrimSpace(outStr) != "" {
+		t.Fatalf("purge active session = (code=%d, stdout=%q, stderr=%q)", code, outStr, errStr)
 	}
-
-	// Exit 7 (dirty_worktree): refusing `work rm` when worktree has uncommitted changes.
-	if err := os.WriteFile(filepath.Join(created.WorkspacePath, "dirty.txt"), []byte("unsaved\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	code, _, errStr = execCLI(configPath, "rm", created.ID)
-	if code != ExitPolicyRefused {
-		t.Fatalf("dirty rm exit code = %d, want %d (stderr=%q)", code, ExitPolicyRefused, errStr)
-	}
-	// Verify JSON envelope formatting for dirty worktree error too.
-	var dirtyJSON bytes.Buffer
-	dirtyErr := checkSessionSafeToRemove(context.Background(), sessionRecord{
-		Name: created.Name,
-		AttachedRepos: []attachedRepo{
-			{Name: filepath.Base(repoDir), WorktreePath: created.WorkspacePath, SourcePath: repoDir},
-		},
-	})
-	if dirtyCode := WriteCLIError(&dirtyJSON, dirtyErr, true); dirtyCode != ExitPolicyRefused {
-		t.Fatalf("WriteCLIError(dirtyErr) = %d, want %d", dirtyCode, ExitPolicyRefused)
-	}
-	env = decodeErrorEnvelope(t, dirtyJSON.String())
-	if env.Error.Code != ErrCodeDirtyWorktree || env.Error.ExitCode != ExitPolicyRefused {
-		t.Fatalf("dirty rm envelope = %+v", env)
+	env = decodeErrorEnvelope(t, errStr)
+	if env.Error.Code != ErrCodePolicyRefused || env.Error.ExitCode != ExitPolicyRefused {
+		t.Fatalf("purge active session envelope = %+v", env)
 	}
 }
 
@@ -396,8 +357,8 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 	if !onPlan.WillBuildImage {
 		t.Fatalf("expected will_build_image=true when imageMissing=true, got false")
 	}
-	if onPlan.IsolationMode != isolationWorktree || onPlan.Profile != profileReview || !onPlan.Offline {
-		t.Fatalf("unexpected isolation/profile/offline: %+v", onPlan)
+	if onPlan.Profile != profileReview || !onPlan.Offline {
+		t.Fatalf("unexpected profile/offline: %+v", onPlan)
 	}
 	if onPlan.CanonicalPath != "/dev/"+filepath.Base(repoDir) {
 		t.Fatalf("canonical_path = %q, want %q", onPlan.CanonicalPath, "/dev/"+filepath.Base(repoDir))
@@ -490,18 +451,18 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 			t.Fatalf("expected deps_plan status=hit, got %+v", hitPlan.DepsPlan)
 		}
 
-		// Modify lockfile so previous cache entry becomes a near_hit.
+		// Modify lockfile so previous cache entry becomes a cold_miss (exact hits only in v0.6.0).
 		commitFileInRepo(t, repoDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages:\n  a: {}\n", "bump pnpm lock")
-		code, outStr, errStr = execCLI("on", "dry-run-near", "--workspace", repoDir, "--plan", "--json")
+		code, outStr, errStr = execCLI("on", "dry-run-miss", "--workspace", repoDir, "--plan", "--json")
 		if code != ExitSuccess {
-			t.Fatalf("work on --plan (near_hit) failed: code=%d stderr=%q", code, errStr)
+			t.Fatalf("work on --plan (cold_miss) failed: code=%d stderr=%q", code, errStr)
 		}
-		var nearPlan onPlanOutput
-		if err := json.Unmarshal([]byte(outStr), &nearPlan); err != nil {
+		var missPlan onPlanOutput
+		if err := json.Unmarshal([]byte(outStr), &missPlan); err != nil {
 			t.Fatal(err)
 		}
-		if len(nearPlan.DepsPlan) != 1 || nearPlan.DepsPlan[0].Status != depPlanStatusNearHit {
-			t.Fatalf("expected deps_plan status=near_hit, got %+v", nearPlan.DepsPlan)
+		if len(missPlan.DepsPlan) != 1 || missPlan.DepsPlan[0].Status != depPlanStatusColdMiss {
+			t.Fatalf("expected deps_plan status=cold_miss, got %+v", missPlan.DepsPlan)
 		}
 	}
 
@@ -510,7 +471,7 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := store.listSessions(context.Background())
+	sessions, err := store.listSessions(context.Background(), true)
 	_ = store.close()
 	if err != nil {
 		t.Fatal(err)
@@ -588,28 +549,28 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 			statusByRepo[item.Repo+"/"+item.Target] = item.Status
 		}
 		if statusByRepo["repo-b/auto-pnpm"] != depPlanStatusHit ||
-			statusByRepo["repo-c/auto-uv"] != depPlanStatusNearHit ||
+			statusByRepo["repo-c/auto-uv"] != depPlanStatusColdMiss ||
 			statusByRepo["repo-d/auto-npm"] != depPlanStatusColdMiss {
 			t.Fatalf("unexpected attach deps_plan statuses: %+v", attachPlan.DepsPlan)
 		}
 	}
 
-	// Plan attaching repo-late -> will_restart_container must be true!
+	// Plan attaching repo-late -> will_restart_container stays false (universal CoW private repos never need host .git mounts).
 	code, outStr, errStr = execCLI("attach", wsSess.ID, "repo-late", "--plan", "--json")
 	if code != ExitSuccess {
-		t.Fatalf("work attach --plan (unmounted) failed: code=%d stderr=%q", code, errStr)
+		t.Fatalf("work attach --plan (late repo) failed: code=%d stderr=%q", code, errStr)
 	}
-	var restartPlan attachPlanOutput
-	if err := json.Unmarshal([]byte(outStr), &restartPlan); err != nil {
+	var latePlan attachPlanOutput
+	if err := json.Unmarshal([]byte(outStr), &latePlan); err != nil {
 		t.Fatal(err)
 	}
-	if !restartPlan.WillRestartContainer || restartPlan.ContainerState != string(containerStateRunning) {
-		t.Fatalf("expected will_restart_container=true on unmounted repo-late, got %+v", restartPlan)
+	if latePlan.WillRestartContainer || latePlan.ContainerState != string(containerStateRunning) {
+		t.Fatalf("expected will_restart_container=false on repo-late, got %+v", latePlan)
 	}
 
 	// Human-readable `work attach --plan` (without --json).
 	code, outStr, errStr = execCLI("attach", wsSess.ID, "repo-late", "--plan")
-	if code != ExitSuccess || !strings.Contains(outStr, "Will restart container: true") {
+	if code != ExitSuccess || !strings.Contains(outStr, "Will restart container: false") {
 		t.Fatalf("human work attach --plan = (code=%d, stdout=%q, stderr=%q)", code, outStr, errStr)
 	}
 
@@ -650,8 +611,8 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 	if code := remoteApp.execute([]string{"--config", configPath, "on", "remote-plan", "--host", "devbox", "--plan", "--progress=json", "--json"}); code != ExitSuccess {
 		t.Fatalf("remote on --plan failed: code=%d stderr=%q", code, remoteErr.String())
 	}
-	if len(capturedOnArgs) < 2 || capturedOnArgs[0] != clientProtocolFlag || capturedOnArgs[1] != "1" {
-		t.Fatalf("remote on args missing --client-protocol 1 prefix: %v", capturedOnArgs)
+	if len(capturedOnArgs) < 2 || capturedOnArgs[0] != clientProtocolFlag || capturedOnArgs[1] != "2" {
+		t.Fatalf("remote on args missing --client-protocol 2 prefix: %v", capturedOnArgs)
 	}
 	if !slices.Contains(capturedOnArgs, "--plan") || !slices.Contains(capturedOnArgs, "--progress") || !slices.Contains(capturedOnArgs, "json") {
 		t.Fatalf("remote on args missing --plan/--progress: %v", capturedOnArgs)
@@ -675,15 +636,15 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 	if code := remoteAttachApp.execute([]string{"--config", configPath, "attach", "s1", "repo-b", "--host", "devbox", "--plan", "--progress=json", "--json"}); code != ExitSuccess {
 		t.Fatalf("remote attach --plan failed: code=%d stderr=%q", code, remoteErr.String())
 	}
-	if len(capturedAttachArgs) < 2 || capturedAttachArgs[0] != clientProtocolFlag || capturedAttachArgs[1] != "1" {
-		t.Fatalf("remote attach args missing --client-protocol 1 prefix: %v", capturedAttachArgs)
+	if len(capturedAttachArgs) < 2 || capturedAttachArgs[0] != clientProtocolFlag || capturedAttachArgs[1] != "2" {
+		t.Fatalf("remote attach args missing --client-protocol 2 prefix: %v", capturedAttachArgs)
 	}
 	if !slices.Contains(capturedAttachArgs, "--plan") || !slices.Contains(capturedAttachArgs, "--progress") || !slices.Contains(capturedAttachArgs, "json") {
 		t.Fatalf("remote attach args missing --plan/--progress: %v", capturedAttachArgs)
 	}
 }
 
-func TestC3StrictTransactionalNoRestart(t *testing.T) {
+func TestC3LiveAttachNeverRestartsContainer(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	if err := os.Mkdir(home, 0o700); err != nil {
 		t.Fatal(err)
@@ -696,10 +657,7 @@ func TestC3StrictTransactionalNoRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-a"))
-	repoB := initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-b"))
-	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-c"))
-	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-d"))
-	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-e"))
+	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-b"))
 
 	fakeDocker := newFakeRuntime()
 	runtimes := map[string]containerRuntime{runtimeDocker: fakeDocker}
@@ -715,7 +673,7 @@ func TestC3StrictTransactionalNoRestart(t *testing.T) {
 		t.Fatalf("init failed: code=%d stderr=%q", code, errStr)
 	}
 
-	code, outStr, errStr := execCLI("on", "strict-ws", "--workspace", wsRoot, "--repos", "repo-a", "--detach", "--json")
+	code, outStr, errStr := execCLI("on", "live-ws", "--workspace", wsRoot, "--repos", "repo-a", "--detach", "--json")
 	if code != ExitSuccess {
 		t.Fatalf("work on failed: code=%d stderr=%q", code, errStr)
 	}
@@ -724,81 +682,32 @@ func TestC3StrictTransactionalNoRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a new repo AFTER session start so HasMount returns false on the running container.
-	repoLate := initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-late"))
+	// Create a brand new repo AFTER session start; live attach materializes it offline and
+	// publishes atomically into <workspace> with ZERO container restarts!
+	_ = initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-late"))
 	startsBefore := len(fakeDocker.startedSpecs)
 	removesBefore := len(fakeDocker.removed)
 
-	// Request both pre-mounted repo-b AND unmounted repo-late with --no-restart:
-	// MUST abort transactionally BEFORE creating ANY worktree or updating SQLite!
-	code, outStr, errStr = execCLI("attach", sess.ID, "repo-b", "repo-late", "--no-restart", "--json")
-	if code != ExitPolicyRefused {
-		t.Fatalf("strict --no-restart exit code = %d, want %d (stdout=%q stderr=%q)", code, ExitPolicyRefused, outStr, errStr)
-	}
-	if strings.TrimSpace(outStr) != "" {
-		t.Fatalf("expected clean stdout on strict --no-restart failure, got %q", outStr)
-	}
-	env := decodeErrorEnvelope(t, errStr)
-	if env.Error.Code != ErrCodeRestartRequired || env.Error.ExitCode != ExitPolicyRefused {
-		t.Fatalf("strict --no-restart envelope = %+v", env)
-	}
-
-	// Verify ZERO new worktrees (neither repo-b nor repo-late) and zero container restarts!
-	for _, name := range []string{"repo-b", "repo-late"} {
-		if _, err := os.Stat(filepath.Join(sess.WorkspacePath, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("strict --no-restart leaked worktree for %s", name)
-		}
-	}
-	for _, srcRepo := range []string{repoB, repoLate} {
-		wtList, err := runGit(context.Background(), srcRepo, "worktree", "list", "--porcelain")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Count(wtList, "worktree ") != 1 {
-			t.Fatalf("strict --no-restart leaked linked git worktree in %s:\n%s", srcRepo, wtList)
-		}
-	}
-	if len(fakeDocker.startedSpecs) != startsBefore || len(fakeDocker.removed) != removesBefore {
-		t.Fatalf("strict --no-restart restarted container: starts=%d->%d removes=%d->%d",
-			startsBefore, len(fakeDocker.startedSpecs), removesBefore, len(fakeDocker.removed))
-	}
-
-	// Verify SQLite AttachedRepos is completely unchanged (only repo-a).
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateRoot, err := cfg.StateRootPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := openStateStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored, err := store.getSession(context.Background(), sess.ID)
-	_ = store.close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(stored.AttachedRepos) != 1 || stored.AttachedRepos[0].Name != "repo-a" {
-		t.Fatalf("AttachedRepos mutated after --no-restart refusal: %+v", stored.AttachedRepos)
-	}
-
-	// Positive case: attaching pre-mounted repo-b with --no-restart SUCCEEDS without restart!
-	code, outStr, errStr = execCLI("attach", sess.ID, "repo-b", "--no-restart", "--json")
+	code, outStr, errStr = execCLI("attach", sess.ID, "repo-b", "repo-late", "--json")
 	if code != ExitSuccess {
-		t.Fatalf("pre-mounted attach --no-restart failed: code=%d stderr=%q", code, errStr)
+		t.Fatalf("live attach failed: code=%d stderr=%q", code, errStr)
 	}
 	var updated sessionJSONOutput
 	if err := json.Unmarshal([]byte(outStr), &updated); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(updated.AttachedRepos, []string{"repo-a", "repo-b"}) {
-		t.Fatalf("attached_repos after pre-mounted --no-restart = %v", updated.AttachedRepos)
+	if !slices.Equal(updated.AttachedRepos, []string{"repo-a", "repo-b", "repo-late"}) {
+		t.Fatalf("attached_repos after live attach = %v", updated.AttachedRepos)
 	}
 	if len(fakeDocker.startedSpecs) != startsBefore || len(fakeDocker.removed) != removesBefore {
-		t.Fatalf("pre-mounted attach --no-restart unexpectedly restarted container")
+		t.Fatalf("live attach unexpectedly restarted container: starts=%d->%d removes=%d->%d",
+			startsBefore, len(fakeDocker.startedSpecs), removesBefore, len(fakeDocker.removed))
+	}
+	for _, name := range []string{"repo-b", "repo-late"} {
+		info, err := os.Stat(filepath.Join(sess.WorkspacePath, name, ".git"))
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected private .git dir in attached %s, err=%v", name, err)
+		}
 	}
 }
 
@@ -866,11 +775,8 @@ func TestC3NDJSONProgressStream(t *testing.T) {
 		"image.build:ok",
 		"workspace.create:started",
 		"workspace.create:ok",
-		"deps.host:started",
-		"deps.host:ok",
 		"container.start:started",
 		"container.start:ok",
-		"deps.container:skipped",
 		"hooks:started",
 		"hooks:ok",
 		"ready:ok",
@@ -901,10 +807,6 @@ func TestC3NDJSONProgressStream(t *testing.T) {
 	for _, required := range []string{
 		"workspace.create:started",
 		"workspace.create:ok",
-		"deps.host:started",
-		"deps.host:ok",
-		"container.start:skipped",
-		"deps.container:skipped",
 		"hooks:skipped",
 		"ready:ok",
 	} {

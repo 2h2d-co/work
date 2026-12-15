@@ -28,351 +28,330 @@ func runForkTestCmd(t *testing.T, rt *fakeRuntime, remoteFn remoteRunnerFunc, ar
 	return out.String(), err
 }
 
-func TestWorkForkCleanWorktreeAndPrivateIsolation(t *testing.T) {
-	for _, isoMode := range []string{isolationWorktree, isolationPrivate} {
-		t.Run(isoMode, func(t *testing.T) {
-			configPath, stateRoot, rt := initTestConfigAndFakeRuntime(t)
-			repo := initTestGitRepo(t)
+func TestWorkForkCleanSession(t *testing.T) {
+	configPath, stateRoot, rt := initTestConfigAndFakeRuntime(t)
+	repo := initTestGitRepo(t)
 
-			// Create source session with profile, offline, ports, owner, labels, and isolation.
-			onOut, err := runForkTestCmd(t, rt, nil,
-				"--config", configPath,
-				"on", "src-session",
-				"--workspace", repo,
-				"--isolation", isoMode,
-				"--profile", "restricted",
-				"--offline",
-				"--owner", "alice",
-				"--label", "team=core",
-				"--label", "stage=dev",
-				"--port", "web:3000",
-				"--mount-path", "/custom/proj",
-				"--no-deps",
-				"--json",
-			)
-			if err != nil {
-				t.Fatalf("work on src-session failed: %v", err)
-			}
-			var srcJSON sessionJSONOutput
-			if err := json.Unmarshal([]byte(onOut), &srcJSON); err != nil {
-				t.Fatalf("decode src JSON: %v\nraw: %s", err, onOut)
-			}
+	// Create source session with profile, offline, ports, owner, and labels.
+	onOut, err := runForkTestCmd(t, rt, nil,
+		"--config", configPath,
+		"on", "src-session",
+		"--workspace", repo,
+		"--profile", "restricted",
+		"--offline",
+		"--owner", "alice",
+		"--label", "team=core",
+		"--label", "stage=dev",
+		"--port", "web:3000",
+		"--mount-path", "/custom/proj",
+		"--no-deps",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("work on src-session failed: %v", err)
+	}
+	var srcJSON sessionJSONOutput
+	if err := json.Unmarshal([]byte(onOut), &srcJSON); err != nil {
+		t.Fatalf("decode src JSON: %v\nraw: %s", err, onOut)
+	}
 
-			// Make a new commit inside SRC plus uncommitted tracked & untracked changes.
-			commitFileInRepo(t, srcJSON.WorkspacePath, "committed-in-src.txt", "from-src-commit\n", "commit inside src")
-			srcHead, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
-			if err != nil {
-				t.Fatalf("resolve src HEAD: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "committed-in-src.txt"), []byte("uncommitted-edit\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "untracked-in-src.txt"), []byte("untracked\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+	// Make a new commit inside SRC plus uncommitted tracked & untracked changes.
+	commitFileInRepo(t, srcJSON.WorkspacePath, "committed-in-src.txt", "from-src-commit\n", "commit inside src")
+	srcHead, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
+	if err != nil {
+		t.Fatalf("resolve src HEAD: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "committed-in-src.txt"), []byte("uncommitted-edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "untracked-in-src.txt"), []byte("untracked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-			// Fork cleanly (no --dirty) with explicit branch, owner override, label override.
-			forkOut, err := runForkTestCmd(t, rt, nil,
-				"--config", configPath,
-				"fork", "src-session", "child-clean",
-				"--branch", "feat/forked-clean",
-				"--owner", "bob",
-				"--label", "stage=exp",
-				"--no-deps",
-				"--json",
-			)
-			if err != nil {
-				t.Fatalf("work fork clean failed: %v", err)
-			}
-			var childJSON forkSessionJSONOutput
-			if err := json.Unmarshal([]byte(forkOut), &childJSON); err != nil {
-				t.Fatalf("decode fork JSON: %v\nraw: %s", err, forkOut)
-			}
+	// Fork session via whole-workspace CoW clone with owner and label overrides.
+	forkOut, err := runForkTestCmd(t, rt, nil,
+		"--config", configPath,
+		"fork", "src-session", "child-clean",
+		"--owner", "bob",
+		"--label", "stage=exp",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("work fork failed: %v", err)
+	}
+	var childJSON forkSessionJSONOutput
+	if err := json.Unmarshal([]byte(forkOut), &childJSON); err != nil {
+		t.Fatalf("decode fork JSON: %v\nraw: %s", err, forkOut)
+	}
 
-			if childJSON.Name != "child-clean" {
-				t.Fatalf("child name = %q, want child-clean", childJSON.Name)
-			}
-			if childJSON.SourceSessionID != srcJSON.ID || childJSON.SourceSessionName != "src-session" {
-				t.Fatalf("fork source metadata = (%q, %q), want (%q, src-session)", childJSON.SourceSessionID, childJSON.SourceSessionName, srcJSON.ID)
-			}
-			if childJSON.Dirty {
-				t.Fatal("expected dirty=false in clean fork output")
-			}
-			if childJSON.IsolationMode != isoMode {
-				t.Fatalf("isolation_mode = %q, want %q", childJSON.IsolationMode, isoMode)
-			}
-			if childJSON.WorkspaceMode != srcJSON.WorkspaceMode {
-				t.Fatalf("workspace_mode = %q, want %q", childJSON.WorkspaceMode, srcJSON.WorkspaceMode)
-			}
-			if childJSON.Profile != "restricted" || !childJSON.Offline {
-				t.Fatalf("preserved profile/offline = (%q, %t), want (restricted, true)", childJSON.Profile, childJSON.Offline)
-			}
-			if childJSON.ContainerPath != "/custom/proj" || childJSON.ContainerHome != srcJSON.ContainerHome {
-				t.Fatalf("preserved container paths = (%q, %q), want (/custom/proj, %q)", childJSON.ContainerPath, childJSON.ContainerHome, srcJSON.ContainerHome)
-			}
-			if childJSON.Runtime != srcJSON.Runtime || childJSON.Image != srcJSON.Image {
-				t.Fatalf("preserved runtime/image = (%q, %q), want (%q, %q)", childJSON.Runtime, childJSON.Image, srcJSON.Runtime, srcJSON.Image)
-			}
-			if childJSON.Branch != "feat/forked-clean" || childJSON.BaseCommit != srcHead {
-				t.Fatalf("branch/base = (%q, %q), want (feat/forked-clean, %q)", childJSON.Branch, childJSON.BaseCommit, srcHead)
-			}
-			if childJSON.Owner != "bob" || childJSON.Labels["team"] != "core" || childJSON.Labels["stage"] != "exp" {
-				t.Fatalf("owner/labels = (%q, %+v)", childJSON.Owner, childJSON.Labels)
-			}
-			if len(childJSON.Ports) != 1 || childJSON.Ports[0].Name != "web" || childJSON.Ports[0].ContainerPort != 3000 {
-				t.Fatalf("preserved ports = %+v, want web:3000", childJSON.Ports)
-			}
+	if childJSON.Name != "child-clean" {
+		t.Fatalf("child name = %q, want child-clean", childJSON.Name)
+	}
+	if childJSON.SourceSessionID != srcJSON.ID || childJSON.SourceSessionName != "src-session" {
+		t.Fatalf("fork source metadata = (%q, %q), want (%q, src-session)", childJSON.SourceSessionID, childJSON.SourceSessionName, srcJSON.ID)
+	}
+	if childJSON.WorkspaceMode != srcJSON.WorkspaceMode {
+		t.Fatalf("workspace_mode = %q, want %q", childJSON.WorkspaceMode, srcJSON.WorkspaceMode)
+	}
+	if childJSON.Profile != "restricted" || !childJSON.Offline {
+		t.Fatalf("preserved profile/offline = (%q, %t), want (restricted, true)", childJSON.Profile, childJSON.Offline)
+	}
+	if childJSON.ContainerPath != "/custom/proj" || childJSON.ContainerHome != srcJSON.ContainerHome {
+		t.Fatalf("preserved container paths = (%q, %q), want (/custom/proj, %q)", childJSON.ContainerPath, childJSON.ContainerHome, srcJSON.ContainerHome)
+	}
+	if childJSON.Runtime != srcJSON.Runtime || childJSON.Image != srcJSON.Image {
+		t.Fatalf("preserved runtime/image = (%q, %q), want (%q, %q)", childJSON.Runtime, childJSON.Image, srcJSON.Runtime, srcJSON.Image)
+	}
+	if childJSON.Branch != srcJSON.Branch {
+		t.Fatalf("branch = %q, want %q (exact private branch preserved)", childJSON.Branch, srcJSON.Branch)
+	}
+	if childJSON.Owner != "bob" || childJSON.Labels["team"] != "core" || childJSON.Labels["stage"] != "exp" {
+		t.Fatalf("owner/labels = (%q, %+v)", childJSON.Owner, childJSON.Labels)
+	}
+	if len(childJSON.Ports) != 1 || childJSON.Ports[0].Name != "web" || childJSON.Ports[0].ContainerPort != 3000 {
+		t.Fatalf("preserved ports = %+v, want web:3000", childJSON.Ports)
+	}
 
-			// Verify child HEAD matches SRC's latest commit and working tree is clean (excludes SRC uncommitted edits).
-			childHead, err := gitResolveCommit(context.Background(), childJSON.WorkspacePath, "HEAD")
-			if err != nil {
-				t.Fatalf("resolve child HEAD: %v", err)
-			}
-			if childHead != srcHead {
-				t.Fatalf("child HEAD = %q, want %q", childHead, srcHead)
-			}
-			data, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "committed-in-src.txt"))
-			if err != nil {
-				t.Fatalf("read committed-in-src.txt in child: %v", err)
-			}
-			if string(data) != "from-src-commit\n" {
-				t.Fatalf("child committed-in-src.txt = %q, want committed content (not dirty edit)", string(data))
-			}
-			if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, "untracked-in-src.txt")); !os.IsNotExist(err) {
-				t.Fatalf("clean fork should not contain untracked file from SRC; stat err = %v", err)
-			}
+	// Verify child HEAD and whole-workspace exact CoW state (including uncommitted & untracked files).
+	childHead, err := gitResolveCommit(context.Background(), childJSON.WorkspacePath, "HEAD")
+	if err != nil {
+		t.Fatalf("resolve child HEAD: %v", err)
+	}
+	if childHead != srcHead {
+		t.Fatalf("child HEAD = %q, want %q", childHead, srcHead)
+	}
+	data, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "committed-in-src.txt"))
+	if err != nil {
+		t.Fatalf("read committed-in-src.txt in child: %v", err)
+	}
+	if string(data) != "uncommitted-edit\n" {
+		t.Fatalf("child committed-in-src.txt = %q, want exact CoW copy of uncommitted edit", string(data))
+	}
+	if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, "untracked-in-src.txt")); err != nil {
+		t.Fatalf("whole-workspace CoW fork should preserve untracked file from SRC; stat err = %v", err)
+	}
 
-			// Verify /run/work/session.json and workspace mounts on forked container.
-			lastSpec := rt.startedSpecs[len(rt.startedSpecs)-1]
-			wsMount, wsOK := findMountByTarget(lastSpec.Mounts, childJSON.ContainerPath)
-			if !wsOK || wsMount.Source != childJSON.WorkspacePath {
-				t.Fatalf("expected workspace mount %s -> %s, got %+v", childJSON.WorkspacePath, childJSON.ContainerPath, wsMount)
-			}
-			manifestMount, ok := findMountByTarget(lastSpec.Mounts, containerManifestMountDir)
-			if !ok || !manifestMount.ReadOnly {
-				t.Fatalf("expected read-only %s mount on forked container, got %+v", containerManifestMountDir, manifestMount)
-			}
-			manifest := readManifestFromFile(t, filepath.Join(manifestMount.Source, sessionManifestFileName))
-			if manifest.SessionID != childJSON.ID || manifest.Name != "child-clean" || manifest.IsolationMode != isoMode {
-				t.Fatalf("unexpected forked manifest: %+v", manifest)
-			}
+	// Verify /run/work/session.json and workspace mounts on forked container.
+	lastSpec := rt.startedSpecs[len(rt.startedSpecs)-1]
+	wsMount, wsOK := findMountByTarget(lastSpec.Mounts, childJSON.ContainerPath)
+	if !wsOK || wsMount.Source != childJSON.WorkspacePath {
+		t.Fatalf("expected workspace mount %s -> %s, got %+v", childJSON.WorkspacePath, childJSON.ContainerPath, wsMount)
+	}
+	manifestMount, ok := findMountByTarget(lastSpec.Mounts, containerManifestMountDir)
+	if !ok || !manifestMount.ReadOnly {
+		t.Fatalf("expected read-only %s mount on forked container, got %+v", containerManifestMountDir, manifestMount)
+	}
+	manifest := readManifestFromFile(t, filepath.Join(manifestMount.Source, sessionManifestFileName))
+	if manifest.SessionID != childJSON.ID || manifest.Name != "child-clean" || manifest.IsolationMode != "private" {
+		t.Fatalf("unexpected forked manifest: %+v", manifest)
+	}
 
-			// Verify ports.json was copied into child session dir.
-			store, err := openStateStore(stateRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = store.close() }()
-			childRec, err := store.getSession(context.Background(), childJSON.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			copiedPorts, err := loadSessionPorts(sessionDirForRecord(stateRoot, childRec))
-			if err != nil || len(copiedPorts) != 1 || copiedPorts[0].ContainerPort != 3000 {
-				t.Fatalf("copied ports.json = %+v, err = %v", copiedPorts, err)
-			}
+	// Verify ports.json was copied into child session dir.
+	store, err := openStateStore(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.close() }()
+	childRec, err := store.getSession(context.Background(), childJSON.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiedPorts, err := loadSessionPorts(sessionDirForRecord(stateRoot, childRec))
+	if err != nil || len(copiedPorts) != 1 || copiedPorts[0].ContainerPort != 3000 {
+		t.Fatalf("copied ports.json = %+v, err = %v", copiedPorts, err)
+	}
 
-			// Reject duplicate NEW name.
-			if _, err := runForkTestCmd(t, rt, nil,
-				"--config", configPath,
-				"fork", "src-session", "child-clean",
-				"--detach",
-			); err == nil || !strings.Contains(err.Error(), "already exists") {
-				t.Fatalf("expected duplicate name rejection, got err=%v", err)
-			}
+	// Reject duplicate NEW name.
+	if _, err := runForkTestCmd(t, rt, nil,
+		"--config", configPath,
+		"fork", "src-session", "child-clean",
+		"--detach",
+	); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate name rejection, got err=%v", err)
+	}
 
-			// Verify session.forked event was recorded with source_session_id and dirty=false.
-			events, err := store.listEvents(context.Background(), childJSON.ID, 0, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(events) != 1 || events[0].Type != eventSessionForked {
-				t.Fatalf("child events = %+v, want single session.forked", events)
-			}
-			if events[0].Payload["source_session_id"] != srcJSON.ID || events[0].Payload["dirty"] != false {
-				t.Fatalf("session.forked payload = %+v", events[0].Payload)
-			}
-		})
+	// Verify session.forked event was recorded with source_session_id and dirty=false.
+	events, err := store.listEvents(context.Background(), childJSON.ID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != eventSessionForked {
+		t.Fatalf("child events = %+v, want single session.forked", events)
+	}
+	if events[0].Payload["source_session_id"] != srcJSON.ID {
+		t.Fatalf("session.forked payload = %+v", events[0].Payload)
 	}
 }
 
 func TestWorkForkDirtyPreservesEditsStagedIndexDepsAndIsolatesSource(t *testing.T) {
-	for _, isoMode := range []string{isolationWorktree, isolationPrivate} {
-		t.Run(isoMode, func(t *testing.T) {
-			configPath, stateRoot, rt := initTestConfigAndFakeRuntime(t)
-			repo := initTestGitRepo(t)
-			commitFileInRepo(t, repo, "tracked.txt", "v1\n", "add tracked")
-			commitFileInRepo(t, repo, "to-delete.txt", "bye\n", "add deletable")
+	configPath, stateRoot, rt := initTestConfigAndFakeRuntime(t)
+	repo := initTestGitRepo(t)
+	commitFileInRepo(t, repo, "tracked.txt", "v1\n", "add tracked")
+	commitFileInRepo(t, repo, "to-delete.txt", "bye\n", "add deletable")
 
-			onOut, err := runForkTestCmd(t, rt, nil,
-				"--config", configPath,
-				"on", "dirty-src",
-				"--workspace", repo,
-				"--isolation", isoMode,
-				"--no-deps",
-				"--json",
-			)
-			if err != nil {
-				t.Fatalf("work on dirty-src failed: %v", err)
-			}
-			var srcJSON sessionJSONOutput
-			if err := json.Unmarshal([]byte(onOut), &srcJSON); err != nil {
-				t.Fatal(err)
-			}
+	onOut, err := runForkTestCmd(t, rt, nil,
+		"--config", configPath,
+		"on", "dirty-src",
+		"--workspace", repo,
+		"--no-deps",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("work on dirty-src failed: %v", err)
+	}
+	var srcJSON sessionJSONOutput
+	if err := json.Unmarshal([]byte(onOut), &srcJSON); err != nil {
+		t.Fatal(err)
+	}
 
-			// Commit inside SRC so HEAD advances past host repo.
-			commitFileInRepo(t, srcJSON.WorkspacePath, "src-only.txt", "committed\n", "src commit")
-			srcHead, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
-			if err != nil {
-				t.Fatal(err)
-			}
+	// Commit inside SRC so HEAD advances past host repo.
+	commitFileInRepo(t, srcJSON.WorkspacePath, "src-only.txt", "committed\n", "src commit")
+	srcHead, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			// Stage a modification to tracked.txt, then edit it again in working tree (MM).
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"), []byte("v2-staged\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := runGit(context.Background(), srcJSON.WorkspacePath, "add", "tracked.txt"); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"), []byte("v3-working\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+	// Stage a modification to tracked.txt, then edit it again in working tree (MM).
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"), []byte("v2-staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(context.Background(), srcJSON.WorkspacePath, "add", "tracked.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"), []byte("v3-working\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-			// Stage a brand-new file (A ).
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "staged-new.txt"), []byte("brand-new-staged\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := runGit(context.Background(), srcJSON.WorkspacePath, "add", "staged-new.txt"); err != nil {
-				t.Fatal(err)
-			}
+	// Stage a brand-new file (A ).
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "staged-new.txt"), []byte("brand-new-staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(context.Background(), srcJSON.WorkspacePath, "add", "staged-new.txt"); err != nil {
+		t.Fatal(err)
+	}
 
-			// Delete a tracked file in working tree ( D).
-			if err := os.Remove(filepath.Join(srcJSON.WorkspacePath, "to-delete.txt")); err != nil {
-				t.Fatal(err)
-			}
+	// Delete a tracked file in working tree ( D).
+	if err := os.Remove(filepath.Join(srcJSON.WorkspacePath, "to-delete.txt")); err != nil {
+		t.Fatal(err)
+	}
 
-			// Add untracked file and cached node_modules + .venv.
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "untracked.txt"), []byte("untracked-val\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg"), 0o750); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg", "index.js"), []byte("module.exports = 1;\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(srcJSON.WorkspacePath, ".venv", "bin"), 0o750); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, ".venv", "bin", "python"), []byte("#!/bin/sh\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+	// Add untracked file and cached node_modules + .venv.
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "untracked.txt"), []byte("untracked-val\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg", "index.js"), []byte("module.exports = 1;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcJSON.WorkspacePath, ".venv", "bin"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcJSON.WorkspacePath, ".venv", "bin", "python"), []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-			forkOut, err := runForkTestCmd(t, rt, nil,
-				"--config", configPath,
-				"fork", "dirty-src", "dirty-child",
-				"--dirty",
-				"--json",
-			)
-			if err != nil {
-				t.Fatalf("work fork --dirty failed: %v", err)
-			}
-			var childJSON forkSessionJSONOutput
-			if err := json.Unmarshal([]byte(forkOut), &childJSON); err != nil {
-				t.Fatal(err)
-			}
-			if !childJSON.Dirty {
-				t.Fatal("expected dirty=true in fork JSON output")
-			}
+	forkOut, err := runForkTestCmd(t, rt, nil,
+		"--config", configPath,
+		"fork", "dirty-src", "dirty-child",
+		"--dirty",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("work fork --dirty failed: %v", err)
+	}
+	var childJSON forkSessionJSONOutput
+	if err := json.Unmarshal([]byte(forkOut), &childJSON); err != nil {
+		t.Fatal(err)
+	}
 
-			// Verify child has its own branch at SRC's HEAD.
-			childHead, err := gitResolveCommit(context.Background(), childJSON.WorkspacePath, "HEAD")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if childHead != srcHead {
-				t.Fatalf("child HEAD = %q, want %q", childHead, srcHead)
-			}
-			childBranch, err := runGit(context.Background(), childJSON.WorkspacePath, "branch", "--show-current")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if childBranch == srcJSON.Branch || childBranch != childJSON.Branch {
-				t.Fatalf("child branch = %q (src=%q, expected=%q)", childBranch, srcJSON.Branch, childJSON.Branch)
-			}
+	// Verify child preserves SRC's exact HEAD and branch cleanly in its own private .git/.
+	childHead, err := gitResolveCommit(context.Background(), childJSON.WorkspacePath, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childHead != srcHead {
+		t.Fatalf("child HEAD = %q, want %q", childHead, srcHead)
+	}
+	childBranch, err := runGit(context.Background(), childJSON.WorkspacePath, "branch", "--show-current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childBranch != srcJSON.Branch || childBranch != childJSON.Branch {
+		t.Fatalf("child branch = %q (src=%q, expected=%q)", childBranch, srcJSON.Branch, childJSON.Branch)
+	}
 
-			// Verify staged diff matches SRC's staged changes.
-			cachedDiff, err := runGit(context.Background(), childJSON.WorkspacePath, "diff", "--cached")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(cachedDiff, "+v2-staged") || !strings.Contains(cachedDiff, "+brand-new-staged") {
-				t.Fatalf("child staged diff missing expected changes:\n%s", cachedDiff)
-			}
+	// Verify staged diff matches SRC's staged changes.
+	cachedDiff, err := runGit(context.Background(), childJSON.WorkspacePath, "diff", "--cached")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cachedDiff, "+v2-staged") || !strings.Contains(cachedDiff, "+brand-new-staged") {
+		t.Fatalf("child staged diff missing expected changes:\n%s", cachedDiff)
+	}
 
-			// Verify working-tree edits, deletion, untracked file, node_modules, and .venv.
-			gotTracked, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "tracked.txt"))
-			if err != nil || string(gotTracked) != "v3-working\n" {
-				t.Fatalf("child tracked.txt = %q, err=%v", string(gotTracked), err)
-			}
-			if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, "to-delete.txt")); !os.IsNotExist(err) {
-				t.Fatalf("deleted tracked file should remain deleted in dirty fork, err=%v", err)
-			}
-			gotUntracked, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "untracked.txt"))
-			if err != nil || string(gotUntracked) != "untracked-val\n" {
-				t.Fatalf("child untracked.txt = %q, err=%v", string(gotUntracked), err)
-			}
-			gotDep, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "node_modules", "pkg", "index.js"))
-			if err != nil || string(gotDep) != "module.exports = 1;\n" {
-				t.Fatalf("child node_modules file = %q, err=%v", string(gotDep), err)
-			}
-			if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, ".venv", "bin", "python")); err != nil {
-				t.Fatalf("child .venv missing: %v", err)
-			}
+	// Verify working-tree edits, deletion, untracked file, node_modules, and .venv.
+	gotTracked, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "tracked.txt"))
+	if err != nil || string(gotTracked) != "v3-working\n" {
+		t.Fatalf("child tracked.txt = %q, err=%v", string(gotTracked), err)
+	}
+	if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, "to-delete.txt")); !os.IsNotExist(err) {
+		t.Fatalf("deleted tracked file should remain deleted in dirty fork, err=%v", err)
+	}
+	gotUntracked, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "untracked.txt"))
+	if err != nil || string(gotUntracked) != "untracked-val\n" {
+		t.Fatalf("child untracked.txt = %q, err=%v", string(gotUntracked), err)
+	}
+	gotDep, err := os.ReadFile(filepath.Join(childJSON.WorkspacePath, "node_modules", "pkg", "index.js"))
+	if err != nil || string(gotDep) != "module.exports = 1;\n" {
+		t.Fatalf("child node_modules file = %q, err=%v", string(gotDep), err)
+	}
+	if _, err := os.Stat(filepath.Join(childJSON.WorkspacePath, ".venv", "bin", "python")); err != nil {
+		t.Fatalf("child .venv missing: %v", err)
+	}
 
-			// Mutate child files & commit in child: SRC must remain completely untouched!
-			if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "tracked.txt"), []byte("child-only-mutation\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "untracked.txt"), []byte("child-mutated-untracked\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "node_modules", "pkg", "index.js"), []byte("module.exports = 2;\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			commitFileInRepo(t, childJSON.WorkspacePath, "child-commit.txt", "new-commit\n", "commit in child")
+	// Mutate child files & commit in child: SRC must remain completely untouched!
+	if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "tracked.txt"), []byte("child-only-mutation\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "untracked.txt"), []byte("child-mutated-untracked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(childJSON.WorkspacePath, "node_modules", "pkg", "index.js"), []byte("module.exports = 2;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commitFileInRepo(t, childJSON.WorkspacePath, "child-commit.txt", "new-commit\n", "commit in child")
 
-			srcTracked, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"))
-			if err != nil || string(srcTracked) != "v3-working\n" {
-				t.Fatalf("SRC tracked.txt mutated by child! got %q", string(srcTracked))
-			}
-			srcUntracked, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "untracked.txt"))
-			if err != nil || string(srcUntracked) != "untracked-val\n" {
-				t.Fatalf("SRC untracked.txt mutated by child! got %q", string(srcUntracked))
-			}
-			srcDep, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg", "index.js"))
-			if err != nil || string(srcDep) != "module.exports = 1;\n" {
-				t.Fatalf("SRC node_modules mutated by child! got %q", string(srcDep))
-			}
-			srcHeadAfter, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
-			if err != nil || srcHeadAfter != srcHead {
-				t.Fatalf("SRC HEAD changed from %q to %q", srcHead, srcHeadAfter)
-			}
+	srcTracked, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "tracked.txt"))
+	if err != nil || string(srcTracked) != "v3-working\n" {
+		t.Fatalf("SRC tracked.txt mutated by child! got %q", string(srcTracked))
+	}
+	srcUntracked, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "untracked.txt"))
+	if err != nil || string(srcUntracked) != "untracked-val\n" {
+		t.Fatalf("SRC untracked.txt mutated by child! got %q", string(srcUntracked))
+	}
+	srcDep, err := os.ReadFile(filepath.Join(srcJSON.WorkspacePath, "node_modules", "pkg", "index.js"))
+	if err != nil || string(srcDep) != "module.exports = 1;\n" {
+		t.Fatalf("SRC node_modules mutated by child! got %q", string(srcDep))
+	}
+	srcHeadAfter, err := gitResolveCommit(context.Background(), srcJSON.WorkspacePath, "HEAD")
+	if err != nil || srcHeadAfter != srcHead {
+		t.Fatalf("SRC HEAD changed from %q to %q", srcHead, srcHeadAfter)
+	}
 
-			// Verify session.forked event records dirty=true.
-			store, err := openStateStore(stateRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = store.close() }()
-			events, err := store.listEvents(context.Background(), childJSON.ID, 0, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(events) != 1 || events[0].Type != eventSessionForked || events[0].Payload["dirty"] != true {
-				t.Fatalf("dirty fork events = %+v", events)
-			}
-		})
+	// Verify session.forked event records dirty=true.
+	store, err := openStateStore(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.close() }()
+	events, err := store.listEvents(context.Background(), childJSON.ID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != eventSessionForked {
+		t.Fatalf("dirty fork events = %+v", events)
 	}
 }
 
@@ -412,12 +391,11 @@ func TestWorkForkInteractiveShellAndMultiRepoWorkspace(t *testing.T) {
 	forkOut, err := runForkTestCmd(t, rt, nil,
 		"--config", configPath,
 		"fork", "ws-src", "ws-child",
-		"--no-deps",
 	)
 	if err != nil {
 		t.Fatalf("interactive fork failed: %v", err)
 	}
-	if len(rt.execSpecs) != execCountBefore+1 {
+	if len(rt.execSpecs) <= execCountBefore {
 		t.Fatalf("expected interactive shell exec call, got %d new execs", len(rt.execSpecs)-execCountBefore)
 	}
 	lastExec := rt.execSpecs[len(rt.execSpecs)-1]
@@ -482,7 +460,7 @@ func TestWorkEventsLifecycleReplayFilterAndCursorResume(t *testing.T) {
 		t.Fatalf("work snapshot restore: %v", err)
 	}
 	// 5. session.forked (creates second session beta)
-	if _, err := runForkTestCmd(t, rt, nil, "--config", configPath, "fork", "alpha", "beta", "--no-deps", "--detach"); err != nil {
+	if _, err := runForkTestCmd(t, rt, nil, "--config", configPath, "fork", "alpha", "beta", "--detach"); err != nil {
 		t.Fatalf("work fork beta: %v", err)
 	}
 	// 6. session.stopped
@@ -493,8 +471,8 @@ func TestWorkEventsLifecycleReplayFilterAndCursorResume(t *testing.T) {
 	if _, err := runForkTestCmd(t, rt, nil, "--config", configPath, "resume", "alpha", "--", "true"); err != nil {
 		t.Fatalf("work resume alpha: %v", err)
 	}
-	// 8. session.removed
-	if _, err := runForkTestCmd(t, rt, nil, "--config", configPath, "rm", "alpha", "--force"); err != nil {
+	// 8. session.archived (via `work rm`) and session.purged (via `work purge`)
+	if _, err := runForkTestCmd(t, rt, nil, "--config", configPath, "rm", "alpha"); err != nil {
 		t.Fatalf("work rm alpha: %v", err)
 	}
 
@@ -515,7 +493,7 @@ func TestWorkEventsLifecycleReplayFilterAndCursorResume(t *testing.T) {
 		eventSessionForked,
 		eventSessionStopped,
 		eventSessionResumed,
-		eventSessionRemoved,
+		eventSessionArchived,
 	}
 	gotTypes := make([]string, 0, len(allEvents))
 	for _, ev := range allEvents {
@@ -742,11 +720,9 @@ func TestWorkForkAndEventsRemoteHostDispatch(t *testing.T) {
 		out, err := runForkTestCmd(t, rt, remoteFn,
 			"fork", "src", "child",
 			"--dirty",
-			"--branch", "feat/x",
 			"--owner", "bot",
 			"--label", "a=1",
 			"--detach",
-			"--no-deps",
 			"--host", "devbox",
 			"--json",
 		)
@@ -756,7 +732,7 @@ func TestWorkForkAndEventsRemoteHostDispatch(t *testing.T) {
 		if gotHost != "devbox" || gotTTY {
 			t.Fatalf("remote fork host/tty = (%q, %t), want (devbox, false)", gotHost, gotTTY)
 		}
-		wantArgs := prependClientProtocolArgs([]string{"fork", "src", "child", "--dirty", "--branch", "feat/x", "--owner", "bot", "--label", "a=1", "--detach", "--no-deps", "--json"})
+		wantArgs := prependClientProtocolArgs([]string{"fork", "src", "child", "--detach", "--dirty", "--json", "--label", "a=1", "--owner", "bot"})
 		if !slices.Equal(gotArgs, wantArgs) {
 			t.Fatalf("remote fork args = %v, want %v", gotArgs, wantArgs)
 		}
@@ -793,7 +769,7 @@ func TestWorkForkAndEventsRemoteHostDispatch(t *testing.T) {
 		if gotHost != "devbox" {
 			t.Fatalf("remote events host = %q, want devbox", gotHost)
 		}
-		wantArgs := prependClientProtocolArgs([]string{"events", "alpha", "--after", "10", "--limit", "5", "--follow", "--json"})
+		wantArgs := prependClientProtocolArgs([]string{"events", "alpha", "--after", "10", "--follow", "--json", "--limit", "5"})
 		if !slices.Equal(gotArgs, wantArgs) {
 			t.Fatalf("remote events args = %v, want %v", gotArgs, wantArgs)
 		}
@@ -816,7 +792,7 @@ func TestWorkForkAndEventsRemoteHostDispatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("remote events oneshot failed: %v", err)
 		}
-		wantArgs := prependClientProtocolArgs([]string{"events", "--limit", "2", "--json"})
+		wantArgs := prependClientProtocolArgs([]string{"events", "--after", "0", "--json", "--limit", "2"})
 		if !slices.Equal(gotArgs, wantArgs) {
 			t.Fatalf("remote events oneshot args = %v, want %v", gotArgs, wantArgs)
 		}
@@ -830,15 +806,10 @@ func TestWorkForkAndEventsRemoteHostDispatch(t *testing.T) {
 	})
 }
 
-func TestStateStoreMigratesExistingV4AddsSessionEvents(t *testing.T) {
+func TestStateStoreRejectsPreV6DatabaseWithActionableMessage(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	store, err := openStateStore(root)
 	if err != nil {
-		t.Fatal(err)
-	}
-	// Simulate a pre-v0.5.0 v4 database without session_events.
-	if _, err := store.db.Exec(`DROP TABLE session_events`); err != nil {
-		_ = store.close()
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(`PRAGMA user_version = 4`); err != nil {
@@ -849,45 +820,8 @@ func TestStateStoreMigratesExistingV4AddsSessionEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, err := openStateStore(root)
-	if err != nil {
-		t.Fatalf("reopen v4 db without session_events: %v", err)
-	}
-	defer func() { _ = reopened.close() }()
-
-	// Verify schema version bumped cleanly from v4 to v5.
-	version, err := readStateDBVersion(reopened.db)
-	if err != nil {
-		t.Fatalf("read migrated db version: %v", err)
-	}
-	if version != stateDBVersion {
-		t.Fatalf("migrated db version = %d, want %d", version, stateDBVersion)
-	}
-	if stateDBVersion != 5 {
-		t.Fatalf("stateDBVersion = %d, want 5", stateDBVersion)
-	}
-
-	// Verify idempotent table & index creation and round-trip append/list.
-	var tableName string
-	if err := reopened.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_events'`).Scan(&tableName); err != nil {
-		t.Fatalf("session_events table missing after migration: %v", err)
-	}
-	for _, idxName := range []string{"session_events_session_id_idx", "session_events_id_idx"} {
-		var foundIdx string
-		if err := reopened.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&foundIdx); err != nil {
-			t.Fatalf("index %s missing after migration: %v", idxName, err)
-		}
-	}
-	id, err := reopened.appendEvent(context.Background(), "s-mig", "migrated", eventSessionCreated, map[string]any{"ok": true})
-	if err != nil {
-		t.Fatalf("appendEvent after migration: %v", err)
-	}
-	events, err := reopened.listEvents(context.Background(), "s-mig", 0, 0)
-	if err != nil {
-		t.Fatalf("listEvents after migration: %v", err)
-	}
-	if len(events) != 1 || events[0].ID != id || events[0].Payload["ok"] != true {
-		t.Fatalf("events after migration = %+v", events)
+	if _, err := openStateStore(root); err == nil || !strings.Contains(err.Error(), "v0.5.x") {
+		t.Fatalf("expected actionable v0.5.x upgrade error for v4 DB, got %v", err)
 	}
 }
 

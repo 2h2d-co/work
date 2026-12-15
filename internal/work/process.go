@@ -11,7 +11,10 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
+
+const cancelledProcessDrainTimeout = 250 * time.Millisecond
 
 type processOptions struct {
 	Dir    string
@@ -149,13 +152,41 @@ func runProcess(ctx context.Context, binary string, args []string, opts processO
 
 	state, waitErr := proc.Wait()
 	close(done)
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// On cancellation, bound I/O drain so inherited FDs held by background
+		// helpers (such as OpenSSH ControlMaster mux processes) cannot block
+		// client exit indefinitely.
+		drained := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(drained)
+		}()
+		timer := time.NewTimer(cancelledProcessDrainTimeout)
+		select {
+		case <-drained:
+			timer.Stop()
+		case <-timer.C:
+			if stdoutReader != nil {
+				_ = stdoutReader.SetReadDeadline(time.Now())
+				_ = stdoutReader.Close()
+			}
+			if stderrReader != nil {
+				_ = stderrReader.SetReadDeadline(time.Now())
+				_ = stderrReader.Close()
+			}
+			if stdinWriter != nil {
+				_ = stdinWriter.Close()
+			}
+			<-drained
+		}
+		return ctxErr
+	}
+
 	wg.Wait()
 
 	if err := errors.Join(waitErr, ioErr); err != nil {
 		return err
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
 	}
 	if !state.Success() {
 		code := state.ExitCode()

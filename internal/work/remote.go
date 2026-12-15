@@ -8,14 +8,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // maxSSHControlDirLen leaves room for "/" + 40-char %C + "." + 16-char OpenSSH
 // mux suffix + NUL within macOS's 104-byte sockaddr_un.sun_path limit.
 const maxSSHControlDirLen = 45
+
+type sshControlCheckFunc func(ctx context.Context, host string) bool
 
 func isRemoteHost(host string) bool {
 	trimmed := strings.TrimSpace(host)
@@ -36,10 +45,6 @@ func validateRemoteHost(host string) (string, error) {
 	return trimmed, nil
 }
 
-func buildSSHCommandArgs(host string, allocateTTY bool, remoteWorkArgs []string) ([]string, error) {
-	return buildSSHCommandArgsWithOptions(host, allocateTTY, false, remoteWorkArgs)
-}
-
 func ensureSSHControlDir() (string, error) {
 	name := fmt.Sprintf("work-ssh-%d", os.Getuid())
 	dir := filepath.Join(os.TempDir(), name)
@@ -55,49 +60,46 @@ func ensureSSHControlDir() (string, error) {
 	return dir, nil
 }
 
-func buildSSHCommandArgsWithOptions(host string, allocateTTY bool, forwardAgent bool, remoteWorkArgs []string) ([]string, error) {
-	return buildSSHCommandArgsWithEnv(host, allocateTTY, forwardAgent, remoteWorkArgs, "")
-}
-
-func buildSSHCommandArgsWithEnv(host string, allocateTTY bool, forwardAgent bool, remoteWorkArgs []string, remoteErrorNonce string) ([]string, error) {
-	cleanHost, err := validateRemoteHost(host)
-	if err != nil {
-		return nil, err
-	}
+func sshControlMuxArgs() ([]string, error) {
 	controlDir, err := ensureSSHControlDir()
 	if err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 12)
-	args = append(args,
+	return []string{
+		"-o", "LogLevel=ERROR",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPersist=60s",
-		"-o", "ControlPath="+filepath.Join(controlDir, "%C"),
-	)
+		"-o", "ControlPath=" + filepath.Join(controlDir, "%C"),
+	}, nil
+}
+
+func buildSSHCommandArgs(host string, allocateTTY bool, remoteWorkArgs []string) ([]string, error) {
+	return buildSSHCommandArgsWithOptions(host, allocateTTY, false, remoteWorkArgs)
+}
+
+func buildSSHCommandArgsWithOptions(host string, allocateTTY bool, forwardAgent bool, remoteWorkArgs []string) ([]string, error) {
+	cleanHost, err := validateRemoteHost(host)
+	if err != nil {
+		return nil, err
+	}
+	muxArgs, err := sshControlMuxArgs()
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, len(muxArgs)+6)
+	args = append(args, muxArgs...)
 	if allocateTTY {
 		args = append(args, "-t")
 	}
 	if forwardAgent {
 		args = append(args, "-A")
 	}
-	args = append(args, "--", cleanHost, formatRemoteWorkCommandWithEnv(remoteWorkArgs, remoteErrorNonce))
+	args = append(args, "--", cleanHost, formatRemoteWorkCommand(remoteWorkArgs))
 	return args, nil
 }
 
 func formatRemoteWorkCommand(remoteWorkArgs []string) string {
-	return formatRemoteWorkCommandWithEnv(remoteWorkArgs, "")
-}
-
-func formatRemoteWorkCommandWithEnv(remoteWorkArgs []string, remoteErrorNonce string) string {
-	cleanNonce := strings.TrimSpace(remoteErrorNonce)
-	extra := 1
-	if cleanNonce != "" {
-		extra = 3
-	}
-	parts := make([]string, 0, len(remoteWorkArgs)+extra)
-	if cleanNonce != "" {
-		parts = append(parts, "env", shellQuote(remoteErrorNonceEnv+"="+cleanNonce))
-	}
+	parts := make([]string, 0, len(remoteWorkArgs)+1)
 	parts = append(parts, "work")
 	for _, arg := range remoteWorkArgs {
 		parts = append(parts, shellQuote(arg))
@@ -112,12 +114,42 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
-func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string) error {
-	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, a.out)
+func isSSHTransportExit255(err error) bool {
+	var exitErr ExitError
+	return errors.As(err, &exitErr) && exitErr.Code == 255
 }
 
-func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdout io.Writer) error {
-	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, stdout)
+func (a *App) isSSHControlMasterAlive(ctx context.Context, host string) bool {
+	if a.sshControlCheck != nil {
+		return a.sshControlCheck(ctx, host)
+	}
+	if a.remoteRunner != nil {
+		return false
+	}
+	controlDir, err := ensureSSHControlDir()
+	if err != nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _, err = runProcessCapture(
+		checkCtx,
+		"ssh",
+		"",
+		"-o", "LogLevel=ERROR",
+		"-o", "ControlPath="+filepath.Join(controlDir, "%C"),
+		"-O", "check",
+		"--", host,
+	)
+	return err == nil
+}
+
+func formatRemoteTransportError(host string, stderrText string) string {
+	trimmed := strings.TrimSpace(stderrText)
+	if trimmed == "" {
+		return fmt.Sprintf("remote transport to %s failed", host)
+	}
+	return fmt.Sprintf("remote transport to %s failed: %s", host, trimmed)
 }
 
 func isRemoteExecCommand(remoteWorkArgs []string) bool {
@@ -130,10 +162,7 @@ func isRemoteExecCommand(remoteWorkArgs []string) bool {
 			i++
 			continue
 		}
-		if strings.HasPrefix(arg, clientProtocolFlag+"=") {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
+		if strings.HasPrefix(arg, clientProtocolFlag+"=") || strings.HasPrefix(arg, "-") {
 			continue
 		}
 		return arg == "exec"
@@ -141,7 +170,13 @@ func isRemoteExecCommand(remoteWorkArgs []string) bool {
 	return false
 }
 
-func remoteJSONAndProgressFlags(remoteWorkArgs []string) (hasJSON bool, hasProgressJSON bool, hasTrailingCmd bool) {
+func shouldBufferRemoteStderr(remoteWorkArgs []string) bool {
+	if isRemoteExecCommand(remoteWorkArgs) {
+		return false
+	}
+	hasJSON := false
+	hasProgressJSON := false
+	hasTrailingCmd := false
 	for i := 0; i < len(remoteWorkArgs); i++ {
 		arg := remoteWorkArgs[i]
 		if arg == "--" {
@@ -166,263 +201,15 @@ func remoteJSONAndProgressFlags(remoteWorkArgs []string) (hasJSON bool, hasProgr
 			}
 		}
 	}
-	return hasJSON, hasProgressJSON, hasTrailingCmd
-}
-
-func shouldBufferRemoteStderr(remoteWorkArgs []string) bool {
-	if isRemoteExecCommand(remoteWorkArgs) {
-		return false
-	}
-	hasJSON, hasProgressJSON, hasTrailingCmd := remoteJSONAndProgressFlags(remoteWorkArgs)
 	return hasJSON && !hasProgressJSON && !hasTrailingCmd
 }
 
-func shouldFilterRemoteNDJSONStderr(remoteWorkArgs []string) bool {
-	if isRemoteExecCommand(remoteWorkArgs) {
-		return false
-	}
-	hasJSON, hasProgressJSON, hasTrailingCmd := remoteJSONAndProgressFlags(remoteWorkArgs)
-	return hasJSON && hasProgressJSON && !hasTrailingCmd
+func (a *App) dispatchRemoteWithOptions(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string) error {
+	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, a.out)
 }
 
-func hasRemoteJSONErrorsFlag(remoteWorkArgs []string) bool {
-	for _, arg := range remoteWorkArgs {
-		if arg == "--" {
-			break
-		}
-		if arg == "--remote-json-errors" {
-			return true
-		}
-		if strings.HasPrefix(arg, "--remote-json-errors=") {
-			val := strings.TrimSpace(strings.TrimPrefix(arg, "--remote-json-errors="))
-			return strings.EqualFold(val, "true") || val == "1"
-		}
-	}
-	return false
-}
-
-func isSSHTransportExit255(err error) bool {
-	var exitErr ExitError
-	return errors.As(err, &exitErr) && exitErr.Code == 255
-}
-
-func isSSHTransportError(stderrText string) bool {
-	trimmed := strings.TrimSpace(stderrText)
-	if trimmed == "" {
-		return false
-	}
-	for _, rawLine := range strings.Split(trimmed, "\n") {
-		line := strings.ToLower(strings.TrimSpace(rawLine))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "ssh:") ||
-			strings.HasPrefix(line, "ssh_") ||
-			strings.HasPrefix(line, "kex_exchange_identification:") ||
-			strings.HasPrefix(line, "banner exchange:") ||
-			strings.HasPrefix(line, "client_loop: send disconnect:") ||
-			strings.HasPrefix(line, "packet_write_wait:") ||
-			strings.HasPrefix(line, "mux_client_") ||
-			strings.HasPrefix(line, "muxserver_") ||
-			strings.HasPrefix(line, "connection closed by ") ||
-			strings.HasPrefix(line, "shared connection to ") {
-			return true
-		}
-		for _, needle := range []string{
-			"host key verification failed",
-			"remote host identification has changed",
-			"permission denied (",
-			"too many authentication failures",
-			"could not resolve hostname",
-			"bad owner or permissions on ",
-			"corrupted mac on input",
-			"no matching key exchange method",
-			"no matching host key type",
-			"no matching cipher",
-		} {
-			if strings.Contains(line, needle) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-type remoteFramedErrorFilterWriter struct {
-	mu          sync.Mutex
-	dst         io.Writer
-	prefix      []byte
-	lineBuf     []byte
-	passThrough bool
-	hasEnvelope bool
-	envelope    ErrorEnvelope
-}
-
-func newRemoteFramedErrorFilterWriter(dst io.Writer, nonce string) *remoteFramedErrorFilterWriter {
-	return &remoteFramedErrorFilterWriter{
-		dst:    dst,
-		prefix: []byte(remoteErrorFramePrefix + nonce + ":"),
-	}
-}
-
-func (w *remoteFramedErrorFilterWriter) couldMatchPrefix(buf []byte) bool {
-	if len(buf) <= len(w.prefix) {
-		return bytes.HasPrefix(w.prefix, buf)
-	}
-	return bytes.HasPrefix(buf, w.prefix)
-}
-
-func (w *remoteFramedErrorFilterWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	written := len(p)
-	for len(p) > 0 {
-		if w.passThrough {
-			idx := bytes.IndexByte(p, '\n')
-			if idx < 0 {
-				if w.dst != nil {
-					_, _ = w.dst.Write(p)
-				}
-				return written, nil
-			}
-			if w.dst != nil {
-				_, _ = w.dst.Write(p[:idx+1])
-			}
-			w.passThrough = false
-			p = p[idx+1:]
-			continue
-		}
-
-		idx := bytes.IndexByte(p, '\n')
-		if idx >= 0 {
-			w.lineBuf = append(w.lineBuf, p[:idx+1]...)
-			w.consumeBufferedLine()
-			p = p[idx+1:]
-			continue
-		}
-
-		w.lineBuf = append(w.lineBuf, p...)
-		if !w.couldMatchPrefix(w.lineBuf) || len(w.lineBuf) > remoteStderrCaptureLimit {
-			if w.dst != nil && len(w.lineBuf) > 0 {
-				_, _ = w.dst.Write(w.lineBuf)
-			}
-			w.lineBuf = w.lineBuf[:0]
-			w.passThrough = true
-		}
-		return written, nil
-	}
-	return written, nil
-}
-
-func (w *remoteFramedErrorFilterWriter) consumeBufferedLine() {
-	if len(w.lineBuf) == 0 {
-		return
-	}
-	trimmed := bytes.TrimRight(w.lineBuf, "\r\n")
-	if bytes.HasPrefix(trimmed, w.prefix) {
-		payload := bytes.TrimSpace(trimmed[len(w.prefix):])
-		if env, ok := decodeErrorEnvelopeBytes(payload); ok {
-			w.envelope = env
-			w.hasEnvelope = true
-			w.lineBuf = w.lineBuf[:0]
-			return
-		}
-	}
-	if w.dst != nil {
-		_, _ = w.dst.Write(w.lineBuf)
-	}
-	w.lineBuf = w.lineBuf[:0]
-}
-
-func (w *remoteFramedErrorFilterWriter) Flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.consumeBufferedLine()
-	w.passThrough = false
-}
-
-func (w *remoteFramedErrorFilterWriter) Envelope() (ErrorEnvelope, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.envelope, w.hasEnvelope
-}
-
-const maxNDJSONFilterLineBytes = 64 * 1024
-
-type ndjsonFilterWriter struct {
-	mu       sync.Mutex
-	dst      io.Writer
-	lineBuf  []byte
-	dropping bool
-}
-
-func (w *ndjsonFilterWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	written := len(p)
-	for len(p) > 0 {
-		idx := bytes.IndexByte(p, '\n')
-		if w.dropping {
-			if idx < 0 {
-				return written, nil
-			}
-			w.dropping = false
-			p = p[idx+1:]
-			continue
-		}
-		if idx < 0 {
-			if len(w.lineBuf)+len(p) > maxNDJSONFilterLineBytes {
-				w.lineBuf = w.lineBuf[:0]
-				w.dropping = true
-				return written, nil
-			}
-			w.lineBuf = append(w.lineBuf, p...)
-			return written, nil
-		}
-		if len(w.lineBuf)+idx+1 > maxNDJSONFilterLineBytes {
-			w.lineBuf = w.lineBuf[:0]
-			p = p[idx+1:]
-			continue
-		}
-		w.lineBuf = append(w.lineBuf, p[:idx+1]...)
-		w.emitLineIfJSON(true)
-		p = p[idx+1:]
-	}
-	return written, nil
-}
-
-func (w *ndjsonFilterWriter) Flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.dropping {
-		w.emitLineIfJSON(false)
-	}
-	w.dropping = false
-}
-
-func (w *ndjsonFilterWriter) emitLineIfJSON(hasNewline bool) {
-	if len(w.lineBuf) == 0 {
-		return
-	}
-	trimmed := bytes.TrimSpace(w.lineBuf)
-	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) && w.dst != nil {
-		if hasNewline {
-			_, _ = w.dst.Write(w.lineBuf)
-		} else {
-			_, _ = w.dst.Write(append(trimmed, '\n'))
-		}
-	}
-	w.lineBuf = w.lineBuf[:0]
-}
-
-func formatRemoteTransportError(host string, stderrText string) string {
-	trimmed := strings.TrimSpace(stderrText)
-	if trimmed == "" {
-		return fmt.Sprintf("remote transport to %s failed", host)
-	}
-	return fmt.Sprintf("remote transport to %s failed: %s", host, trimmed)
+func (a *App) dispatchRemoteWithOptionsTo(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdout io.Writer) error {
+	return a.dispatchRemoteWithOptionsIO(ctx, host, interactive, forwardAgent, remoteWorkArgs, a.stdin, stdout)
 }
 
 func (a *App) dispatchRemoteWithOptionsIO(ctx context.Context, host string, interactive bool, forwardAgent bool, remoteWorkArgs []string, stdin io.Reader, stdout io.Writer) error {
@@ -434,56 +221,26 @@ func (a *App) dispatchRemoteWithOptionsIO(ctx context.Context, host string, inte
 	allocateTTY := interactive && isTerminalReader(stdin)
 	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(protocolArgs))
 
-	isExec := isRemoteExecCommand(remoteWorkArgs)
 	bufferStderrOnly := shouldBufferRemoteStderr(remoteWorkArgs)
-	filterNDJSON := shouldFilterRemoteNDJSONStderr(remoteWorkArgs)
-	useFramedErrors := hasRemoteJSONErrorsFlag(remoteWorkArgs)
-
-	remoteCtx := ctx
-	var remoteErrorNonce string
-	if useFramedErrors {
-		var nonceErr error
-		remoteErrorNonce, nonceErr = newRemoteErrorNonce()
-		if nonceErr != nil {
-			return nonceErr
-		}
-		remoteCtx = withRemoteErrorNonce(ctx, remoteErrorNonce)
-	}
-
 	stderrCapture := &cappedBuffer{limit: remoteStderrCaptureLimit}
-	var framedFilter *remoteFramedErrorFilterWriter
-	var ndjsonFilter *ndjsonFilterWriter
 	stderrWriter := io.Writer(stderrCapture)
-	switch {
-	case useFramedErrors:
-		framedFilter = newRemoteFramedErrorFilterWriter(a.errOut, remoteErrorNonce)
-		stderrWriter = io.MultiWriter(framedFilter, stderrCapture)
-	case filterNDJSON && a.errOut != nil:
-		ndjsonFilter = &ndjsonFilterWriter{dst: a.errOut}
-		stderrWriter = io.MultiWriter(ndjsonFilter, stderrCapture)
-	case a.errOut != nil && !bufferStderrOnly:
+	if a.errOut != nil && !bufferStderrOnly {
 		stderrWriter = io.MultiWriter(a.errOut, stderrCapture)
 	}
 
 	var runErr error
 	if a.remoteRunner != nil {
-		runErr = a.remoteRunner(remoteCtx, cleanHost, allocateTTY, protocolArgs, stdin, stdout, stderrWriter)
+		runErr = a.remoteRunner(ctx, cleanHost, allocateTTY, protocolArgs, stdin, stdout, stderrWriter)
 	} else {
-		sshArgs, buildErr := buildSSHCommandArgsWithEnv(cleanHost, allocateTTY, forwardAgent, protocolArgs, remoteErrorNonce)
+		sshArgs, buildErr := buildSSHCommandArgsWithOptions(cleanHost, allocateTTY, forwardAgent, protocolArgs)
 		if buildErr != nil {
 			return buildErr
 		}
-		runErr = runProcess(remoteCtx, "ssh", sshArgs, processOptions{
+		runErr = runProcess(ctx, "ssh", sshArgs, processOptions{
 			Stdin:  stdin,
 			Stdout: stdout,
 			Stderr: stderrWriter,
 		})
-	}
-	if framedFilter != nil {
-		framedFilter.Flush()
-	}
-	if ndjsonFilter != nil {
-		ndjsonFilter.Flush()
 	}
 	if runErr == nil {
 		return nil
@@ -493,40 +250,30 @@ func (a *App) dispatchRemoteWithOptionsIO(ctx context.Context, host string, inte
 	if translated == nil {
 		return nil
 	}
-	if useFramedErrors {
-		if env, ok := framedFilter.Envelope(); ok {
+	if !isRemoteExecCommand(remoteWorkArgs) {
+		if env, ok := parseRemoteErrorEnvelope(stderrText); ok {
+			var cliErr error
 			if _, isCLI := extractCLIError(translated); isCLI {
-				return translated
+				cliErr = translated
+			} else {
+				exitCode := env.Error.ExitCode
+				var exitErr ExitError
+				if errors.As(translated, &exitErr) && exitErr.Code > 0 {
+					exitCode = exitErr.Code
+				}
+				cliErr = newCLIError(exitCode, env.Error.Code, env.Error.Message, translated)
 			}
-			exitCode := env.Error.ExitCode
-			var exitErr ExitError
-			if errors.As(translated, &exitErr) && exitErr.Code > 0 {
-				exitCode = exitErr.Code
+			if a.errOut != nil {
+				if bufferStderrOnly {
+					_ = WriteCLIError(a.errOut, cliErr, true)
+				}
+				return ReportedError{Err: cliErr}
 			}
-			return newCLIError(exitCode, env.Error.Code, env.Error.Message, translated)
+			return cliErr
 		}
-	} else if env, ok := parseRemoteErrorEnvelope(stderrText); ok {
-		var cliErr error
-		if _, isCLI := extractCLIError(translated); isCLI {
-			cliErr = translated
-		} else {
-			exitCode := env.Error.ExitCode
-			var exitErr ExitError
-			if errors.As(translated, &exitErr) && exitErr.Code > 0 {
-				exitCode = exitErr.Code
-			}
-			cliErr = newCLIError(exitCode, env.Error.Code, env.Error.Message, translated)
-		}
-		if a.errOut != nil {
-			if bufferStderrOnly {
-				_ = WriteCLIError(a.errOut, cliErr, true)
-			}
-			return ReportedError{Err: cliErr}
-		}
-		return cliErr
 	}
 	if _, isCLI := extractCLIError(translated); !isCLI {
-		if (!isExec || isSSHTransportError(stderrText)) && isSSHTransportExit255(translated) {
+		if isSSHTransportExit255(translated) && !a.isSSHControlMasterAlive(ctx, cleanHost) {
 			return newCLIError(
 				ExitRuntimeUnavailable,
 				ErrCodeTransportError,
@@ -574,19 +321,19 @@ func parseRemoteErrorEnvelope(stderrOutput string) (ErrorEnvelope, bool) {
 // hostLabel so callers see the resolved remote host instead of "local".
 func (a *App) dispatchRemoteJSONWithOptions(ctx context.Context, sshTarget string, hostLabel string, forwardAgent bool, remoteWorkArgs []string) error {
 	var buf bytes.Buffer
-	if err := a.dispatchRemoteWithOptionsTo(ctx, sshTarget, false, forwardAgent, remoteWorkArgs, &buf); err != nil {
-		return err
+	runErr := a.dispatchRemoteWithOptionsTo(ctx, sshTarget, false, forwardAgent, remoteWorkArgs, &buf)
+	if buf.Len() > 0 {
+		label := strings.TrimSpace(hostLabel)
+		if label == "" {
+			label = strings.TrimSpace(sshTarget)
+		}
+		if runErr == nil || json.Valid(bytes.TrimSpace(buf.Bytes())) {
+			if _, writeErr := a.out.Write(rewriteRemoteJSONHost(buf.Bytes(), label)); writeErr != nil && runErr == nil {
+				return writeErr
+			}
+		}
 	}
-	if buf.Len() == 0 {
-		return nil
-	}
-	label := strings.TrimSpace(hostLabel)
-	if label == "" {
-		label = strings.TrimSpace(sshTarget)
-	}
-	rewritten := rewriteRemoteJSONHost(buf.Bytes(), label)
-	_, err := a.out.Write(rewritten)
-	return err
+	return runErr
 }
 
 func rewriteRemoteJSONHost(raw []byte, hostLabel string) []byte {
@@ -627,4 +374,392 @@ func rewriteRemoteJSONHost(raw []byte, hostLabel string) []byte {
 		}
 	}
 	return raw
+}
+
+// wrapRemoteForwarding installs unified root-level --host SSH dispatch on every
+// runnable command in the command tree so individual commands never duplicate
+// remote flag serialization or dispatch boilerplate.
+func (a *App) wrapRemoteForwarding(root *cobra.Command) {
+	var walk func(cmd *cobra.Command)
+	walk = func(cmd *cobra.Command) {
+		for _, child := range cmd.Commands() {
+			walk(child)
+		}
+		if cmd == root || cmd.RunE == nil {
+			return
+		}
+		origRunE := cmd.RunE
+		cmd.RunE = func(c *cobra.Command, posArgs []string) error {
+			handled, err := a.maybeForwardCommandRemote(c, posArgs)
+			if handled {
+				return err
+			}
+			return origRunE(c, posArgs)
+		}
+	}
+	walk(root)
+}
+
+type remoteOnAliasOverrides struct {
+	applied       bool
+	name          string
+	workspacePath string
+	workspaceRoot bool
+	repos         []string
+	runtimeFlag   string
+}
+
+func flagBoolValue(cmd *cobra.Command, name string) bool {
+	f := cmd.Flags().Lookup(name)
+	return f != nil && f.Value.String() == "true"
+}
+
+func flagStringValue(cmd *cobra.Command, name string) string {
+	f := cmd.Flags().Lookup(name)
+	if f == nil {
+		return ""
+	}
+	return f.Value.String()
+}
+
+func flagIntValue(cmd *cobra.Command, name string) int {
+	val, err := cmd.Flags().GetInt(name)
+	if err != nil {
+		return 0
+	}
+	return val
+}
+
+func (a *App) maybeForwardCommandRemote(cmd *cobra.Command, posArgs []string) (bool, error) {
+	fields := strings.Fields(cmd.CommandPath())
+	if len(fields) < 2 {
+		return false, nil
+	}
+	subPath := fields[1:]
+	topCmd := subPath[0]
+
+	if topCmd == "init" || topCmd == "completion" || topCmd == "man" || topCmd == "help" {
+		if isRemoteHost(a.host) {
+			return true, newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("--host is not supported for `work %s`", strings.Join(subPath, " ")), nil)
+		}
+		return false, nil
+	}
+
+	if flagBoolValue(cmd, "all-hosts") {
+		if cmd.Flags().Changed("host") || strings.TrimSpace(a.host) != "" {
+			return true, newCLIError(ExitUsage, ErrCodeInvalidArgument, "--all-hosts cannot be combined with --host", nil)
+		}
+		return false, nil
+	}
+
+	optionalCfg := a.loadOptionalConfig()
+	var sshTarget string
+	var forwardAgent bool
+	var hostRuntime string
+	var onOverrides remoteOnAliasOverrides
+
+	if topCmd == "on" && len(posArgs) >= 1 {
+		reposFlag, _ := cmd.Flags().GetStringSlice("repos")
+		rName, rWS, rWSRoot, rRepos, rRuntime, rHost, fwd := resolveOnAliases(
+			optionalCfg,
+			posArgs[0],
+			flagStringValue(cmd, "workspace"),
+			flagBoolValue(cmd, "workspace-root"),
+			reposFlag,
+			flagStringValue(cmd, "runtime"),
+			a.host,
+		)
+		if !isRemoteHost(rHost) {
+			return false, nil
+		}
+		sshTarget = rHost
+		forwardAgent = fwd
+		onOverrides = remoteOnAliasOverrides{
+			applied:       true,
+			name:          rName,
+			workspacePath: rWS,
+			workspaceRoot: rWSRoot,
+			repos:         rRepos,
+			runtimeFlag:   rRuntime,
+		}
+	} else {
+		if !isRemoteHost(a.host) {
+			return false, nil
+		}
+		sshTarget, forwardAgent, hostRuntime = optionalCfg.ResolveHostAlias(a.host)
+	}
+
+	remoteArgs := buildForwardedCommandArgs(cmd, posArgs, subPath, hostRuntime, onOverrides)
+	interactive := isRemoteCommandInteractive(cmd, topCmd)
+
+	if topCmd == "exec" {
+		statusFD := flagIntValue(cmd, "status-fd")
+		if statusFD < 0 {
+			return true, newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid --status-fd %d: must be >= 0", statusFD), nil)
+		}
+		if err := validateAndPrepareStatusFD(statusFD); err != nil {
+			return true, err
+		}
+		if len(posArgs) < 2 {
+			err := newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("requires at least 2 arg(s), only received %d", len(posArgs)), nil)
+			if statusFD > 0 {
+				_ = writeExecStatusFD(statusFD, false, err)
+			}
+			return true, err
+		}
+		if cmd.Flags().Changed("lease") && strings.TrimSpace(flagStringValue(cmd, "lease")) == "" {
+			err := newCLIError(ExitUsage, ErrCodeInvalidArgument, "--lease owner must not be empty", nil)
+			if statusFD > 0 {
+				_ = writeExecStatusFD(statusFD, false, err)
+			}
+			return true, err
+		}
+
+		dispatchCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer stopSignals()
+
+		hasLease := strings.TrimSpace(flagStringValue(cmd, "lease")) != ""
+		killOnExit := flagBoolValue(cmd, "kill-on-exit")
+		effectiveKillOnExit := killOnExit || (hasLease && !cmd.Flags().Changed("kill-on-exit"))
+		usesUserStdin := interactive || flagBoolValue(cmd, "stdin")
+		execStdin := a.stdin
+		if (hasLease || effectiveKillOnExit) && !usesUserStdin {
+			remoteArgs = insertFlagBeforeDash(remoteArgs, "--cancel-on-stdin-eof")
+			keepaliveR, keepaliveW, pipeErr := os.Pipe()
+			if pipeErr == nil {
+				doneKeepalive := make(chan struct{})
+				go func() {
+					select {
+					case <-dispatchCtx.Done():
+						_ = keepaliveW.Close()
+					case <-doneKeepalive:
+					}
+				}()
+				defer func() {
+					close(doneKeepalive)
+					_ = keepaliveW.Close()
+					_ = keepaliveR.Close()
+				}()
+				execStdin = keepaliveR
+			}
+		}
+
+		if statusFD > 0 {
+			return true, a.dispatchRemoteExecWithStatusFD(dispatchCtx, sshTarget, interactive, forwardAgent, remoteArgs, statusFD, execStdin)
+		}
+		return true, a.dispatchRemoteWithOptionsIO(dispatchCtx, sshTarget, interactive, forwardAgent, remoteArgs, execStdin, a.out)
+	}
+
+	jsonMode := flagBoolValue(cmd, "json")
+	if jsonMode && (topCmd != "events" || !flagBoolValue(cmd, "follow")) {
+		return true, a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
+	}
+	return true, a.dispatchRemoteWithOptions(cmd.Context(), sshTarget, interactive, forwardAgent, remoteArgs)
+}
+
+func isRemoteCommandInteractive(cmd *cobra.Command, topCmd string) bool {
+	switch topCmd {
+	case "resume":
+		return true
+	case "on":
+		return !flagBoolValue(cmd, "detach") && !flagBoolValue(cmd, "plan") && !flagBoolValue(cmd, "json")
+	case "fork":
+		return !flagBoolValue(cmd, "detach") && !flagBoolValue(cmd, "json")
+	case "exec":
+		return flagBoolValue(cmd, "tty")
+	default:
+		return false
+	}
+}
+
+func buildForwardedCommandArgs(
+	cmd *cobra.Command,
+	posArgs []string,
+	subPath []string,
+	hostRuntime string,
+	onOverrides remoteOnAliasOverrides,
+) []string {
+	dash := cmd.ArgsLenAtDash()
+	var beforeDash, afterDash []string
+	hasDash := dash >= 0
+	if hasDash {
+		beforeDash = slices.Clone(posArgs[:dash])
+		afterDash = slices.Clone(posArgs[dash:])
+	} else if len(subPath) == 1 && subPath[0] == "exec" && len(posArgs) >= 2 {
+		beforeDash = slices.Clone(posArgs[:1])
+		afterDash = slices.Clone(posArgs[1:])
+		hasDash = true
+	} else {
+		beforeDash = slices.Clone(posArgs)
+	}
+	if onOverrides.applied && len(beforeDash) >= 1 {
+		beforeDash[0] = onOverrides.name
+	}
+
+	remoteArgs := make([]string, 0, len(subPath)+len(posArgs)+8)
+	remoteArgs = append(remoteArgs, subPath...)
+	remoteArgs = append(remoteArgs, beforeDash...)
+
+	cmd.Flags().Visit(func(f *pflag.Flag) {
+		switch f.Name {
+		case "host", "config", "client-protocol", "status-fd", "remote-status-file", "cancel-on-stdin-eof", "verbose", "debug":
+			return
+		}
+		if onOverrides.applied {
+			switch f.Name {
+			case "workspace", "workspace-root", "repos", "runtime":
+				return
+			}
+		}
+		if sv, ok := f.Value.(pflag.SliceValue); ok {
+			for _, v := range sv.GetSlice() {
+				remoteArgs = append(remoteArgs, "--"+f.Name, v)
+			}
+			return
+		}
+		if f.Value.Type() == "bool" {
+			if f.Value.String() == "true" {
+				remoteArgs = append(remoteArgs, "--"+f.Name)
+			} else {
+				remoteArgs = append(remoteArgs, "--"+f.Name+"=false")
+			}
+			return
+		}
+		remoteArgs = append(remoteArgs, "--"+f.Name, f.Value.String())
+	})
+
+	if onOverrides.applied {
+		if strings.TrimSpace(onOverrides.workspacePath) != "" {
+			remoteArgs = append(remoteArgs, "--workspace", onOverrides.workspacePath)
+		}
+		if onOverrides.workspaceRoot {
+			remoteArgs = append(remoteArgs, "--workspace-root")
+		}
+		if len(onOverrides.repos) > 0 {
+			remoteArgs = append(remoteArgs, "--repos", strings.Join(onOverrides.repos, ","))
+		}
+		if strings.TrimSpace(onOverrides.runtimeFlag) != "" {
+			remoteArgs = append(remoteArgs, "--runtime", onOverrides.runtimeFlag)
+		}
+	} else if hostRuntime != "" && cmd.Flags().Lookup("runtime") != nil && !cmd.Flags().Changed("runtime") {
+		remoteArgs = append(remoteArgs, "--runtime", hostRuntime)
+	}
+
+	if hasDash {
+		remoteArgs = append(remoteArgs, "--")
+		remoteArgs = append(remoteArgs, afterDash...)
+	}
+	return remoteArgs
+}
+
+func insertFlagBeforeDash(args []string, flagArgs ...string) []string {
+	idx := slices.Index(args, "--")
+	if idx < 0 {
+		out := make([]string, 0, len(args)+len(flagArgs))
+		out = append(out, args...)
+		out = append(out, flagArgs...)
+		return out
+	}
+	out := make([]string, 0, len(args)+len(flagArgs))
+	out = append(out, args[:idx]...)
+	out = append(out, flagArgs...)
+	out = append(out, args[idx:]...)
+	return out
+}
+
+func (a *App) dispatchRemoteExecWithStatusFD(
+	ctx context.Context,
+	host string,
+	interactive bool,
+	forwardAgent bool,
+	remoteArgs []string,
+	statusFD int,
+	stdin io.Reader,
+) error {
+	cleanHost, err := validateRemoteHost(host)
+	if err != nil {
+		_ = writeExecStatusFD(statusFD, false, err)
+		return err
+	}
+
+	var statusFile string
+	var readAndClean func() ([]byte, error)
+	if a.remoteRunner != nil {
+		tmpDir, mkErr := os.MkdirTemp("", "work-status-*")
+		if mkErr != nil {
+			_ = writeExecStatusFD(statusFD, false, mkErr)
+			return mkErr
+		}
+		statusFile = filepath.Join(tmpDir, "status.json")
+		readAndClean = func() ([]byte, error) {
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+			return os.ReadFile(filepath.Clean(statusFile))
+		}
+	} else {
+		muxArgs, muxErr := sshControlMuxArgs()
+		if muxErr != nil {
+			_ = writeExecStatusFD(statusFD, false, muxErr)
+			return muxErr
+		}
+		mkArgs := append(slices.Clone(muxArgs), "--", cleanHost, `mktemp -d "${TMPDIR:-/tmp}/work-status.XXXXXX"`)
+		stdout, stderr, mkErr := runProcessCapture(ctx, "ssh", "", mkArgs...)
+		if mkErr != nil {
+			transportErr := newCLIError(ExitRuntimeUnavailable, ErrCodeTransportError, formatRemoteTransportError(cleanHost, stderr), mkErr)
+			_ = writeExecStatusFD(statusFD, false, transportErr)
+			return transportErr
+		}
+		remoteDir := strings.TrimSpace(stdout)
+		statusFile = path.Join(remoteDir, "status.json")
+		readAndClean = func() ([]byte, error) {
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			cmdStr := fmt.Sprintf("cat %s 2>/dev/null; rm -rf %s", shellQuote(statusFile), shellQuote(remoteDir))
+			fetchArgs := append(slices.Clone(muxArgs), "--", cleanHost, cmdStr)
+			out, _, fetchErr := runProcessCapture(fetchCtx, "ssh", "", fetchArgs...)
+			return []byte(out), fetchErr
+		}
+	}
+
+	argsWithStatus := insertFlagBeforeDash(remoteArgs, "--remote-status-file", statusFile)
+	dispatchErr := a.dispatchRemoteWithOptionsIO(ctx, cleanHost, interactive, forwardAgent, argsWithStatus, stdin, a.out)
+
+	raw, readErr := readAndClean()
+	var msg execStatusMessage
+	if readErr == nil && json.Unmarshal(bytes.TrimSpace(raw), &msg) == nil && (msg.Kind == "command" || msg.Kind == "work_error") {
+		if writeErr := writeRawExecStatusFD(statusFD, msg); writeErr != nil {
+			if msg.Kind == "command" && (msg.CommandExitCode == nil || *msg.CommandExitCode == 0) {
+				return newCLIError(ExitInternal, ErrCodeInternal, fmt.Sprintf("write --status-fd %d: %v", statusFD, writeErr), writeErr)
+			}
+		}
+		if msg.Kind == "command" {
+			if msg.CommandExitCode == nil || *msg.CommandExitCode == 0 {
+				return nil
+			}
+			// A valid status file from remote work is authoritative even when
+			// SSH exited 255 because the container command itself exited 255.
+			return ExitError{
+				Code: *msg.CommandExitCode,
+				Err:  fmt.Errorf("remote command exited with status %d", *msg.CommandExitCode),
+			}
+		}
+		workCode := msg.WorkExitCode
+		if workCode <= 0 {
+			workCode = ExitInternal
+		}
+		return newCLIError(workCode, msg.ErrorCode, msg.Message, dispatchErr)
+	}
+
+	// Status file unavailable (e.g. SSH transport drop or legacy remote work):
+	// never emit work_exit_code=0 or exit 0.
+	fallbackErr := dispatchErr
+	if fallbackErr == nil {
+		fallbackErr = newCLIError(
+			ExitRuntimeUnavailable,
+			ErrCodeTransportError,
+			fmt.Sprintf("remote exec on %s did not return a readable status file", cleanHost),
+			readErr,
+		)
+	}
+	_ = writeExecStatusFD(statusFD, false, fallbackErr)
+	return fallbackErr
 }

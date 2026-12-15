@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,7 +33,6 @@ type Config struct {
 	Exists     bool
 	Container  ContainerConfig
 	Deps       DepsConfig
-	Ports      PortsConfig
 	State      StateConfig
 	Tools      ToolsConfig
 	Trust      TrustConfig
@@ -47,35 +47,9 @@ type DepsConfig struct {
 	PruneAfter string `toml:"prune_after,omitempty"`
 }
 
-// PortsConfig controls container port publishing and optional Pitchfork proxy integration.
-type PortsConfig struct {
-	PitchforkProxy *bool  `toml:"pitchfork_proxy,omitempty"`
-	PitchforkTLD   string `toml:"pitchfork_tld,omitempty"`
-}
-
-// PitchforkProxyEnabled reports whether Pitchfork reverse-proxy registration is enabled (default false).
-func (p PortsConfig) PitchforkProxyEnabled() bool {
-	return boolOrDefault(p.PitchforkProxy, false)
-}
-
-// EffectivePitchforkTLD returns the configured Pitchfork proxy TLD or "localhost".
-func (p PortsConfig) EffectivePitchforkTLD() string {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(p.PitchforkTLD, "."))
-	if trimmed == "" {
-		return defaultPitchforkTLD
-	}
-	return trimmed
-}
-
 // AutoEnabled reports whether copy-on-write dependency caching is enabled.
-func (d DepsConfig) AutoEnabled(legacyContainerAutoSeed *bool) bool {
-	if d.Auto != nil {
-		return *d.Auto
-	}
-	if legacyContainerAutoSeed != nil {
-		return *legacyContainerAutoSeed
-	}
-	return true
+func (d DepsConfig) AutoEnabled() bool {
+	return boolOrDefault(d.Auto, true)
 }
 
 // EffectivePruneAfter returns the parsed dependency cache TTL duration (default 14d).
@@ -92,13 +66,12 @@ func (c *Config) DepsAutoEnabled() bool {
 	if c == nil {
 		return true
 	}
-	return c.Deps.AutoEnabled(c.Container.AutoSeed)
+	return c.Deps.AutoEnabled()
 }
 
 // ContainerConfig contains defaults used when a project does not override them.
 type ContainerConfig struct {
 	Runtime        string   `toml:"runtime,omitempty"`
-	Isolation      string   `toml:"isolation,omitempty"`
 	BaseImage      string   `toml:"base_image"`
 	Shell          string   `toml:"shell"`
 	CanonicalRoot  string   `toml:"canonical_root,omitempty"`
@@ -111,12 +84,6 @@ type ContainerConfig struct {
 	MiseConfig     string   `toml:"mise_config,omitempty"`
 	MiseExclude    []string `toml:"mise_exclude,omitempty"`
 	EnvPassthrough []string `toml:"env_passthrough,omitempty"`
-	AutoSeed       *bool    `toml:"auto_seed,omitempty"`
-}
-
-// AutoSeedEnabled reports whether copy-on-write dependency auto-seeding is enabled (default true).
-func (c ContainerConfig) AutoSeedEnabled() bool {
-	return boolOrDefault(c.AutoSeed, true)
 }
 
 // EffectiveRuntime returns the configured container runtime or "auto".
@@ -125,14 +92,6 @@ func (c ContainerConfig) EffectiveRuntime() string {
 		return runtimeAuto
 	}
 	return strings.TrimSpace(c.Runtime)
-}
-
-// EffectiveIsolation returns the configured Git isolation mode or "worktree".
-func (c ContainerConfig) EffectiveIsolation() string {
-	if strings.TrimSpace(c.Isolation) == "" {
-		return isolationWorktree
-	}
-	return strings.TrimSpace(c.Isolation)
 }
 
 // EffectiveCanonicalRoot returns the configured canonical container mount root or "/dev".
@@ -215,7 +174,6 @@ type WorkspaceAliasConfig struct {
 type configFile struct {
 	Container  ContainerConfig                 `toml:"container"`
 	Deps       DepsConfig                      `toml:"deps,omitempty"`
-	Ports      PortsConfig                     `toml:"ports,omitempty"`
 	State      StateConfig                     `toml:"state"`
 	Tools      ToolsConfig                     `toml:"tools,omitempty"`
 	Trust      TrustConfig                     `toml:"trust,omitempty"`
@@ -249,27 +207,20 @@ type ProjectDepsConfig struct {
 	Targets map[string]DepTargetConfig  `toml:"targets,omitempty"`
 }
 
-// DepManagerConfig overrides an auto-detected root dependency manager (pnpm, npm, or uv).
+// DepManagerConfig toggles an auto-detected root dependency manager (pnpm, npm, or uv).
 type DepManagerConfig struct {
-	Enabled  *bool    `toml:"enabled,omitempty"`
-	Lockfile string   `toml:"lockfile,omitempty"`
-	Command  string   `toml:"command,omitempty"`
-	Paths    []string `toml:"paths,omitempty"`
+	Enabled *bool `toml:"enabled,omitempty"`
 }
 
-// DepTargetConfig defines a named subproject or custom dependency caching target.
+// DepTargetConfig defines a named subproject dependency caching directory.
 type DepTargetConfig struct {
-	Dir      string   `toml:"dir,omitempty"`
-	Enabled  *bool    `toml:"enabled,omitempty"`
-	Lockfile string   `toml:"lockfile,omitempty"`
-	Command  string   `toml:"command,omitempty"`
-	Paths    []string `toml:"paths,omitempty"`
+	Dir     string `toml:"dir,omitempty"`
+	Enabled *bool  `toml:"enabled,omitempty"`
 }
 
 // ProjectContainerConfig holds optional container overrides in work.toml.
 type ProjectContainerConfig struct {
 	Runtime        string   `toml:"runtime"`
-	Isolation      string   `toml:"isolation"`
 	Image          string   `toml:"image"`
 	Containerfile  string   `toml:"containerfile"`
 	Shell          string   `toml:"shell"`
@@ -414,15 +365,79 @@ func loadProjectConfig(root string) (ProjectConfig, bool, error) {
 }
 
 func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) {
-	path := filepath.Clean(filepath.Join(root, "work.toml"))
-	data, err := os.ReadFile(path)
+	p := filepath.Clean(filepath.Join(root, "work.toml"))
+	info, err := os.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return ProjectConfig{}, nil, false, nil
 	}
 	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", path, err)
+		return ProjectConfig{}, nil, false, fmt.Errorf("stat project config %s: %w", p, err)
 	}
-	cfg, err := parseProjectConfigBytes(root, path, data)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", p)
+	}
+	if !info.Mode().IsRegular() {
+		return ProjectConfig{}, nil, false, fmt.Errorf("project config %s must be a regular file", p)
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, nil, false, nil
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", p)
+	}
+	if err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", p, err)
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, statErr := f.Stat()
+	if statErr != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("stat project config %s: %w", p, statErr)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return ProjectConfig{}, nil, false, fmt.Errorf("project config %s must be a regular file", p)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", p, err)
+	}
+	cfg, err := parseProjectConfigBytes(root, p, data)
+	if err != nil {
+		return ProjectConfig{}, nil, false, err
+	}
+	return cfg, data, true, nil
+}
+
+// loadProjectConfigFromGitCommitWithRaw reads work.toml directly from commitSHA
+// in repoRoot via `git ls-tree` + `git show` so `--base <ref>` sessions evaluate
+// and verify trust against the exact checked-out commit's work.toml rather than
+// the host branch's working tree.
+func loadProjectConfigFromGitCommitWithRaw(ctx context.Context, repoRoot string, commitSHA string) (ProjectConfig, []byte, bool, error) {
+	lsOut, _, err := runGitCapture(ctx, repoRoot, "ls-tree", commitSHA, "--", "work.toml")
+	if err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("inspect work.toml at commit %s: %w", shortCommitSHA(commitSHA), err)
+	}
+	trimmed := strings.TrimSpace(lsOut)
+	if trimmed == "" {
+		return ProjectConfig{}, nil, false, nil
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return ProjectConfig{}, nil, false, fmt.Errorf("unexpected ls-tree output for work.toml at commit %s", shortCommitSHA(commitSHA))
+	}
+	mode, objType := fields[0], fields[1]
+	if mode == "120000" {
+		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config work.toml at commit %s", shortCommitSHA(commitSHA))
+	}
+	if objType != "blob" || (mode != "100644" && mode != "100755") {
+		return ProjectConfig{}, nil, false, fmt.Errorf("project config work.toml at commit %s must be a regular file", shortCommitSHA(commitSHA))
+	}
+	raw, err := runGitRaw(ctx, repoRoot, "show", commitSHA+":work.toml")
+	if err != nil {
+		return ProjectConfig{}, nil, false, fmt.Errorf("read work.toml at commit %s: %w", shortCommitSHA(commitSHA), err)
+	}
+	data := []byte(raw)
+	cfg, err := parseProjectConfigBytes(repoRoot, fmt.Sprintf("%s:work.toml", shortCommitSHA(commitSHA)), data)
 	if err != nil {
 		return ProjectConfig{}, nil, false, err
 	}
@@ -484,43 +499,59 @@ func loadAttachedRepoProjectConfigWithRaw(ctx context.Context, repo attachedRepo
 		if baseCommit := strings.TrimSpace(repo.BaseCommit); baseCommit != "" && baseCommit != headSHA {
 			return ProjectConfig{}, nil, false, nil
 		}
-		if (gitRefDepFileSource{ctx: ctx, repoRoot: sourceRoot, commit: headSHA}).hasRegularFile("work.toml") {
+		if out, _, err := runGitCapture(ctx, sourceRoot, "ls-tree", headSHA, "--", "work.toml"); err == nil && strings.TrimSpace(out) != "" {
 			return ProjectConfig{}, nil, false, nil
 		}
 	}
 	return loadProjectConfigWithRaw(sourceRoot)
 }
 
-func loadProjectConfigFromGitRefWithRaw(ctx context.Context, repoRoot string, baseRef string) (ProjectConfig, []byte, bool, error) {
-	trimmedRef := strings.TrimSpace(baseRef)
-	commit, err := gitResolveCommit(ctx, repoRoot, trimmedRef)
-	if err != nil {
-		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
-	}
-	gitSrc := gitRefDepFileSource{ctx: ctx, repoRoot: repoRoot, commit: commit}
-	raw, found, err := gitSrc.readRegularFile("work.toml")
-	if err != nil {
-		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
-	}
-	if !found {
-		return ProjectConfig{}, nil, false, nil
-	}
-	cfg, err := parseProjectConfigBytes(repoRoot, trimmedRef+":work.toml", raw)
-	if err != nil {
-		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
-	}
-	return cfg, raw, true, nil
-}
-
-func loadProjectConfigForTargetWithRaw(ctx context.Context, target workspaceTarget, baseRef string) (ProjectConfig, []byte, bool, error) {
-	if target.Mode == workspaceModeWorktree && strings.TrimSpace(baseRef) != "" {
-		return loadProjectConfigFromGitRefWithRaw(ctx, target.SourcePath, baseRef)
-	}
+func loadProjectConfigForTargetWithRaw(target workspaceTarget) (ProjectConfig, []byte, bool, error) {
 	cfg, raw, found, err := loadProjectConfigWithRaw(target.SourcePath)
 	if err != nil {
 		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 	}
 	return cfg, raw, found, nil
+}
+
+func loadProjectConfigForTargetAndBaseWithRaw(ctx context.Context, target workspaceTarget, baseRef string) (ProjectConfig, []byte, bool, error) {
+	trimmedBase := strings.TrimSpace(baseRef)
+	if target.Mode == workspaceModeWorktree && trimmedBase != "" {
+		baseCommit, err := gitResolveCommit(ctx, target.SourcePath, trimmedBase)
+		if err != nil {
+			return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+		}
+		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, target.SourcePath, baseCommit)
+		if err != nil {
+			return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		}
+		return cfg, raw, found, nil
+	}
+	return loadProjectConfigForTargetWithRaw(target)
+}
+
+func loadProjectConfigForSessionWithRaw(ctx context.Context, session sessionRecord) (ProjectConfig, []byte, bool, error) {
+	sourcePath := strings.TrimSpace(session.SourcePath)
+	if sourcePath == "" {
+		return ProjectConfig{}, nil, false, nil
+	}
+	if session.WorkspaceMode == workspaceModeWorktree && strings.TrimSpace(session.BaseCommit) != "" {
+		baseCommit := strings.TrimSpace(session.BaseCommit)
+		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, sourcePath, baseCommit)
+		if err != nil {
+			return ProjectConfig{}, nil, false, err
+		}
+		if found {
+			return cfg, raw, true, nil
+		}
+		if headSHA, headErr := gitResolveCommit(ctx, sourcePath, "HEAD"); headErr == nil && headSHA == baseCommit {
+			if lsOut, _, lsErr := runGitCapture(ctx, sourcePath, "ls-tree", headSHA, "--", "work.toml"); lsErr == nil && strings.TrimSpace(lsOut) == "" {
+				return loadProjectConfigWithRaw(sourcePath)
+			}
+		}
+		return ProjectConfig{}, nil, false, nil
+	}
+	return loadProjectConfigWithRaw(sourcePath)
 }
 
 func parseProjectConfigBytes(root string, label string, data []byte) (ProjectConfig, error) {
@@ -529,9 +560,6 @@ func parseProjectConfigBytes(root string, label string, data []byte) (ProjectCon
 		return ProjectConfig{}, fmt.Errorf("parse project config %s: %w", label, err)
 	}
 	if err := validateRuntimeName(cfg.Container.Runtime, true); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if err := validateIsolationMode("container.isolation", cfg.Container.Isolation, true); err != nil {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
 	}
 	if err := validateContainerShell("container.shell", cfg.Container.Shell, true); err != nil {
@@ -590,7 +618,6 @@ func (c *Config) load(data []byte) error {
 	}
 	c.Container = file.Container
 	c.Deps = file.Deps
-	c.Ports = file.Ports
 	c.State = file.State
 	c.Tools = file.Tools
 	c.Trust = file.Trust
@@ -602,9 +629,6 @@ func (c *Config) load(data []byte) error {
 
 func (c *Config) validate() error {
 	if err := validateRuntimeName(c.Container.Runtime, true); err != nil {
-		return err
-	}
-	if err := validateIsolationMode("container.isolation", c.Container.Isolation, true); err != nil {
 		return err
 	}
 	if strings.TrimSpace(c.Container.BaseImage) == "" {
@@ -939,21 +963,11 @@ func parseHumanDuration(raw string) (time.Duration, error) {
 }
 
 func validateProjectDepsConfig(root string, deps ProjectDepsConfig) error {
-	for mgr, cfg := range deps.Auto {
+	for mgr := range deps.Auto {
 		switch mgr {
 		case "pnpm", "npm", "uv":
 		default:
 			return fmt.Errorf("deps.auto.%s is not supported; allowed keys are pnpm, npm, uv", mgr)
-		}
-		if strings.TrimSpace(cfg.Lockfile) != "" {
-			if err := validateRelativePathField("deps.auto."+mgr+".lockfile", cfg.Lockfile); err != nil {
-				return err
-			}
-		}
-		for _, p := range cfg.Paths {
-			if err := validateRelativePathField("deps.auto."+mgr+".paths", p); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -966,16 +980,6 @@ func validateProjectDepsConfig(root string, deps ProjectDepsConfig) error {
 				return fmt.Errorf("deps.targets.%s.dir %q must not reference .git", name, target.Dir)
 			}
 			if _, err := validatePathInsideRoot(root, trimmedDir, "deps.targets."+name+".dir"); err != nil {
-				return err
-			}
-		}
-		if strings.TrimSpace(target.Lockfile) != "" {
-			if err := validateRelativePathField("deps.targets."+name+".lockfile", target.Lockfile); err != nil {
-				return err
-			}
-		}
-		for _, p := range target.Paths {
-			if err := validateRelativePathField("deps.targets."+name+".paths", p); err != nil {
 				return err
 			}
 		}
@@ -1005,27 +1009,6 @@ func hasGitPathSegment(relPath string) bool {
 		}
 	}
 	return false
-}
-
-func validateRelativePathField(field string, value string) error {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return fmt.Errorf("%s must not be empty", field)
-	}
-	if strings.ContainsRune(trimmed, '\x00') {
-		return fmt.Errorf("%s must not contain NUL", field)
-	}
-	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return fmt.Errorf("%s %q must be a relative path", field, value)
-	}
-	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%s %q must stay within the target directory", field, value)
-	}
-	if hasGitPathSegment(cleaned) {
-		return fmt.Errorf("%s %q must not reference .git", field, value)
-	}
-	return nil
 }
 
 // validatePathInsideRoot verifies that relPath is a relative path that resolves

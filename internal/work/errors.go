@@ -30,6 +30,7 @@ const (
 	ErrCodeConflict           = "conflict"
 	ErrCodeRuntimeUnavailable = "runtime_unavailable"
 	ErrCodeTransportError     = "transport_error"
+	ErrCodeProtocolMismatch   = "protocol_mismatch"
 	ErrCodePrepFailed         = "prep_failed"
 	ErrCodePolicyRefused      = "policy_refused"
 	ErrCodeUntrustedConfig    = "untrusted_config"

@@ -32,7 +32,7 @@ func materializeTestSessionWorkspace(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := populateSessionWorkspace(t.Context(), projectCfg, target, opts, &session); err != nil {
+	if err := populateSessionWorkspace(t.Context(), projectCfg, target, opts, &session, nil); err != nil {
 		_ = removeSessionRootOnError(sessionRoot, err)
 		t.Fatal(err)
 	}

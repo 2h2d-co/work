@@ -17,6 +17,11 @@ import (
 type fakeRuntime struct {
 	name              string
 	availableErr      error
+	startErr          error
+	inspectStateErr   error
+	pauseErr          error
+	unpauseErr        error
+	removeErr         error
 	imageID           string
 	imageMissing      bool
 	states            map[string]containerState
@@ -28,8 +33,11 @@ type fakeRuntime struct {
 	stopped           []string
 	execSpecs         []containerExecSpec
 	execHandler       func(spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error
+	ephemeralSpecs    []containerEphemeralSpec
+	ephemeralHandler  func(ctx context.Context, spec containerEphemeralSpec, stdout, stderr io.Writer) error
 	removed           []string
-	ensureStartedOf   []string
+	paused            []string
+	unpaused          []string
 	builtTags         []string
 	builtOpts         []buildImageOptions
 }
@@ -76,6 +84,9 @@ func (f *fakeRuntime) BuildImage(_ context.Context, opts buildImageOptions, out,
 	return nil
 }
 func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
 	f.startedSpecs = append(f.startedSpecs, spec)
 	f.states[spec.Name] = containerStateRunning
 	if f.containerImageIDs == nil {
@@ -113,6 +124,28 @@ func (f *fakeRuntime) StartContainer(_ context.Context, spec containerStartSpec)
 	}
 	return nil
 }
+func (f *fakeRuntime) PauseContainer(_ context.Context, name string) error {
+	if f.name == runtimeApple {
+		return fmt.Errorf("%w on %s", errPauseUnsupported, f.name)
+	}
+	if f.pauseErr != nil {
+		return f.pauseErr
+	}
+	f.paused = append(f.paused, name)
+	f.states[name] = containerStatePaused
+	return nil
+}
+func (f *fakeRuntime) UnpauseContainer(_ context.Context, name string) error {
+	if f.name == runtimeApple {
+		return fmt.Errorf("%w on %s", errPauseUnsupported, f.name)
+	}
+	if f.unpauseErr != nil {
+		return f.unpauseErr
+	}
+	f.unpaused = append(f.unpaused, name)
+	f.states[name] = containerStateRunning
+	return nil
+}
 func (f *fakeRuntime) StopContainer(_ context.Context, name string) error {
 	f.stopped = append(f.stopped, name)
 	if _, ok := f.states[name]; ok {
@@ -120,12 +153,10 @@ func (f *fakeRuntime) StopContainer(_ context.Context, name string) error {
 	}
 	return nil
 }
-func (f *fakeRuntime) EnsureStarted(_ context.Context, name string) error {
-	f.ensureStartedOf = append(f.ensureStartedOf, name)
-	f.states[name] = containerStateRunning
-	return nil
-}
 func (f *fakeRuntime) InspectState(_ context.Context, name string) (containerState, error) {
+	if f.inspectStateErr != nil {
+		return containerStateMissing, f.inspectStateErr
+	}
 	state, ok := f.states[name]
 	if !ok {
 		return containerStateMissing, nil
@@ -138,25 +169,85 @@ func (f *fakeRuntime) InspectPorts(_ context.Context, name string) ([]publishedP
 	}
 	return slices.Clone(f.ports[name]), nil
 }
-func (f *fakeRuntime) HasMount(_ context.Context, name string, targetPath string) (bool, error) {
-	for _, m := range f.mounts[name] {
-		if m.Target == targetPath {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-func (f *fakeRuntime) Exec(_ context.Context, spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error {
+func (f *fakeRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout, stderr io.Writer) error {
 	f.execSpecs = append(f.execSpecs, spec)
 	if f.execHandler != nil {
 		return f.execHandler(spec, stdin, stdout, stderr)
+	}
+	// Support in-container branch switch during `work fork` in unit tests without Docker.
+	if len(spec.Command) >= 5 && spec.Command[0] == "/bin/sh" && spec.Command[3] == "work-fork-branch" {
+		if hostDir, ok := f.resolveContainerPathToHost(spec.ContainerName, spec.Workdir); ok {
+			return runProcess(ctx, "/bin/sh", spec.Command[1:], processOptions{
+				Dir:    hostDir,
+				Env:    safeGitEnv(),
+				Stdout: stdout,
+				Stderr: stderr,
+			})
+		}
 	}
 	if stdout != nil {
 		_, _ = fmt.Fprintf(stdout, "exec:%s:%s\n", spec.Workdir, strings.Join(spec.Command, " "))
 	}
 	return nil
 }
+
+func (f *fakeRuntime) resolveContainerPathToHost(containerName string, containerPath string) (string, bool) {
+	cleanTarget := strings.TrimRight(containerPath, "/")
+	for _, m := range f.mounts[containerName] {
+		cleanMount := strings.TrimRight(m.Target, "/")
+		if cleanTarget == cleanMount {
+			return m.Source, true
+		}
+		if strings.HasPrefix(cleanTarget, cleanMount+"/") {
+			rel := strings.TrimPrefix(cleanTarget, cleanMount+"/")
+			return filepath.Join(m.Source, filepath.FromSlash(rel)), true
+		}
+	}
+	return "", false
+}
+
+func (f *fakeRuntime) RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout, stderr io.Writer) error {
+	f.ephemeralSpecs = append(f.ephemeralSpecs, spec)
+	if f.ephemeralHandler != nil {
+		return f.ephemeralHandler(ctx, spec, stdout, stderr)
+	}
+	// Default test emulator for airgapped /work git inspection and bundle creation.
+	var workSource string
+	for _, m := range spec.Mounts {
+		if m.Target == containerSandboxWorkDir {
+			workSource = m.Source
+			break
+		}
+	}
+	if workSource != "" && len(spec.Command) > 0 {
+		rewritten := make([]string, len(spec.Command))
+		for i, arg := range spec.Command {
+			switch {
+			case arg == containerSandboxWorkDir:
+				rewritten[i] = workSource
+			case strings.HasPrefix(arg, containerSandboxWorkDir+"/"):
+				rewritten[i] = workSource + strings.TrimPrefix(arg, containerSandboxWorkDir)
+			case spec.Command[0] == "/bin/sh" && i == 2:
+				s := strings.ReplaceAll(arg, `"`+containerSandboxWorkDir, `"`+workSource)
+				s = strings.ReplaceAll(s, " "+containerSandboxWorkDir, " "+workSource)
+				s = strings.ReplaceAll(s, "="+containerSandboxWorkDir, "="+workSource)
+				rewritten[i] = s
+			default:
+				rewritten[i] = arg
+			}
+		}
+		return runProcess(ctx, rewritten[0], rewritten[1:], processOptions{
+			Env:    append(safeGitEnv(), spec.Env...),
+			Stdout: stdout,
+			Stderr: stderr,
+		})
+	}
+	return nil
+}
 func (f *fakeRuntime) Remove(_ context.Context, name string) error {
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	f.removed = append(f.removed, name)
 	delete(f.states, name)
 	delete(f.containerImageIDs, name)
@@ -373,24 +464,24 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("expected zero-restart attach (1 container start), got %d starts", len(fakeDocker.startedSpecs))
 	}
 
-	// 2b. Adding a brand-new repo cloned AFTER container start triggers mount refresh cleanly.
+	// 2b. Adding a brand-new repo cloned AFTER container start is ALSO zero-restart in v0.6.0!
 	initTestGitRepoAt(t, filepath.Join(wsRoot, "repo6"))
 	if _, err := runCLI("attach", created.ID, "repo6", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if len(fakeDocker.startedSpecs) != 2 {
-		t.Fatalf("expected container recreate for newly-cloned repo6, got %d starts", len(fakeDocker.startedSpecs))
+	if len(fakeDocker.startedSpecs) != 1 {
+		t.Fatalf("expected zero-restart attach for newly-cloned repo6, got %d starts", len(fakeDocker.startedSpecs))
 	}
 
-	// 3. work stop transitions session to stopped without removing workspace.
+	// 3. work stop removes the stateless container without removing workspace.
 	if _, err := runCLI("stop", created.Name); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(fakeDocker.stopped, []string{created.ContainerName}) {
-		t.Fatalf("stopped = %v, want [%s]", fakeDocker.stopped, created.ContainerName)
+	if !slices.Contains(fakeDocker.removed, created.ContainerName) {
+		t.Fatalf("removed = %v, want %s", fakeDocker.removed, created.ContainerName)
 	}
 
-	// 4. work exec on stopped container ensures it starts first.
+	// 4. work exec on stopped session recreates the stateless container cleanly.
 	execOut, err := runCLI("exec", created.Name, "--", "git", "status")
 	if err != nil {
 		t.Fatal(err)
@@ -398,8 +489,8 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 	if !strings.Contains(execOut, "exec:/dev/2h2d-test:git status") {
 		t.Fatalf("exec output = %q", execOut)
 	}
-	if len(fakeDocker.ensureStartedOf) != 1 {
-		t.Fatalf("expected EnsureStarted to be called once, got %v", fakeDocker.ensureStartedOf)
+	if len(fakeDocker.startedSpecs) != 2 {
+		t.Fatalf("expected stateless recreate on exec after stop (2 starts), got %d", len(fakeDocker.startedSpecs))
 	}
 
 	// 5. work resume on missing container recreates it.
@@ -428,15 +519,15 @@ func TestEndToEndWorkspaceLifecycleWithFakeRuntime(t *testing.T) {
 		t.Fatalf("doctor report = %+v", docReport)
 	}
 
-	// 7. work rm --delete-branch cleans up container, worktrees, branches, directory, and DB row.
-	if _, err := runCLI("rm", created.ID, "--delete-branch"); err != nil {
+	// 7. work rm --purge cleans up container, directory, and DB row.
+	if _, err := runCLI("rm", created.ID, "--purge"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(created.WorkspacePath); !os.IsNotExist(err) {
-		t.Fatalf("workspace directory still exists after rm: %v", err)
+		t.Fatalf("workspace directory still exists after rm --purge: %v", err)
 	}
 	if gitBranchExists(context.Background(), filepath.Join(wsRoot, "repo1"), created.Branch) {
-		t.Fatalf("expected branch %s to be deleted in repo1", created.Branch)
+		t.Fatalf("expected host repo1 never to have private session branch %s", created.Branch)
 	}
 	listOut, err := runCLI("list", "--json")
 	if err != nil {
@@ -480,7 +571,7 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if err := runRemote("list", "--host", "remote-box", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRemote("rm", "sess-1", "--host", "remote-box", "--force", "--delete-branch"); err != nil {
+	if err := runRemote("rm", "sess-1", "--host", "remote-box", "--purge"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runRemote("prune", "--host", "remote-box", "--dry-run", "--json"); err != nil {
@@ -496,10 +587,10 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if calls[0].host != "remote-box" || calls[0].allocateTTY {
 		t.Fatalf("call[0] = %+v", calls[0])
 	}
-	if !slices.Equal(calls[0].args, prependClientProtocolArgs([]string{"on", "fix-bug", "--repos", "work", "--detach", "--json"})) {
+	if !slices.Equal(calls[0].args, prependClientProtocolArgs([]string{"on", "fix-bug", "--detach", "--json", "--repos", "work"})) {
 		t.Fatalf("call[0].args = %#v", calls[0].args)
 	}
-	if !slices.Equal(calls[1].args, prependClientProtocolArgs([]string{"exec", "sess-1", "--remote-json-errors", "--", "git", "status", "-s"})) {
+	if !slices.Equal(calls[1].args, prependClientProtocolArgs([]string{"exec", "sess-1", "--", "git", "status", "-s"})) {
 		t.Fatalf("call[1].args = %#v", calls[1].args)
 	}
 	if !slices.Equal(calls[2].args, prependClientProtocolArgs([]string{"stop", "sess-1"})) {
@@ -508,7 +599,7 @@ func TestRemoteHostDispatch(t *testing.T) {
 	if !slices.Equal(calls[3].args, prependClientProtocolArgs([]string{"list", "--json"})) {
 		t.Fatalf("call[3].args = %#v", calls[3].args)
 	}
-	if !slices.Equal(calls[4].args, prependClientProtocolArgs([]string{"rm", "sess-1", "--force", "--delete-branch"})) {
+	if !slices.Equal(calls[4].args, prependClientProtocolArgs([]string{"rm", "sess-1", "--purge"})) {
 		t.Fatalf("call[4].args = %#v", calls[4].args)
 	}
 	if !slices.Equal(calls[5].args, prependClientProtocolArgs([]string{"prune", "--dry-run", "--json"})) {

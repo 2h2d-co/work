@@ -63,22 +63,22 @@ func (a *App) runInit(
 	force bool,
 ) error {
 	if err := validateRuntimeName(runtimeName, false); err != nil {
-		return err
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
 	if strings.TrimSpace(baseImage) == "" {
-		return fmt.Errorf("--base-image is required")
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--base-image is required", nil)
 	}
 	if err := validateContainerShell("--shell", shell, false); err != nil {
-		return err
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
 	if err := validateContainerAbsPath("--canonical-root", canonicalRoot); err != nil {
-		return err
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
 	if err := validateContainerHomePath("--home", containerHome); err != nil {
-		return err
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
 	if err := validateContainerPathSeparation("--canonical-root", canonicalRoot, "--home", containerHome); err != nil {
-		return err
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
 	path, err := resolveConfigPath(a.configPath)
 	if err != nil {

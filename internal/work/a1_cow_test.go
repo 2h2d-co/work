@@ -250,6 +250,17 @@ func (m *orderedDepsMockRuntime) Exec(ctx context.Context, spec containerExecSpe
 	return m.fakeRuntime.Exec(ctx, spec, stdin, stdout, stderr)
 }
 
+func (m *orderedDepsMockRuntime) RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout, stderr io.Writer) error {
+	cmdDesc := strings.Join(spec.Command, " ")
+	if len(spec.Command) == 3 && spec.Command[1] == "-lc" {
+		cmdDesc = spec.Command[2]
+	}
+	m.mu.Lock()
+	m.events = append(m.events, "build:"+cmdDesc)
+	m.mu.Unlock()
+	return m.fakeRuntime.RunEphemeral(ctx, spec, stdout, stderr)
+}
+
 func (m *orderedDepsMockRuntime) snapshotEvents() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -327,35 +338,43 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 		t.Skip("filesystem does not support CoW; skipping host-first CoW ordering test")
 	}
 
-	// 1. Cold miss session: StartContainer sees empty deps; Exec runs AFTER StartContainer.
-	var coldWorkspace string
+	// 1. Cold miss session: throwaway builder runs offline BEFORE StartContainer,
+	// so StartContainer ALREADY sees both node_modules and .venv!
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		var repoHostDir string
+		for _, m := range spec.Mounts {
+			if m.Target == "/dev/poly-repo" {
+				repoHostDir = m.Source
+				break
+			}
+		}
+		cmdStr := strings.Join(spec.Command, " ")
+		if strings.Contains(cmdStr, "npm ci") {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, "node_modules", "pkg-a"), 0o750); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(repoHostDir, "node_modules", "pkg-a", "index.js"), []byte("npm-v1"), 0o600)
+		}
+		if strings.Contains(cmdStr, "uv sync") {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, ".venv", "bin"), 0o750); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(repoHostDir, ".venv", "bin", "python"), []byte("uv-v1"), 0o600)
+		}
+		return nil
+	}
 	mockRT.startHandler = func(spec containerStartSpec) error {
 		src, ok := findWorkspaceMountSource(spec, "/dev/poly-repo")
 		if !ok {
 			return fmt.Errorf("missing /dev/poly-repo mount in %+v", spec.Mounts)
 		}
-		coldWorkspace = src
-		if _, statErr := os.Stat(filepath.Join(src, "node_modules")); !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("cold miss should not have node_modules before StartContainer, err=%w", statErr)
+		npmData, err := os.ReadFile(filepath.Clean(filepath.Join(src, "node_modules", "pkg-a", "index.js")))
+		if err != nil || string(npmData) != "npm-v1" {
+			return fmt.Errorf("expected node_modules hydrated before StartContainer: data=%q err=%w", string(npmData), err)
 		}
-		if _, statErr := os.Stat(filepath.Join(src, ".venv")); !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("cold miss should not have .venv before StartContainer, err=%w", statErr)
-		}
-		return nil
-	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-		cmdStr := strings.Join(spec.Command, " ")
-		if strings.Contains(cmdStr, "npm ci") {
-			if err := os.MkdirAll(filepath.Join(coldWorkspace, "node_modules", "pkg-a"), 0o750); err != nil {
-				return err
-			}
-			return os.WriteFile(filepath.Join(coldWorkspace, "node_modules", "pkg-a", "index.js"), []byte("npm-v1"), 0o600)
-		}
-		if strings.Contains(cmdStr, "uv sync") {
-			if err := os.MkdirAll(filepath.Join(coldWorkspace, ".venv", "bin"), 0o750); err != nil {
-				return err
-			}
-			return os.WriteFile(filepath.Join(coldWorkspace, ".venv", "bin", "python"), []byte("uv-v1"), 0o600)
+		uvData, err := os.ReadFile(filepath.Clean(filepath.Join(src, ".venv", "bin", "python")))
+		if err != nil || string(uvData) != "uv-v1" {
+			return fmt.Errorf("expected .venv hydrated before StartContainer: data=%q err=%w", string(uvData), err)
 		}
 		return nil
 	}
@@ -363,15 +382,18 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 	if err := runCLI("on", "cold-sess", "--workspace", repo, "--detach", "--json"); err != nil {
 		t.Fatalf("cold work on failed: %v", err)
 	}
-	wantColdEvents := []string{"start", "exec:npm ci --ignore-scripts", "exec:uv sync --frozen --no-install-project --no-install-workspace --no-build"}
+	wantColdEvents := []string{"build:npm ci --ignore-scripts", "build:uv sync --frozen --no-install-project --no-install-workspace --no-build", "start"}
 	if got := mockRT.snapshotEvents(); !slices.Equal(got, wantColdEvents) {
 		t.Fatalf("cold session events = %v, want %v", got, wantColdEvents)
 	}
 
 	// 2. Exact hit session: BOTH node_modules and .venv MUST already exist on disk
-	// BEFORE StartContainer is called, and zero Exec calls should occur!
+	// BEFORE StartContainer is called, and zero builder or Exec calls should occur!
 	mockRT.resetEvents()
 	sawPrePopulatedInStart := false
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		return fmt.Errorf("unexpected builder run on exact cache hit: %+v", spec)
+	}
 	mockRT.startHandler = func(spec containerStartSpec) error {
 		src, ok := findWorkspaceMountSource(spec, "/dev/poly-repo")
 		if !ok {
@@ -388,9 +410,6 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 		sawPrePopulatedInStart = true
 		return nil
 	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-		return fmt.Errorf("unexpected Exec on exact cache hit: %+v", spec)
-	}
 
 	if err := runCLI("on", "warm-sess", "--workspace", repo, "--detach", "--json"); err != nil {
 		t.Fatalf("warm work on failed: %v", err)
@@ -402,11 +421,27 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 		t.Fatalf("warm session events = %v, want [start]", got)
 	}
 
-	// 3. Mixed session: uv.lock unchanged (exact hit BEFORE StartContainer),
-	// package-lock.json changed (cold miss Exec AFTER StartContainer).
+	// 3. Mixed session: uv.lock unchanged (exact hit, zero builder),
+	// package-lock.json changed (single builder BEFORE StartContainer).
 	commitFileInRepo(t, repo, "package-lock.json", `{"lockfileVersion":3,"v":2}`+"\n", "bump npm lock")
 	mockRT.resetEvents()
 	var mixedWorkspace string
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		var repoHostDir string
+		for _, m := range spec.Mounts {
+			if m.Target == "/dev/poly-repo" {
+				repoHostDir = m.Source
+				break
+			}
+		}
+		if strings.Contains(strings.Join(spec.Command, " "), "npm ci") {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, "node_modules", "pkg-a"), 0o750); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(repoHostDir, "node_modules", "pkg-a", "index.js"), []byte("npm-v2"), 0o600)
+		}
+		return fmt.Errorf("unexpected builder run in mixed session: %+v", spec)
+	}
 	mockRT.startHandler = func(spec containerStartSpec) error {
 		src, ok := findWorkspaceMountSource(spec, "/dev/poly-repo")
 		if !ok {
@@ -417,25 +452,17 @@ func TestHostFirstCoWOrderingOnWorkOn(t *testing.T) {
 		if err != nil || string(uvData) != "uv-v1" {
 			return fmt.Errorf("expected exact-hit .venv before StartContainer: data=%q err=%w", string(uvData), err)
 		}
-		if _, statErr := os.Stat(filepath.Join(src, "node_modules")); !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("expected cold-miss node_modules absent before StartContainer, err=%w", statErr)
+		npmData, err := os.ReadFile(filepath.Clean(filepath.Join(src, "node_modules", "pkg-a", "index.js")))
+		if err != nil || string(npmData) != "npm-v2" {
+			return fmt.Errorf("expected freshly built npm-v2 before StartContainer: data=%q err=%w", string(npmData), err)
 		}
 		return nil
-	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
-		if strings.Contains(strings.Join(spec.Command, " "), "npm ci") {
-			if err := os.MkdirAll(filepath.Join(mixedWorkspace, "node_modules", "pkg-a"), 0o750); err != nil {
-				return err
-			}
-			return os.WriteFile(filepath.Join(mixedWorkspace, "node_modules", "pkg-a", "index.js"), []byte("npm-v2"), 0o600)
-		}
-		return fmt.Errorf("unexpected Exec in mixed session: %+v", spec)
 	}
 
 	if err := runCLI("on", "mixed-sess", "--workspace", repo, "--detach", "--json"); err != nil {
 		t.Fatalf("mixed work on failed: %v", err)
 	}
-	wantMixedEvents := []string{"start", "exec:npm ci --ignore-scripts"}
+	wantMixedEvents := []string{"build:npm ci --ignore-scripts", "start"}
 	if got := mockRT.snapshotEvents(); !slices.Equal(got, wantMixedEvents) {
 		t.Fatalf("mixed session events = %v, want %v", got, wantMixedEvents)
 	}
@@ -492,20 +519,19 @@ func TestHostFirstCoWOrderingOnWorkAttach(t *testing.T) {
 	}
 
 	// Warm the uv cache for repo-b by starting a first session attaching repo-b.
-	var warmWS string
-	mockRT.startHandler = func(spec containerStartSpec) error {
-		src, ok := findWorkspaceMountSource(spec, "/dev/ws")
-		if ok {
-			warmWS = src
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		var repoHostDir string
+		for _, m := range spec.Mounts {
+			if m.Target == "/dev/ws/repo-b" {
+				repoHostDir = m.Source
+				break
+			}
 		}
-		return nil
-	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
 		if strings.Contains(strings.Join(spec.Command, " "), "uv sync") {
-			if err := os.MkdirAll(filepath.Join(warmWS, "repo-b", ".venv", "bin"), 0o750); err != nil {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, ".venv", "bin"), 0o750); err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(warmWS, "repo-b", ".venv", "bin", "python"), []byte("uv-attach-v1"), 0o600)
+			return os.WriteFile(filepath.Join(repoHostDir, ".venv", "bin", "python"), []byte("uv-attach-v1"), 0o600)
 		}
 		// Leave npm failing silently (auto-detected warning) so package-lock.json stays uncached!
 		return errors.New("skip npm in warmup")
@@ -515,9 +541,7 @@ func TestHostFirstCoWOrderingOnWorkAttach(t *testing.T) {
 	}
 
 	// Create a second session with only repo-a, stop it, then attach repo-b:
-	// exact hit (.venv) must still populate host-side immediately while cold miss (npm) is deferred.
-	mockRT.startHandler = nil
-	mockRT.execHandler = nil
+	// exact hit (.venv) populates during offline staging without starting the session container!
 	out2, err := runCLI("on", "stopped-ws", "--workspace", wsRoot, "--repos", "repo-a", "--detach", "--json")
 	if err != nil {
 		t.Fatalf("stopped-ws failed: %v", err)
@@ -530,37 +554,38 @@ func TestHostFirstCoWOrderingOnWorkAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 	mockRT.resetEvents()
-	if _, err := runCLI("attach", sess2.ID, "repo-b", "--no-restart", "--json"); err != nil {
+	if _, err := runCLI("attach", sess2.ID, "repo-b", "--json"); err != nil {
 		t.Fatalf("attach on stopped session failed: %v", err)
 	}
 	gotStoppedUV, err := os.ReadFile(filepath.Clean(filepath.Join(sess2.WorkspacePath, "repo-b", ".venv", "bin", "python")))
 	if err != nil || string(gotStoppedUV) != "uv-attach-v1" {
 		t.Fatalf("expected exact-hit .venv populated host-side on stopped attach, got %q (%v)", string(gotStoppedUV), err)
 	}
-	if got := mockRT.snapshotEvents(); len(got) != 0 {
-		t.Fatalf("expected 0 container events on stopped attach --no-restart, got %v", got)
+	for _, ev := range mockRT.snapshotEvents() {
+		if ev == "start" {
+			t.Fatalf("stopped attach must not start session container, events=%v", mockRT.snapshotEvents())
+		}
 	}
 
-	// Create a brand-new repo-f AFTER session start so `work attach` must refresh container mounts:
-	// warm its uv cache first via another session, then verify attach clones exact hit BEFORE StartContainer
-	// and runs Exec for cold miss AFTER StartContainer!
+	// Create a brand-new repo-f AFTER session start, warm its uv cache, then attach it live to
+	// running warm-ws: zero container restart, exact-hit .venv restored, npm built in throwaway builder!
 	repoF := initTestGitRepoAt(t, filepath.Join(wsRoot, "repo-f"))
 	commitFileInRepo(t, repoF, "uv.lock", "version = 1\n", "add uv lock")
 	commitFileInRepo(t, repoF, "package-lock.json", `{"v":1}`+"\n", "add npm lock")
 
-	var warmFWS string
-	mockRT.startHandler = func(spec containerStartSpec) error {
-		if src, ok := findWorkspaceMountSource(spec, "/dev/ws"); ok {
-			warmFWS = src
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		var repoHostDir string
+		for _, m := range spec.Mounts {
+			if m.Target == "/dev/ws/repo-f" {
+				repoHostDir = m.Source
+				break
+			}
 		}
-		return nil
-	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
 		if strings.Contains(strings.Join(spec.Command, " "), "uv sync") {
-			if err := os.MkdirAll(filepath.Join(warmFWS, "repo-f", ".venv", "bin"), 0o750); err != nil {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, ".venv", "bin"), 0o750); err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(warmFWS, "repo-f", ".venv", "bin", "python"), []byte("uv-f-v1"), 0o600)
+			return os.WriteFile(filepath.Join(repoHostDir, ".venv", "bin", "python"), []byte("uv-f-v1"), 0o600)
 		}
 		return errors.New("skip npm in warmup")
 	}
@@ -568,41 +593,40 @@ func TestHostFirstCoWOrderingOnWorkAttach(t *testing.T) {
 		t.Fatalf("warm-f failed: %v", err)
 	}
 
-	// Start a session BEFORE repo-g exists, or reuse warm-ws (which was created before repo-f existed so repo-f's .git is NOT mounted!).
 	mockRT.resetEvents()
-	sawRepoFUVBeforeRefreshStart := false
-	var refreshWS string
-	mockRT.startHandler = func(spec containerStartSpec) error {
-		src, ok := findWorkspaceMountSource(spec, "/dev/ws")
-		if !ok {
-			return fmt.Errorf("missing /dev/ws mount")
+	mockRT.ephemeralHandler = func(_ context.Context, spec containerEphemeralSpec, _, _ io.Writer) error {
+		var repoHostDir string
+		for _, m := range spec.Mounts {
+			if m.Target == "/dev/ws/repo-f" {
+				repoHostDir = m.Source
+				break
+			}
 		}
-		refreshWS = src
-		uvData, rErr := os.ReadFile(filepath.Clean(filepath.Join(src, "repo-f", ".venv", "bin", "python")))
-		if rErr != nil || string(uvData) != "uv-f-v1" {
-			return fmt.Errorf("expected repo-f .venv pre-populated before attach mount refresh StartContainer: %q (%w)", string(uvData), rErr)
-		}
-		sawRepoFUVBeforeRefreshStart = true
-		return nil
-	}
-	mockRT.execHandler = func(spec containerExecSpec, _ io.Reader, _, _ io.Writer) error {
 		if strings.Contains(strings.Join(spec.Command, " "), "npm ci") {
-			if err := os.MkdirAll(filepath.Join(refreshWS, "repo-f", "node_modules", "f-pkg"), 0o750); err != nil {
+			if err := os.MkdirAll(filepath.Join(repoHostDir, "node_modules", "f-pkg"), 0o750); err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(refreshWS, "repo-f", "node_modules", "f-pkg", "index.js"), []byte("npm-f-v1"), 0o600)
+			return os.WriteFile(filepath.Join(repoHostDir, "node_modules", "f-pkg", "index.js"), []byte("npm-f-v1"), 0o600)
 		}
-		return fmt.Errorf("unexpected exec during attach: %+v", spec)
+		return fmt.Errorf("unexpected builder run during attach: %+v", spec)
 	}
 
-	if _, err := runCLI("attach", "warm-ws", "repo-f", "--json"); err != nil {
+	attachOut, err := runCLI("attach", "warm-ws", "repo-f", "--json")
+	if err != nil {
 		t.Fatalf("attach repo-f to warm-ws failed: %v", err)
 	}
-	if !sawRepoFUVBeforeRefreshStart {
-		t.Fatal("expected StartContainer during attach mount refresh to see pre-populated repo-f/.venv")
+	var warmWSJSON sessionJSONOutput
+	if err := json.Unmarshal([]byte(attachOut), &warmWSJSON); err != nil {
+		t.Fatal(err)
 	}
-	wantAttachEvents := []string{"start", "exec:npm ci --ignore-scripts"}
+	wantAttachEvents := []string{"build:npm ci --ignore-scripts"}
 	if got := mockRT.snapshotEvents(); !slices.Equal(got, wantAttachEvents) {
-		t.Fatalf("attach events = %v, want %v", got, wantAttachEvents)
+		t.Fatalf("attach events = %v, want %v (zero container restart)", got, wantAttachEvents)
+	}
+	if uvData, rErr := os.ReadFile(filepath.Clean(filepath.Join(warmWSJSON.WorkspacePath, "repo-f", ".venv", "bin", "python"))); rErr != nil || string(uvData) != "uv-f-v1" {
+		t.Fatalf("attached repo-f .venv = %q (%v), want uv-f-v1", string(uvData), rErr)
+	}
+	if npmData, rErr := os.ReadFile(filepath.Clean(filepath.Join(warmWSJSON.WorkspacePath, "repo-f", "node_modules", "f-pkg", "index.js"))); rErr != nil || string(npmData) != "npm-f-v1" {
+		t.Fatalf("attached repo-f node_modules = %q (%v), want npm-f-v1", string(npmData), rErr)
 	}
 }

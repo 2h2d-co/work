@@ -2,7 +2,6 @@ package work
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,7 +19,7 @@ func atomicWritePrivateFile(path string, data []byte) (err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	tmp, err := os.CreateTemp(dir, ".work-tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}
@@ -309,23 +308,6 @@ func validateSubpathNoSymlinks(root string, relPath string, requireLeafDir bool)
 	return filepath.Join(canonicalRoot, cleanedRel), nil
 }
 
-func mkdirAllInRoot(rootDir string, relDir string, perm os.FileMode) error {
-	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relDir)))
-	if cleanedRel == "" || cleanedRel == "." {
-		return nil
-	}
-	canonicalRoot, err := validateRealDirRoot(rootDir)
-	if err != nil {
-		return err
-	}
-	rootFS, err := os.OpenRoot(canonicalRoot)
-	if err != nil {
-		return fmt.Errorf("open root %s: %w", canonicalRoot, err)
-	}
-	defer func() { _ = rootFS.Close() }()
-	return rootFS.MkdirAll(cleanedRel, perm)
-}
-
 func removeAllInRootWithRetry(rootDir string, relPath string) error {
 	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
 	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
@@ -559,69 +541,6 @@ func openRealSubpathRoot(root *os.Root, relDir string, label string) (*os.Root, 
 	return cur, nil
 }
 
-// openSubpathRegularFileInRoot walks parent components under root without
-// following any symlink, opens the final component with O_NOFOLLOW|O_NONBLOCK,
-// and verifies via fstat that the opened descriptor is a regular file.
-func openSubpathRegularFileInRoot(root *os.Root, relPath string, label string) (*os.File, os.FileInfo, error) {
-	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relPath)))
-	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, nil, fmt.Errorf("invalid %s relative path %q", label, relPath)
-	}
-	parentRel := path.Dir(cleaned)
-	leaf := path.Base(cleaned)
-	if err := validateRootEntryName(leaf); err != nil {
-		return nil, nil, err
-	}
-
-	parentRoot := root
-	if parentRel != "." {
-		sub, err := openRealSubpathRoot(root, parentRel, label)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer func() { _ = sub.Close() }()
-		parentRoot = sub
-	}
-
-	f, err := parentRoot.OpenFile(leaf, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("%s %q is not a regular file", label, relPath)
-	}
-	return f, info, nil
-}
-
-func sha256RegularFileInRoot(root *os.Root, name string) (string, error) {
-	if err := validateRootEntryName(name); err != nil {
-		return "", err
-	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", name)
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 func readDirInRoot(root *os.Root) ([]os.DirEntry, error) {
 	dir, err := root.Open(".")
 	if err != nil {
@@ -672,7 +591,7 @@ func atomicWriteFileInRoot(root *os.Root, name string, data []byte, mode os.File
 	if mode == 0 {
 		mode = 0o600
 	}
-	tmpName := "." + name + "." + suffix + ".tmp"
+	tmpName := ".work-tmp-" + suffix
 	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return fmt.Errorf("create temp file %q: %w", tmpName, err)
@@ -745,7 +664,7 @@ func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.Fi
 	if err != nil {
 		return err
 	}
-	tmpName := "." + dstName + "." + suffix + ".tmp"
+	tmpName := ".work-tmp-" + suffix
 	out, err := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return err
