@@ -429,6 +429,7 @@ func TestC3DryRunPlansZeroSideEffectsAndDepsPlan(t *testing.T) {
 			Dir:      ".",
 			Lockfile: "pnpm-lock.yaml",
 			Command:  "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+			Trusted:  true,
 		}
 		exactHash, hashErr := computeDepCacheHash(repoDir, spec, "/dev/"+filepath.Base(repoDir), fakeDocker.imageID)
 		if hashErr != nil {

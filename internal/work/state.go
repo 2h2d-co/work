@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 database driver
@@ -126,6 +127,129 @@ func copyFileForReadOnlySnapshot(srcPath string, dstPath string) error {
 	return out.Close()
 }
 
+const (
+	readOnlySnapshotMaxAttempts = 5
+	readOnlySnapshotRetryDelay  = 15 * time.Millisecond
+)
+
+type readOnlyFileStamp struct {
+	exists      bool
+	ino         uint64
+	size        int64
+	modTimeNano int64
+	headerSig   [24]byte
+	hasHeader   bool
+}
+
+func statReadOnlySnapshotFile(path string, isWAL bool) (readOnlyFileStamp, error) {
+	info, err := os.Lstat(filepath.Clean(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return readOnlyFileStamp{exists: false}, nil
+	}
+	if err != nil {
+		return readOnlyFileStamp{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return readOnlyFileStamp{exists: false}, nil
+	}
+	stamp := readOnlyFileStamp{
+		exists:      true,
+		size:        info.Size(),
+		modTimeNano: info.ModTime().UnixNano(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		stamp.ino = st.Ino
+	}
+	minHeaderSize := int64(28)
+	if isWAL {
+		minHeaderSize = 24
+	}
+	if info.Size() >= minHeaderSize {
+		f, openErr := os.Open(filepath.Clean(path))
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				return readOnlyFileStamp{exists: false}, nil
+			}
+			return readOnlyFileStamp{}, openErr
+		}
+		if isWAL {
+			// WAL header bytes 0..23 include magic, format, page size, checkpoint seq, and salts.
+			if _, readErr := io.ReadFull(f, stamp.headerSig[:]); readErr == nil {
+				stamp.hasHeader = true
+			}
+		} else {
+			// SQLite DB header bytes 24..27 hold the file change counter.
+			var hdr [28]byte
+			if _, readErr := io.ReadFull(f, hdr[:]); readErr == nil {
+				copy(stamp.headerSig[:4], hdr[24:28])
+				stamp.hasHeader = true
+			}
+		}
+		_ = f.Close()
+	}
+	return stamp, nil
+}
+
+func copyStateDBForReadOnlySnapshot(dbPath string, snapDBPath string, betweenCopies func()) error {
+	walSrc := dbPath + "-wal"
+	walDst := snapDBPath + "-wal"
+
+	for attempt := 0; attempt < readOnlySnapshotMaxAttempts; attempt++ {
+		_ = os.Remove(snapDBPath)
+		_ = os.Remove(walDst)
+
+		dbBefore, err := statReadOnlySnapshotFile(dbPath, false)
+		if err != nil {
+			return fmt.Errorf("stat state database %s for read-only open: %w", dbPath, err)
+		}
+		if !dbBefore.exists {
+			return fmt.Errorf("state database %s disappeared during read-only open", dbPath)
+		}
+		walBefore, err := statReadOnlySnapshotFile(walSrc, true)
+		if err != nil {
+			return fmt.Errorf("stat state WAL %s for read-only open: %w", walSrc, err)
+		}
+
+		walUnlinkedMidCopy := false
+		if walBefore.exists {
+			if copyErr := copyFileForReadOnlySnapshot(walSrc, walDst); copyErr != nil {
+				if errors.Is(copyErr, os.ErrNotExist) {
+					walUnlinkedMidCopy = true
+				} else {
+					return fmt.Errorf("copy state WAL %s for read-only open: %w", walSrc, copyErr)
+				}
+			}
+		}
+
+		if betweenCopies != nil {
+			betweenCopies()
+		}
+
+		if !walUnlinkedMidCopy {
+			if copyErr := copyFileForReadOnlySnapshot(dbPath, snapDBPath); copyErr != nil {
+				return fmt.Errorf("copy state database %s for read-only open: %w", dbPath, copyErr)
+			}
+
+			dbAfter, err := statReadOnlySnapshotFile(dbPath, false)
+			if err != nil {
+				return fmt.Errorf("stat state database %s after read-only copy: %w", dbPath, err)
+			}
+			walAfter, err := statReadOnlySnapshotFile(walSrc, true)
+			if err != nil {
+				return fmt.Errorf("stat state WAL %s after read-only copy: %w", walSrc, err)
+			}
+			if dbBefore == dbAfter && walBefore == walAfter {
+				return nil
+			}
+		}
+
+		if attempt+1 < readOnlySnapshotMaxAttempts {
+			time.Sleep(readOnlySnapshotRetryDelay)
+		}
+	}
+	return fmt.Errorf("copy state database %s for read-only open: concurrent modifications prevented consistent snapshot after %d attempts", dbPath, readOnlySnapshotMaxAttempts)
+}
+
 func openStateStoreReadOnly(root string) (*stateStore, int, error) {
 	if err := ensurePrivateDir(root, "state root"); err != nil {
 		return nil, 0, err
@@ -145,16 +269,9 @@ func openStateStoreReadOnly(root string) (*stateStore, int, error) {
 	cleanupTmp := func() { _ = os.RemoveAll(tmpDir) }
 
 	snapDBPath := filepath.Join(tmpDir, "work.db")
-	if err := copyFileForReadOnlySnapshot(dbPath, snapDBPath); err != nil {
+	if err := copyStateDBForReadOnlySnapshot(dbPath, snapDBPath, nil); err != nil {
 		cleanupTmp()
-		return nil, 0, fmt.Errorf("copy state database %s for read-only open: %w", dbPath, err)
-	}
-	walSrc := dbPath + "-wal"
-	if info, statErr := os.Lstat(walSrc); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-		if err := copyFileForReadOnlySnapshot(walSrc, snapDBPath+"-wal"); err != nil {
-			cleanupTmp()
-			return nil, 0, fmt.Errorf("copy state WAL %s for read-only open: %w", walSrc, err)
-		}
+		return nil, 0, err
 	}
 
 	store, err := openStateDB(stateSQLiteSnapshotDSN(snapDBPath))

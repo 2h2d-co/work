@@ -222,6 +222,10 @@ func clonePrivateGitDirWithContext(ctx context.Context, commonDir string, destGi
 		_ = removeAllWithRetry(cleanDst)
 		return err
 	}
+	if err := sanitizePrivateGitModules(ctx, filepath.Join(cleanSrc, "modules"), filepath.Join(cleanDst, "modules")); err != nil {
+		_ = removeAllWithRetry(cleanDst)
+		return err
+	}
 	return nil
 }
 
@@ -378,18 +382,98 @@ func finalizePrivateGitDir(destGitDir string, preserveStash bool) error {
 }
 
 type privateGitRemoteConfig struct {
-	urls        []string
-	fetches     []string
-	rejectedURL bool
+	urls               []string
+	pushURLs           []string
+	fetches            []string
+	promisor           string
+	partialCloneFilter string
+	rejectedURL        bool
 }
 
 type privateGitBranchConfig struct {
-	remote string
-	merges []string
+	remote     string
+	pushRemote string
+	merges     []string
 }
 
 func isSafeGitConfigString(v string) bool {
 	return v != "" && !strings.ContainsAny(v, "\x00\r\n")
+}
+
+func isSafeGitRemoteURL(v string) bool {
+	return isSafeGitConfigString(v) && !strings.HasPrefix(strings.ToLower(v), "ext::")
+}
+
+func isSafeGitRemoteName(v string) bool {
+	if !isSafeGitConfigString(v) {
+		return false
+	}
+	if v == "." || v == ".." || strings.HasPrefix(v, "-") {
+		return false
+	}
+	return !strings.ContainsAny(v, ":/\\ \t")
+}
+
+func isPrivateSubmoduleGitDir(dir string) bool {
+	for _, marker := range []string{"HEAD", "config", "objects", "refs", "hooks", "config.worktree", "worktrees"} {
+		if _, err := os.Lstat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstModulesDir string) error {
+	info, err := os.Lstat(dstModulesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+
+	return filepath.WalkDir(dstModulesDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == dstModulesDir || !d.IsDir() {
+			return nil
+		}
+		if !isPrivateSubmoduleGitDir(p) {
+			return nil
+		}
+
+		rel, relErr := filepath.Rel(dstModulesDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		srcSubDir := filepath.Join(srcModulesDir, rel)
+
+		for _, unsafeEntry := range []string{
+			"hooks",
+			"config.worktree",
+			"worktrees",
+			filepath.Join("objects", "info", "alternates"),
+			filepath.Join("objects", "info", "http-alternates"),
+		} {
+			if rmErr := removeAllWithRetry(filepath.Join(p, unsafeEntry)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		if mkErr := os.Mkdir(filepath.Join(p, "hooks"), 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return mkErr
+		}
+		if cfgErr := writeAllowlistedPrivateGitConfig(ctx, srcSubDir, p); cfgErr != nil {
+			return cfgErr
+		}
+		if nestedErr := sanitizePrivateGitModules(ctx, filepath.Join(srcSubDir, "modules"), filepath.Join(p, "modules")); nestedErr != nil {
+			return nestedErr
+		}
+		return filepath.SkipDir
+	})
 }
 
 func formatGitConfigSubsection(name string) string {
@@ -433,15 +517,52 @@ func formatGitConfigValue(val string) string {
 
 // writeAllowlistedPrivateGitConfig replaces destGitDir/config with a fresh
 // minimal allowlisted Git config containing ONLY safe repository format,
-// extension, remote, and branch tracking entries read from commonDir/config
-// with --no-includes.
+// extension, identity, sparse-checkout, remote, and branch tracking entries
+// read from commonDir/config (and safe sparse-checkout booleans from
+// commonDir/config.worktree) with --no-includes.
 func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, destGitDir string) error {
 	repoFormatVersion := "0"
 	fileMode := "true"
+	var sparseCheckout string
+	var sparseCheckoutCone string
+	var indexSparse string
 	var objectFormat string
 	var refStorage string
+	var partialClone string
+	var userName string
+	var userEmail string
+	var remotePushDefault string
 	remotes := make(map[string]*privateGitRemoteConfig)
 	branches := make(map[string]*privateGitBranchConfig)
+
+	parseBool := func(val string) (string, bool) {
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "true":
+			return "true", true
+		case "false":
+			return "false", true
+		default:
+			return "", false
+		}
+	}
+
+	getRemote := func(name string) *privateGitRemoteConfig {
+		r := remotes[name]
+		if r == nil {
+			r = &privateGitRemoteConfig{}
+			remotes[name] = r
+		}
+		return r
+	}
+
+	getBranch := func(name string) *privateGitBranchConfig {
+		b := branches[name]
+		if b == nil {
+			b = &privateGitBranchConfig{}
+			branches[name] = b
+		}
+		return b
+	}
 
 	srcConfig := filepath.Join(commonDir, "config")
 	if info, err := os.Lstat(srcConfig); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
@@ -463,11 +584,20 @@ func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, des
 						repoFormatVersion = "0"
 					}
 				case lowerKey == "core.filemode":
-					switch strings.ToLower(strings.TrimSpace(val)) {
-					case "true":
-						fileMode = "true"
-					case "false":
-						fileMode = "false"
+					if b, ok := parseBool(val); ok {
+						fileMode = b
+					}
+				case lowerKey == "core.sparsecheckout":
+					if b, ok := parseBool(val); ok {
+						sparseCheckout = b
+					}
+				case lowerKey == "core.sparsecheckoutcone":
+					if b, ok := parseBool(val); ok {
+						sparseCheckoutCone = b
+					}
+				case lowerKey == "index.sparse":
+					if b, ok := parseBool(val); ok {
+						indexSparse = b
 					}
 				case lowerKey == "extensions.objectformat":
 					switch strings.ToLower(strings.TrimSpace(val)) {
@@ -479,57 +609,137 @@ func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, des
 					case "files", "reftable":
 						refStorage = strings.ToLower(strings.TrimSpace(val))
 					}
+				case lowerKey == "extensions.partialclone":
+					trimmedVal := strings.TrimSpace(val)
+					if isSafeGitConfigString(trimmedVal) {
+						partialClone = trimmedVal
+					}
+				case lowerKey == "user.name":
+					if isSafeGitConfigString(val) {
+						userName = val
+					}
+				case lowerKey == "user.email":
+					if isSafeGitConfigString(val) {
+						userEmail = val
+					}
+				case lowerKey == "remote.pushdefault":
+					trimmedVal := strings.TrimSpace(val)
+					if isSafeGitConfigString(trimmedVal) {
+						remotePushDefault = trimmedVal
+					}
 				case strings.HasPrefix(lowerKey, "remote.") && strings.HasSuffix(lowerKey, ".url"):
 					name := key[len("remote.") : len(key)-len(".url")]
 					if !isSafeGitConfigString(name) {
 						continue
 					}
-					r := remotes[name]
-					if r == nil {
-						r = &privateGitRemoteConfig{}
-						remotes[name] = r
-					}
+					r := getRemote(name)
 					trimmedVal := strings.TrimSpace(val)
-					if !isSafeGitConfigString(trimmedVal) || strings.HasPrefix(strings.ToLower(trimmedVal), "ext::") {
+					if !isSafeGitRemoteURL(trimmedVal) {
 						r.rejectedURL = true
 						continue
 					}
 					r.urls = append(r.urls, trimmedVal)
+				case strings.HasPrefix(lowerKey, "remote.") && strings.HasSuffix(lowerKey, ".pushurl"):
+					name := key[len("remote.") : len(key)-len(".pushurl")]
+					if !isSafeGitConfigString(name) {
+						continue
+					}
+					trimmedVal := strings.TrimSpace(val)
+					if !isSafeGitRemoteURL(trimmedVal) {
+						continue
+					}
+					getRemote(name).pushURLs = append(getRemote(name).pushURLs, trimmedVal)
 				case strings.HasPrefix(lowerKey, "remote.") && strings.HasSuffix(lowerKey, ".fetch"):
 					name := key[len("remote.") : len(key)-len(".fetch")]
 					if !isSafeGitConfigString(name) || !isSafeGitConfigString(val) {
 						continue
 					}
-					r := remotes[name]
-					if r == nil {
-						r = &privateGitRemoteConfig{}
-						remotes[name] = r
+					getRemote(name).fetches = append(getRemote(name).fetches, val)
+				case strings.HasPrefix(lowerKey, "remote.") && strings.HasSuffix(lowerKey, ".promisor"):
+					name := key[len("remote.") : len(key)-len(".promisor")]
+					if !isSafeGitConfigString(name) {
+						continue
 					}
-					r.fetches = append(r.fetches, val)
+					if b, ok := parseBool(val); ok {
+						getRemote(name).promisor = b
+					}
+				case strings.HasPrefix(lowerKey, "remote.") && strings.HasSuffix(lowerKey, ".partialclonefilter"):
+					name := key[len("remote.") : len(key)-len(".partialclonefilter")]
+					trimmedVal := strings.TrimSpace(val)
+					if !isSafeGitConfigString(name) || !isSafeGitConfigString(trimmedVal) {
+						continue
+					}
+					getRemote(name).partialCloneFilter = trimmedVal
 				case strings.HasPrefix(lowerKey, "branch.") && strings.HasSuffix(lowerKey, ".remote"):
 					name := key[len("branch.") : len(key)-len(".remote")]
 					if !isSafeGitConfigString(name) || !isSafeGitConfigString(val) {
 						continue
 					}
-					b := branches[name]
-					if b == nil {
-						b = &privateGitBranchConfig{}
-						branches[name] = b
+					getBranch(name).remote = val
+				case strings.HasPrefix(lowerKey, "branch.") && strings.HasSuffix(lowerKey, ".pushremote"):
+					name := key[len("branch.") : len(key)-len(".pushremote")]
+					if !isSafeGitConfigString(name) || !isSafeGitConfigString(val) {
+						continue
 					}
-					b.remote = val
+					getBranch(name).pushRemote = val
 				case strings.HasPrefix(lowerKey, "branch.") && strings.HasSuffix(lowerKey, ".merge"):
 					name := key[len("branch.") : len(key)-len(".merge")]
 					if !isSafeGitConfigString(name) || !isSafeGitConfigString(val) {
 						continue
 					}
-					b := branches[name]
-					if b == nil {
-						b = &privateGitBranchConfig{}
-						branches[name] = b
-					}
-					b.merges = append(b.merges, val)
+					getBranch(name).merges = append(getBranch(name).merges, val)
 				}
 			}
+		}
+	}
+
+	srcWorktreeConfig := filepath.Join(commonDir, "config.worktree")
+	if info, err := os.Lstat(srcWorktreeConfig); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+		if raw, listErr := runGitRaw(ctx, destGitDir, "config", "--no-includes", "--file", srcWorktreeConfig, "--list", "-z"); listErr == nil && raw != "" {
+			for _, entry := range strings.Split(raw, "\x00") {
+				if entry == "" {
+					continue
+				}
+				key, val, hasVal := strings.Cut(entry, "\n")
+				if !hasVal {
+					val = "true"
+				}
+				switch strings.ToLower(key) {
+				case "core.sparsecheckout":
+					if b, ok := parseBool(val); ok {
+						sparseCheckout = b
+					}
+				case "core.sparsecheckoutcone":
+					if b, ok := parseBool(val); ok {
+						sparseCheckoutCone = b
+					}
+				case "index.sparse":
+					if b, ok := parseBool(val); ok {
+						indexSparse = b
+					}
+				}
+			}
+		}
+	}
+
+	remoteNames := make([]string, 0, len(remotes))
+	allowedRemotes := make(map[string]bool, len(remotes))
+	for name, r := range remotes {
+		if r.rejectedURL && len(r.urls) == 0 {
+			continue
+		}
+		if len(r.urls) == 0 && len(r.pushURLs) == 0 && len(r.fetches) == 0 && r.promisor == "" && r.partialCloneFilter == "" {
+			continue
+		}
+		remoteNames = append(remoteNames, name)
+		allowedRemotes[name] = true
+	}
+	sort.Strings(remoteNames)
+
+	hasSparseFile := false
+	if sparseCheckout == "true" {
+		if info, statErr := os.Lstat(filepath.Join(destGitDir, "info", "sparse-checkout")); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			hasSparseFile = true
 		}
 	}
 
@@ -539,8 +749,20 @@ func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, des
 	buf.WriteString("\tfilemode = " + fileMode + "\n")
 	buf.WriteString("\tbare = false\n")
 	buf.WriteString("\tlogallrefupdates = true\n")
+	if hasSparseFile {
+		buf.WriteString("\tsparseCheckout = true\n")
+		if sparseCheckoutCone != "" {
+			buf.WriteString("\tsparseCheckoutCone = " + sparseCheckoutCone + "\n")
+		}
+	}
 
-	if repoFormatVersion == "1" && (objectFormat != "" || refStorage != "") {
+	if hasSparseFile && indexSparse != "" {
+		buf.WriteString("[index]\n")
+		buf.WriteString("\tsparse = " + indexSparse + "\n")
+	}
+
+	emitPartialClone := partialClone != "" && allowedRemotes[partialClone]
+	if repoFormatVersion == "1" && (objectFormat != "" || refStorage != "" || emitPartialClone) {
 		buf.WriteString("[extensions]\n")
 		if objectFormat != "" {
 			buf.WriteString("\tobjectformat = " + objectFormat + "\n")
@@ -548,33 +770,59 @@ func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, des
 		if refStorage != "" {
 			buf.WriteString("\trefstorage = " + refStorage + "\n")
 		}
+		if emitPartialClone {
+			buf.WriteString("\tpartialclone = " + formatGitConfigValue(partialClone) + "\n")
+		}
 	}
 
-	remoteNames := make([]string, 0, len(remotes))
-	for name, r := range remotes {
-		if r.rejectedURL && len(r.urls) == 0 {
-			continue
+	if userName != "" || userEmail != "" {
+		buf.WriteString("[user]\n")
+		if userName != "" {
+			buf.WriteString("\tname = " + formatGitConfigValue(userName) + "\n")
 		}
-		if len(r.urls) == 0 && len(r.fetches) == 0 {
-			continue
+		if userEmail != "" {
+			buf.WriteString("\temail = " + formatGitConfigValue(userEmail) + "\n")
 		}
-		remoteNames = append(remoteNames, name)
 	}
-	sort.Strings(remoteNames)
+
+	emitPushDefault := false
+	if remotePushDefault != "" {
+		if allowedRemotes[remotePushDefault] {
+			emitPushDefault = true
+		} else if _, existed := remotes[remotePushDefault]; !existed && isSafeGitRemoteName(remotePushDefault) {
+			emitPushDefault = true
+		}
+	}
+	if emitPushDefault {
+		buf.WriteString("[remote]\n")
+		buf.WriteString("\tpushDefault = " + formatGitConfigValue(remotePushDefault) + "\n")
+	}
+
 	for _, name := range remoteNames {
 		r := remotes[name]
 		buf.WriteString("[remote \"" + formatGitConfigSubsection(name) + "\"]\n")
 		for _, u := range r.urls {
 			buf.WriteString("\turl = " + formatGitConfigValue(u) + "\n")
 		}
+		for _, pu := range r.pushURLs {
+			buf.WriteString("\tpushurl = " + formatGitConfigValue(pu) + "\n")
+		}
 		for _, f := range r.fetches {
 			buf.WriteString("\tfetch = " + formatGitConfigValue(f) + "\n")
+		}
+		if r.promisor != "" {
+			buf.WriteString("\tpromisor = " + r.promisor + "\n")
+		}
+		if r.partialCloneFilter != "" {
+			buf.WriteString("\tpartialclonefilter = " + formatGitConfigValue(r.partialCloneFilter) + "\n")
 		}
 	}
 
 	branchNames := make([]string, 0, len(branches))
 	for name, b := range branches {
-		if b.remote == "" && len(b.merges) == 0 {
+		emitRemote := b.remote != "" && (b.remote == "." || allowedRemotes[b.remote])
+		emitPushRemote := b.pushRemote != "" && (b.pushRemote == "." || allowedRemotes[b.pushRemote])
+		if !emitRemote && !emitPushRemote && len(b.merges) == 0 {
 			continue
 		}
 		branchNames = append(branchNames, name)
@@ -583,8 +831,11 @@ func writeAllowlistedPrivateGitConfig(ctx context.Context, commonDir string, des
 	for _, name := range branchNames {
 		b := branches[name]
 		buf.WriteString("[branch \"" + formatGitConfigSubsection(name) + "\"]\n")
-		if b.remote != "" {
+		if b.remote != "" && (b.remote == "." || allowedRemotes[b.remote]) {
 			buf.WriteString("\tremote = " + formatGitConfigValue(b.remote) + "\n")
+		}
+		if b.pushRemote != "" && (b.pushRemote == "." || allowedRemotes[b.pushRemote]) {
+			buf.WriteString("\tpushRemote = " + formatGitConfigValue(b.pushRemote) + "\n")
 		}
 		for _, m := range b.merges {
 			buf.WriteString("\tmerge = " + formatGitConfigValue(m) + "\n")

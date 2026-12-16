@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,68 @@ type sandboxWorkspaceStatus struct {
 	ControlFilesDirty   bool
 	ChangedControlFiles []string
 	ControlFilesError   string
+}
+
+func formatSandboxErrMessage(prefix string, err error, stderrText string) string {
+	errText := strings.TrimSpace(stderrText)
+	if errText != "" {
+		return fmt.Sprintf("%s: %v: %s", prefix, err, errText)
+	}
+	return fmt.Sprintf("%s: %v", prefix, err)
+}
+
+func isSandboxRuntimeError(err error, stderrText string) bool {
+	if err == nil {
+		return false
+	}
+	if cliErr, ok := extractCLIError(err); ok {
+		return cliErr.ExitCode == ExitRuntimeUnavailable
+	}
+	var exitErr ExitError
+	if errors.As(err, &exitErr) && exitErr.Code == 125 {
+		return true
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	lower := strings.ToLower(err.Error() + " " + stderrText)
+	for _, needle := range []string{
+		"no such image",
+		"unable to find image",
+		"pull access denied",
+		"cannot connect to the docker daemon",
+		"docker daemon",
+		"is the docker daemon running",
+		"container system",
+		"runtime unavailable",
+		"permission denied while trying to connect to the docker",
+		"oci runtime",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifySandboxEphemeralError(prefix string, err error, stderrText string, runtimeOnly bool) error {
+	if err == nil {
+		return nil
+	}
+	msg := formatSandboxErrMessage(prefix, err, stderrText)
+	if cliErr, ok := extractCLIError(err); ok {
+		return newCLIError(cliErr.ExitCode, cliErr.Code, msg, err)
+	}
+	if isSandboxRuntimeError(err, stderrText) {
+		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+	}
+	if runtimeOnly {
+		var exitErr ExitError
+		if errors.As(err, &exitErr) && (exitErr.Code == 125 || exitErr.Code == 126 || exitErr.Code == 127) {
+			return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+		}
+	}
+	return newCLIError(ExitInternal, ErrCodeInternal, msg, err)
 }
 
 func randomSandboxBoundary() (string, error) {
@@ -166,7 +229,7 @@ func inspectSessionWorkspaceInSandbox(
 		return sandboxWorkspaceStatus{Repos: []repoGitStatus{}}, nil
 	}
 	if rt == nil {
-		return sandboxWorkspaceStatus{}, errors.New("container runtime is required to inspect session workspace")
+		return sandboxWorkspaceStatus{}, newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, "container runtime is required to inspect session workspace", nil)
 	}
 	if _, err := os.Stat(session.RepoPath); err != nil {
 		return sandboxWorkspaceStatus{}, err
@@ -200,11 +263,7 @@ func inspectSessionWorkspaceInSandbox(
 	var stderr bytes.Buffer
 	spec := newAirgappedInspectSpec(rt, image, session.RepoPath, cmdArgs)
 	if err := rt.RunEphemeral(ctx, spec, &stdout, &stderr); err != nil {
-		errText := strings.TrimSpace(stderr.String())
-		if errText != "" {
-			return sandboxWorkspaceStatus{}, fmt.Errorf("sandbox git inspect failed: %w: %s", err, errText)
-		}
-		return sandboxWorkspaceStatus{}, fmt.Errorf("sandbox git inspect failed: %w", err)
+		return sandboxWorkspaceStatus{}, classifySandboxEphemeralError("sandbox git inspect failed", err, stderr.String(), true)
 	}
 
 	return parseSandboxInspectOutput(stdout.String(), boundary, session, relOrder, repoByRel), nil
@@ -473,7 +532,7 @@ func diffSessionWorkspaceInSandbox(
 	statOnly bool,
 ) (map[string]repoDiffOutput, string, error) {
 	if rt == nil {
-		return nil, "", errors.New("container runtime is required to diff session workspace")
+		return nil, "", newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, "container runtime is required to diff session workspace", nil)
 	}
 	if _, err := os.Stat(session.RepoPath); err != nil {
 		return nil, "", err
@@ -512,11 +571,7 @@ func diffSessionWorkspaceInSandbox(
 	var stderr bytes.Buffer
 	spec := newAirgappedInspectSpec(rt, image, session.RepoPath, cmdArgs)
 	if err := rt.RunEphemeral(ctx, spec, &stdout, &stderr); err != nil {
-		errText := strings.TrimSpace(stderr.String())
-		if errText != "" {
-			return nil, "", fmt.Errorf("sandbox git diff failed: %w: %s", err, errText)
-		}
-		return nil, "", fmt.Errorf("sandbox git diff failed: %w", err)
+		return nil, "", classifySandboxEphemeralError("sandbox git diff failed", err, stderr.String(), true)
 	}
 
 	result := make(map[string]repoDiffOutput, len(selectedRepos)+1)
@@ -612,10 +667,12 @@ func diffSessionWorkspaceInSandbox(
 	return result, controlKey, nil
 }
 
-// sandboxBundleResolveScript resolves the source branch to bundle inside the
+// sandboxBundleResolveScript resolves the source ref to bundle inside the
 // airgapped container without host git ever touching <session>/workspace.
-// It prefers the currently checked-out branch first (matching status/diff),
-// falling back to the recorded pinned branch only when HEAD is detached.
+// It prefers the currently checked-out branch first (matching status/diff).
+// When HEAD is detached, it falls back to the recorded pinned branch ONLY when
+// HEAD still points to that exact commit; otherwise it reports DETACHED with
+// the detached commit SHA so callers never silently drop detached commits.
 const sandboxBundleResolveScript = `
 set -u
 REL="$1"
@@ -625,6 +682,10 @@ if [ "$REL" = "." ]; then
 	DIR="/work"
 else
 	DIR="/work/$REL"
+fi
+if [ ! -d "$DIR" ]; then
+	printf 'MISSING:%s\n' "$REL"
+	exit 0
 fi
 git_ro() {
 	git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=false --no-optional-locks "$@"
@@ -639,12 +700,16 @@ if [ -n "$CUR" ] && git_ro -C "$DIR" show-ref --verify --quiet "refs/heads/$CUR"
 	printf 'CURRENT:%s\nTIP:%s\nHAS_BASE:%s\n' "$CUR" "$TIP" "$HAS_BASE"
 	exit 0
 fi
+HEAD_SHA=$(git_ro -C "$DIR" rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)
+PINNED_SHA=""
 if [ -n "$PINNED" ] && git_ro -C "$DIR" show-ref --verify --quiet "refs/heads/$PINNED"; then
-	TIP=$(git_ro -C "$DIR" rev-parse "refs/heads/$PINNED" 2>/dev/null || true)
-	printf 'PINNED:%s\nTIP:%s\nHAS_BASE:%s\n' "$PINNED" "$TIP" "$HAS_BASE"
+	PINNED_SHA=$(git_ro -C "$DIR" rev-parse "refs/heads/$PINNED" 2>/dev/null || true)
+fi
+if [ -n "$PINNED_SHA" ] && [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" = "$PINNED_SHA" ]; then
+	printf 'PINNED:%s\nTIP:%s\nHAS_BASE:%s\n' "$PINNED" "$PINNED_SHA" "$HAS_BASE"
 	exit 0
 fi
-printf 'DETACHED:\nHAS_BASE:%s\n' "$HAS_BASE"
+printf 'DETACHED:%s\nHAS_BASE:%s\n' "$HEAD_SHA" "$HAS_BASE"
 `
 
 // fetchPrivateRepoViaBundle streams a delta (or full fallback) Git bundle out
@@ -661,10 +726,10 @@ func fetchPrivateRepoViaBundle(
 	force bool,
 ) (fetchRepoResult, error) {
 	if rt == nil {
-		return fetchRepoResult{}, errors.New("container runtime is required for sandboxed bundle fetch")
+		return fetchRepoResult{}, newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, "container runtime is required for sandboxed bundle fetch", nil)
 	}
 	if strings.TrimSpace(repo.SourcePath) == "" {
-		return fetchRepoResult{}, fmt.Errorf("repository %q has no host source path recorded", repo.Name)
+		return fetchRepoResult{}, newCLIError(ExitInternal, ErrCodeInternal, fmt.Sprintf("repository %q has no host source path recorded", repo.Name), nil)
 	}
 	if _, err := os.Stat(repo.SourcePath); err != nil {
 		return fetchRepoResult{}, fmt.Errorf("host repository %q missing at %s: %w", repo.Name, repo.SourcePath, err)
@@ -676,6 +741,12 @@ func fetchPrivateRepoViaBundle(
 	rel := sandboxRepoRelPath(session, repo)
 	pinnedBranch := strings.TrimSpace(repo.Branch)
 	targetBranch := strings.TrimSpace(targetBranchOverride)
+	explicitTarget := targetBranch != ""
+	if explicitTarget {
+		if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
+			return fetchRepoResult{}, fmt.Errorf("validate target branch for %s: %w", repo.Name, err)
+		}
+	}
 	baseCommit := strings.TrimSpace(repo.BaseCommit)
 	if baseCommit == "" {
 		baseCommit = strings.TrimSpace(session.BaseCommit)
@@ -687,16 +758,20 @@ func fetchPrivateRepoViaBundle(
 		"/bin/sh", "-c", sandboxBundleResolveScript, "work-fetch-resolve", rel, pinnedBranch, baseCommit,
 	})
 	if err := rt.RunEphemeral(ctx, resolveSpec, &resolveOut, &resolveErr); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("inspect source branch for %s in sandbox: %w: %s", repo.Name, err, strings.TrimSpace(resolveErr.String()))
+		return fetchRepoResult{}, classifySandboxEphemeralError(fmt.Sprintf("inspect source branch for %s in sandbox", repo.Name), err, resolveErr.String(), true)
 	}
 
 	var sourceKind string
 	var sourceBranch string
 	var sourceTip string
+	var missingRel string
 	var containerHasBase bool
 	for _, rawLine := range strings.Split(resolveOut.String(), "\n") {
 		line := strings.TrimSpace(rawLine)
 		switch {
+		case strings.HasPrefix(line, "MISSING:"):
+			sourceKind = "MISSING"
+			missingRel = strings.TrimSpace(strings.TrimPrefix(line, "MISSING:"))
 		case strings.HasPrefix(line, "CURRENT:"):
 			sourceKind = "CURRENT"
 			sourceBranch = strings.TrimPrefix(line, "CURRENT:")
@@ -705,6 +780,7 @@ func fetchPrivateRepoViaBundle(
 			sourceBranch = strings.TrimPrefix(line, "PINNED:")
 		case strings.HasPrefix(line, "DETACHED:"):
 			sourceKind = "DETACHED"
+			sourceTip = strings.TrimSpace(strings.TrimPrefix(line, "DETACHED:"))
 		case strings.HasPrefix(line, "TIP:"):
 			sourceTip = strings.TrimSpace(strings.TrimPrefix(line, "TIP:"))
 		case strings.HasPrefix(line, "HAS_BASE:"):
@@ -712,27 +788,66 @@ func fetchPrivateRepoViaBundle(
 		}
 	}
 
-	if sourceKind == "DETACHED" || strings.TrimSpace(sourceBranch) == "" {
+	if sourceKind == "MISSING" {
 		return fetchRepoResult{}, newCLIError(
-			ExitPolicyRefused,
-			ErrCodePolicyRefused,
-			fmt.Sprintf(
-				"refusing to fetch %s: HEAD is detached and recorded session branch %q does not exist in private repo; check out a branch inside the session first",
-				repo.Name,
-				pinnedBranch,
-			),
+			ExitInternal,
+			ErrCodeInternal,
+			fmt.Sprintf("repository directory missing in session workspace: %s", missingRel),
 			nil,
 		)
 	}
-	if targetBranch == "" {
-		targetBranch = sourceBranch
+
+	var sourceRef string
+	switch sourceKind {
+	case "DETACHED":
+		if explicitTarget && sourceTip != "" {
+			sourceBranch = "HEAD"
+			sourceRef = "HEAD"
+		} else {
+			msg := fmt.Sprintf(
+				"refusing to fetch %s: HEAD is detached and recorded session branch %q does not exist in private repo; check out a branch inside the session first",
+				repo.Name,
+				pinnedBranch,
+			)
+			if sourceTip != "" {
+				msg = fmt.Sprintf(
+					"refusing to fetch %s: HEAD is detached at %s (differs from recorded session branch %q); re-run with --branch <name> to fetch detached HEAD or check out a branch inside the session first",
+					repo.Name,
+					shortCommitSHA(sourceTip),
+					pinnedBranch,
+				)
+			}
+			return fetchRepoResult{}, newCLIError(ExitPolicyRefused, ErrCodePolicyRefused, msg, nil)
+		}
+	default:
+		if strings.TrimSpace(sourceBranch) == "" {
+			return fetchRepoResult{}, newCLIError(
+				ExitPolicyRefused,
+				ErrCodePolicyRefused,
+				fmt.Sprintf(
+					"refusing to fetch %s: HEAD is detached and recorded session branch %q does not exist in private repo; check out a branch inside the session first",
+					repo.Name,
+					pinnedBranch,
+				),
+				nil,
+			)
+		}
+		if err := validateFetchBranchName(ctx, repo.SourcePath, sourceBranch); err != nil {
+			return fetchRepoResult{}, fmt.Errorf("resolve source branch for %s: %w", repo.Name, err)
+		}
+		sourceRef = "refs/heads/" + sourceBranch
 	}
 
-	if err := validateFetchBranchName(ctx, repo.SourcePath, sourceBranch); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("resolve source branch for %s: %w", repo.Name, err)
+	if targetBranch == "" {
+		targetBranch = pinnedBranch
+		if targetBranch == "" {
+			targetBranch = sourceBranch
+		}
 	}
-	if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
-		return fetchRepoResult{}, fmt.Errorf("validate target branch for %s: %w", repo.Name, err)
+	if !explicitTarget {
+		if err := validateFetchBranchName(ctx, repo.SourcePath, targetBranch); err != nil {
+			return fetchRepoResult{}, fmt.Errorf("validate target branch for %s: %w", repo.Name, err)
+		}
 	}
 
 	var prevCommit string
@@ -742,24 +857,25 @@ func fetchPrivateRepoViaBundle(
 		}
 	}
 
-	hostHasBase := false
-	if baseCommit != "" {
-		if _, _, catErr := runGitCapture(ctx, repo.SourcePath, "cat-file", "-e", baseCommit+"^{commit}"); catErr == nil {
-			hostHasBase = true
-		}
-	}
-	useDelta := hostHasBase && containerHasBase && baseCommit != ""
-	if useDelta && sourceTip != "" && sourceTip == baseCommit && (prevCommit == "" || prevCommit == baseCommit) {
+	if prevCommit != "" && sourceTip != "" && prevCommit == sourceTip {
 		return fetchRepoResult{
 			Name:           repo.Name,
 			SourcePath:     repo.SourcePath,
 			SourceBranch:   sourceBranch,
 			TargetBranch:   targetBranch,
 			PreviousCommit: prevCommit,
-			Commit:         baseCommit,
+			Commit:         sourceTip,
 			Updated:        false,
 		}, nil
 	}
+
+	hostHasBase := false
+	if baseCommit != "" {
+		if _, _, catErr := runGitCapture(ctx, repo.SourcePath, "cat-file", "-e", baseCommit+"^{commit}"); catErr == nil {
+			hostHasBase = true
+		}
+	}
+	useDelta := hostHasBase && containerHasBase && baseCommit != "" && (sourceTip == "" || sourceTip != baseCommit)
 
 	containerDir := containerSandboxWorkDir
 	if rel != "." {
@@ -786,7 +902,7 @@ func fetchPrivateRepoViaBundle(
 			"-c", "core.sshCommand=false",
 			"--no-optional-locks",
 			"-C", containerDir,
-			"bundle", "create", "-", "refs/heads/" + sourceBranch,
+			"bundle", "create", "-", sourceRef,
 		}
 		if delta {
 			cmd = append(cmd, "^"+baseCommit)
@@ -809,7 +925,7 @@ func fetchPrivateRepoViaBundle(
 
 	bundlePath, errText, runErr := createBundle(useDelta)
 	if runErr != nil && useDelta && strings.Contains(strings.ToLower(errText), "empty bundle") {
-		if sourceTip != "" && (prevCommit == "" || prevCommit == sourceTip) {
+		if prevCommit != "" && sourceTip != "" && prevCommit == sourceTip {
 			return fetchRepoResult{
 				Name:           repo.Name,
 				SourcePath:     repo.SourcePath,
@@ -823,20 +939,17 @@ func fetchPrivateRepoViaBundle(
 		bundlePath, errText, runErr = createBundle(false)
 	}
 	if runErr != nil {
-		if errText != "" {
-			return fetchRepoResult{}, fmt.Errorf("create git bundle for %s (%s): %w: %s", repo.Name, sourceBranch, runErr, errText)
-		}
-		return fetchRepoResult{}, fmt.Errorf("create git bundle for %s (%s): %w", repo.Name, sourceBranch, runErr)
+		return fetchRepoResult{}, classifySandboxEphemeralError(fmt.Sprintf("create git bundle for %s (%s)", repo.Name, sourceBranch), runErr, errText, false)
 	}
 	defer func() { _ = os.Remove(bundlePath) }()
 
-	refspec := "refs/heads/" + sourceBranch + ":refs/heads/" + targetBranch
+	refspec := sourceRef + ":refs/heads/" + targetBranch
 	if force {
 		refspec = "+" + refspec
 	}
 	args := []string{
 		"-c", "fetch.fsckObjects=true",
-		"fetch", "--no-tags",
+		"fetch", "--no-tags", "--no-recurse-submodules",
 		bundlePath,
 		refspec,
 	}
@@ -876,7 +989,7 @@ func fetchPrivateRepoViaBundle(
 
 	newCommit, err := gitResolveCommit(ctx, repo.SourcePath, "refs/heads/"+targetBranch)
 	if err != nil {
-		return fetchRepoResult{}, fmt.Errorf("resolve fetched branch %s in %s: %w", targetBranch, repo.SourcePath, err)
+		return fetchRepoResult{}, newCLIError(ExitInternal, ErrCodeInternal, fmt.Sprintf("resolve fetched branch %s in %s: %v", targetBranch, repo.SourcePath, err), err)
 	}
 
 	return fetchRepoResult{

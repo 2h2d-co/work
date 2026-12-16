@@ -292,6 +292,14 @@ func (a *App) newOnCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if detach && len(trailingCmd) > 0 {
+				return newCLIError(
+					ExitUsage,
+					ErrCodeInvalidArgument,
+					"--detach cannot be combined with a trailing command; omit --detach to run the command or run `work exec` after creating the session",
+					nil,
+				)
+			}
 			policy, err := validateIfExistsPolicy(ifExists)
 			if err != nil {
 				return err
@@ -691,6 +699,21 @@ func (a *App) reuseExistingSession(
 	return a.finishOnSession(ctx, cfg, store, rt, session, ports, true, detach, jsonOutput, progress, trailingCmd)
 }
 
+func effectiveOnConfigRef(ctx context.Context, target workspaceTarget, opts sessionCreateOptions) string {
+	trimmedBase := strings.TrimSpace(opts.BaseRef)
+	if trimmedBase != "" || target.Mode != workspaceModeWorktree {
+		return trimmedBase
+	}
+	trimmedBranch := strings.TrimSpace(opts.Branch)
+	if trimmedBranch == "" {
+		return ""
+	}
+	if gitBranchExists(ctx, target.SourcePath, trimmedBranch) {
+		return "refs/heads/" + trimmedBranch
+	}
+	return ""
+}
+
 func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOptions, detach bool, jsonOutput bool, progressMode string, trailingCmd []string) error {
 	setupCtx, stopSetupSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stopSetupSignals()
@@ -724,7 +747,7 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 	if err != nil {
 		return classifyWorkspaceTargetError(err)
 	}
-	projectCfg, rawProjectCfg, hasProjectCfg, err := loadProjectConfigForTargetAndBaseWithRaw(setupCtx, target, opts.BaseRef)
+	projectCfg, rawProjectCfg, hasProjectCfg, err := loadProjectConfigForTargetAndBaseWithRaw(setupCtx, target, effectiveOnConfigRef(setupCtx, target, opts))
 	if err != nil {
 		return err
 	}
@@ -738,9 +761,10 @@ func (a *App) runOnLocal(ctx context.Context, cfg *Config, opts sessionCreateOpt
 		}
 		for _, relRepo := range selectedRepos {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
-			repoCfg, repoRaw, _, cfgErr := loadProjectConfigWithRaw(sourceRepo)
+			childTarget := workspaceTarget{SourcePath: sourceRepo, Mode: workspaceModeWorktree}
+			repoCfg, repoRaw, _, cfgErr := loadProjectConfigForTargetAndBaseWithRaw(setupCtx, childTarget, effectiveOnConfigRef(setupCtx, childTarget, opts))
 			if cfgErr != nil {
-				return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
+				return cfgErr
 			}
 			if err := enforceChildRepoConfigTrustIfNeeded(setupCtx, store, cfg, sourceRepo, repoCfg, repoRaw); err != nil {
 				return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
@@ -968,6 +992,9 @@ func sanitizeQuarantineName(name string) string {
 // quarantineFailedAttachedRepo moves a repository that was already published
 // into a live container workspace aside into <sessionDir>/.failed-attach-<repo>-<ts>
 // instead of deleting it, preserving any writes performed by a running container.
+// Uses FD-pinned O_NOFOLLOW directory descriptors and unix.Renameat so a running
+// container cannot swap an intermediate workspace directory into a symlink
+// escaping into host-private session directories (e.g. ../manifest).
 func quarantineFailedAttachedRepo(sessionDir string, session sessionRecord, repo attachedRepo) (string, error) {
 	if strings.TrimSpace(repo.WorktreePath) == "" || strings.TrimSpace(session.RepoPath) == "" {
 		return "", nil
@@ -976,7 +1003,7 @@ func quarantineFailedAttachedRepo(sessionDir string, session sessionRecord, repo
 	if err != nil {
 		return "", err
 	}
-	_, rel, err := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
+	canonicalWS, rel, err := resolveSessionWorktreeRel(session.RepoPath, repo.WorktreePath)
 	if errors.Is(err, os.ErrNotExist) || rel == "." {
 		return "", nil
 	}
@@ -987,20 +1014,51 @@ func quarantineFailedAttachedRepo(sessionDir string, session sessionRecord, repo
 	if err := validateRootEntryName(wsDirName); err != nil {
 		return "", err
 	}
-	sessionRoot, err := os.OpenRoot(canonicalSessionDir)
-	if err != nil {
+	if canonicalWS != filepath.Join(canonicalSessionDir, wsDirName) {
+		return "", fmt.Errorf("session workspace %s is outside session directory %s", session.RepoPath, canonicalSessionDir)
+	}
+
+	relSlash := path.Clean(filepath.ToSlash(rel))
+	if relSlash == "" || relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "/") || strings.HasPrefix(relSlash, "../") {
+		return "", fmt.Errorf("invalid attached repository relative path %q", rel)
+	}
+	parentRelInWS := path.Dir(relSlash)
+	leafName := path.Base(relSlash)
+	if err := validateRootEntryName(leafName); err != nil {
 		return "", err
 	}
-	defer func() { _ = sessionRoot.Close() }()
 
-	srcRel := path.Join(wsDirName, filepath.ToSlash(rel))
-	if _, lstatErr := sessionRoot.Lstat(filepath.FromSlash(srcRel)); errors.Is(lstatErr, os.ErrNotExist) {
-		return "", nil
-	} else if lstatErr != nil {
-		return "", lstatErr
+	sessionFD, err := openNoFollowDirFD(canonicalSessionDir)
+	if err != nil {
+		return "", fmt.Errorf("open session directory: %w", err)
 	}
+	defer func() { _ = unix.Close(sessionFD) }()
+
+	parentRelFromSession := wsDirName
+	if parentRelInWS != "" && parentRelInWS != "." {
+		parentRelFromSession = path.Join(wsDirName, parentRelInWS)
+	}
+	srcParentFD, err := openRealSubpathDirFD(canonicalSessionDir, parentRelFromSession, false, 0)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("open workspace parent directory %q: %w", parentRelFromSession, err)
+	}
+	defer func() { _ = unix.Close(srcParentFD) }()
+
+	var st unix.Stat_t
+	if statErr := unix.Fstatat(srcParentFD, leafName, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(statErr, unix.ENOENT) {
+		return "", nil
+	} else if statErr != nil {
+		return "", fmt.Errorf("inspect attached repository %q: %w", relSlash, statErr)
+	}
+	if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		return "", fmt.Errorf("refuse to quarantine symlink %q", relSlash)
+	}
+
 	dstName := fmt.Sprintf(".failed-attach-%s-%d", sanitizeQuarantineName(repo.Name), time.Now().UnixNano())
-	if err := sessionRoot.Rename(filepath.FromSlash(srcRel), dstName); err != nil {
+	if err := unix.Renameat(srcParentFD, leafName, sessionFD, dstName); err != nil {
 		return "", err
 	}
 	return filepath.Join(canonicalSessionDir, dstName), nil
@@ -1086,15 +1144,32 @@ func (a *App) newAttachCommand() *cobra.Command {
 				}
 			}
 
+			type attachContainerLiveness int
+			const (
+				attachContainerUnknown attachContainerLiveness = iota
+				attachContainerStopped
+				attachContainerLive
+			)
+
 			var attachRT containerRuntime
-			containerLive := false
-			if len(toAttach) > 0 {
+			containerLiveness := attachContainerStopped
+			if strings.TrimSpace(session.ContainerName) != "" {
+				containerLiveness = attachContainerUnknown
+			}
+			if len(toAttach) > 0 && strings.TrimSpace(session.ContainerName) != "" {
 				if rt, rtErr := a.resolveSessionRuntime(attachCtx, cfg, session, ""); rtErr == nil && rt.Available(attachCtx) == nil {
 					attachRT = rt
-					if state, stateErr := attachRT.InspectState(attachCtx, session.ContainerName); stateErr == nil &&
-						(state == containerStateRunning || state == containerStatePaused) {
-						containerLive = true
+					if state, stateErr := attachRT.InspectState(attachCtx, session.ContainerName); stateErr == nil {
+						if state == containerStateRunning || state == containerStatePaused {
+							containerLiveness = attachContainerLive
+						} else {
+							containerLiveness = attachContainerStopped
+						}
+					} else {
+						containerLiveness = attachContainerUnknown
 					}
+				} else {
+					containerLiveness = attachContainerUnknown
 				}
 			}
 
@@ -1108,10 +1183,20 @@ func (a *App) newAttachCommand() *cobra.Command {
 					repo := newlyAttached[i]
 					if preservePublished {
 						if recoveryPath, qErr := quarantineFailedAttachedRepo(sessionDir, session, repo); qErr == nil && recoveryPath != "" {
-							_, _ = fmt.Fprintf(a.errOut, "warning: moved failed attach %s aside for recovery: %s\n", repo.Name, recoveryPath)
+							msg := fmt.Sprintf("moved failed attach %s aside for recovery: %s", repo.Name, recoveryPath)
+							if progress.Enabled() {
+								progress.Emit(progressPhaseWorkspaceCreate, progressStatusError, msg)
+							} else {
+								_, _ = fmt.Fprintf(a.errOut, "warning: %s\n", msg)
+							}
 							continue
 						} else if qErr != nil {
-							_, _ = fmt.Fprintf(a.errOut, "warning: could not move failed attach %s aside (%v); leaving in place at %s\n", repo.Name, qErr, repo.WorktreePath)
+							msg := fmt.Sprintf("could not move failed attach %s aside (%v); leaving in place at %s", repo.Name, qErr, repo.WorktreePath)
+							if progress.Enabled() {
+								progress.Emit(progressPhaseWorkspaceCreate, progressStatusError, msg)
+							} else {
+								_, _ = fmt.Fprintf(a.errOut, "warning: %s\n", msg)
+							}
 							continue
 						}
 					}
@@ -1134,7 +1219,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 				}
 				newlyAttached, err = attachReposToSession(attachCtx, &session, toAttach, branch, copyEnv, hydrateDeps)
 				if err != nil {
-					rollbackNewlyAttached(false, containerLive)
+					rollbackNewlyAttached(false, containerLiveness != attachContainerStopped)
 					progress.Emit(progressPhaseWorkspaceCreate, progressStatusError, err.Error())
 					return classifyRepoPathError(err)
 				}
@@ -1144,9 +1229,18 @@ func (a *App) newAttachCommand() *cobra.Command {
 			if len(newlyAttached) > 0 {
 				containerRunning := false
 				if attachRT != nil {
-					if state, stateErr := attachRT.InspectState(attachCtx, session.ContainerName); stateErr == nil && state == containerStateRunning {
-						containerRunning = true
-						containerLive = true
+					if state, stateErr := attachRT.InspectState(attachCtx, session.ContainerName); stateErr == nil {
+						switch state {
+						case containerStateRunning:
+							containerRunning = true
+							containerLiveness = attachContainerLive
+						case containerStatePaused:
+							containerLiveness = attachContainerLive
+						default:
+							containerLiveness = attachContainerStopped
+						}
+					} else {
+						containerLiveness = attachContainerUnknown
 					}
 				}
 
@@ -1158,9 +1252,14 @@ func (a *App) newAttachCommand() *cobra.Command {
 						} else if jsonOutput {
 							buildOut = a.errOut
 						}
-						startedRT, startErr := a.ensureSessionContainerRunning(attachCtx, cfg, store, &session, "", buildOut)
+						var startedRT containerRuntime
+						startErr := a.withQuietErrOutIfProgress(progress, func() error {
+							var ensureErr error
+							startedRT, ensureErr = a.ensureSessionContainerRunning(attachCtx, cfg, store, &session, "", buildOut)
+							return ensureErr
+						})
 						if startErr != nil {
-							rollbackNewlyAttached(false, containerLive)
+							rollbackNewlyAttached(true, containerLiveness != attachContainerStopped)
 							wrapped := wrapCLIError(
 								ExitRuntimeUnavailable,
 								ErrCodeRuntimeUnavailable,
@@ -1170,7 +1269,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 							return wrapped
 						}
 						attachRT = startedRT
-						containerLive = true
+						containerLiveness = attachContainerLive
 					}
 
 					progress.Emit(progressPhaseHooks, progressStatusStarted, "running attach hooks")
@@ -1178,7 +1277,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 						return a.runOnAttachHooks(attachCtx, cfg, store, attachRT, session, newlyAttached)
 					})
 					if hookErr != nil {
-						rollbackNewlyAttached(false, true)
+						rollbackNewlyAttached(true, true)
 						wrapped := wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, hookErr)
 						progress.Emit(progressPhaseHooks, progressStatusError, wrapped.Error())
 						return wrapped
@@ -1190,14 +1289,14 @@ func (a *App) newAttachCommand() *cobra.Command {
 
 				session.UpdatedAt = time.Now()
 				if err := store.updateSessionAttachedRepos(attachCtx, session.ID, session.AttachedRepos, session.UpdatedAt); err != nil {
-					rollbackNewlyAttached(false, containerLive)
+					rollbackNewlyAttached(true, containerLiveness != attachContainerStopped)
 					return err
 				}
 				if _, err := writeSessionManifest(stateRoot, cfg, session); err != nil {
 					cleanCtx, cancel := newRollbackContext(attachCtx)
 					_ = store.updateSessionAttachedRepos(cleanCtx, session.ID, origAttachedRepos, time.Now())
 					cancel()
-					rollbackNewlyAttached(true, containerLive)
+					rollbackNewlyAttached(true, containerLiveness != attachContainerStopped)
 					return err
 				}
 				for _, repo := range newlyAttached {
@@ -1660,7 +1759,15 @@ func (a *App) runExecCommand(cmd *cobra.Command, args []string, opts execCommand
 	}
 
 	rt, err := a.ensureSessionContainerRunning(cmd.Context(), cfg, store, &session, opts.RuntimeFlag, a.errOut)
+	var execInstanceID string
 	if err == nil && effectiveKillOnExit {
+		if inspector, ok := rt.(containerInstanceInspector); ok {
+			if id, idErr := inspector.ContainerInstanceID(cmd.Context(), session.ContainerName); idErr == nil {
+				execInstanceID = strings.TrimSpace(id)
+			} else {
+				a.verbosef("inspect container instance id for %s before exec failed: %v", session.ContainerName, idErr)
+			}
+		}
 		err = writeExecActiveMarker(sessionDir, lockOwner)
 	}
 	unlockSession()
@@ -1709,25 +1816,59 @@ func (a *App) runExecCommand(cmd *cobra.Command, args []string, opts execCommand
 		TTY:           useTTY,
 	}, stdin, a.out, a.errOut)
 
+	var teardownErr error
 	shouldTeardown := explicitKillOnExit || (effectiveKillOnExit && execCtx.Err() != nil)
 	if shouldTeardown {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), execKillCleanupTimeout)
 		unlockCleanup, lockErr := acquireSessionLockIfDirExists(stateRoot, session)
-		rmErr := rt.Remove(cleanupCtx, session.ContainerName)
-		if rmErr == nil {
-			removeExecActiveMarker(sessionDir)
-			if current, getErr := store.getSession(cleanupCtx, session.ID); getErr == nil && current.Status != sessionStatusArchived {
-				_ = store.updateSessionStatus(cleanupCtx, session.ID, sessionStatusStopped, time.Now())
-			}
+		if lockErr != nil {
+			a.verbosef("lock session %s for container teardown failed; retaining %s: %v", session.ID, execActiveFileName, lockErr)
+			teardownErr = wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("lock session for container teardown after exec exit: %w", lockErr))
 		} else {
-			a.verbosef("cleanup remove of container %s after exec exit failed; retaining %s: %v", session.ContainerName, execActiveFileName, rmErr)
-		}
-		if lockErr == nil {
+			skipRemove := false
+			containerReplaced := false
+			if execInstanceID != "" {
+				if inspector, ok := rt.(containerInstanceInspector); ok {
+					currentID, idErr := inspector.ContainerInstanceID(cleanupCtx, session.ContainerName)
+					switch {
+					case idErr != nil:
+						a.verbosef("inspect container instance id for %s during teardown failed; retaining %s: %v", session.ContainerName, execActiveFileName, idErr)
+						teardownErr = wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container %s before teardown after exec exit: %w", session.ContainerName, idErr))
+						skipRemove = true
+					case strings.TrimSpace(currentID) == "":
+						// Original container is already gone.
+						skipRemove = true
+					case strings.TrimSpace(currentID) != execInstanceID:
+						// Container was replaced by a different instance; do not remove it.
+						a.verbosef("container %s was replaced during exec (was %s, now %s); skipping teardown remove", session.ContainerName, execInstanceID, strings.TrimSpace(currentID))
+						skipRemove = true
+						containerReplaced = true
+					}
+				}
+			}
+			if !skipRemove {
+				if rmErr := rt.Remove(cleanupCtx, session.ContainerName); rmErr != nil {
+					a.verbosef("cleanup remove of container %s after exec exit failed; retaining %s: %v", session.ContainerName, execActiveFileName, rmErr)
+					teardownErr = wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("remove container %s after exec exit: %w", session.ContainerName, rmErr))
+				}
+			}
+			if teardownErr == nil {
+				removeExecActiveMarker(sessionDir)
+				if !containerReplaced {
+					if current, getErr := store.getSession(cleanupCtx, session.ID); getErr == nil && current.Status != sessionStatusArchived {
+						_ = store.updateSessionStatus(cleanupCtx, session.ID, sessionStatusStopped, time.Now())
+					}
+				}
+			}
 			unlockCleanup()
 		}
 		cancel()
 	} else if effectiveKillOnExit {
 		removeExecActiveMarker(sessionDir)
+	}
+
+	if teardownErr != nil {
+		return false, teardownErr
 	}
 
 	if execErr == nil {

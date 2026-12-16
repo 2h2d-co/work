@@ -8,7 +8,139 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
+
+func openNoFollowDirFD(dirPath string) (int, error) {
+	fd, err := unix.Open(filepath.Clean(dirPath), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// openRealSubpathDirFD opens relDir beneath baseRootDir component-by-component
+// with O_NOFOLLOW|O_DIRECTORY via unix.Openat, rejecting any symlink component
+// along the path. When create is true, missing intermediate components are
+// created with perm before being opened with O_NOFOLLOW.
+func openRealSubpathDirFD(baseRootDir string, relDir string, create bool, perm uint32) (int, error) {
+	baseFD, err := openNoFollowDirFD(baseRootDir)
+	if err != nil {
+		return -1, err
+	}
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
+	if cleaned == "" || cleaned == "." {
+		return baseFD, nil
+	}
+	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		_ = unix.Close(baseFD)
+		return -1, fmt.Errorf("invalid relative directory %q", relDir)
+	}
+
+	curFD := baseFD
+	for _, comp := range strings.Split(cleaned, "/") {
+		if err := validateRootEntryName(comp); err != nil {
+			_ = unix.Close(curFD)
+			return -1, err
+		}
+		if create {
+			if mkErr := unix.Mkdirat(curFD, comp, perm); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+				_ = unix.Close(curFD)
+				return -1, fmt.Errorf("create directory %q: %w", comp, mkErr)
+			}
+		}
+		nextFD, openErr := unix.Openat(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(curFD)
+		if openErr != nil {
+			if errors.Is(openErr, unix.ELOOP) || errors.Is(openErr, unix.ENOTDIR) {
+				return -1, fmt.Errorf("directory component %q must be a real directory, not a symlink: %w", comp, openErr)
+			}
+			return -1, fmt.Errorf("open directory %q: %w", comp, openErr)
+		}
+		curFD = nextFD
+	}
+	return curFD, nil
+}
+
+// renameStageChildIntoWorkspace publishes a single-component staged entry from
+// host-private stageDir into canonicalSessionDir/(workspaceDirName[/parentRel])/leafName
+// using FD-pinned O_NOFOLLOW directory descriptors and unix.Renameat so a
+// running container cannot swap an intermediate workspace directory into a
+// symlink escaping into host-private session directories (e.g. ../manifest).
+func renameStageChildIntoWorkspace(
+	canonicalSessionDir string,
+	workspaceDirName string,
+	stageDir string,
+	parentRelInWorkspace string,
+	leafName string,
+	isRoot bool,
+) error {
+	if err := validateRootEntryName(leafName); err != nil {
+		return err
+	}
+	stageFD, err := openNoFollowDirFD(stageDir)
+	if err != nil {
+		return fmt.Errorf("open staging directory: %w", err)
+	}
+	defer func() { _ = unix.Close(stageFD) }()
+
+	var dstParentFD int
+	if isRoot {
+		dstParentFD, err = openNoFollowDirFD(canonicalSessionDir)
+		if err != nil {
+			return fmt.Errorf("open session directory: %w", err)
+		}
+	} else {
+		wsFD, wsErr := openRealSubpathDirFD(canonicalSessionDir, workspaceDirName, false, 0)
+		if wsErr != nil {
+			return fmt.Errorf("open workspace directory %q: %w", workspaceDirName, wsErr)
+		}
+		cleanedParent := path.Clean(filepath.ToSlash(strings.TrimSpace(parentRelInWorkspace)))
+		if cleanedParent == "" || cleanedParent == "." {
+			dstParentFD = wsFD
+		} else {
+			if strings.HasPrefix(cleanedParent, "/") || cleanedParent == ".." || strings.HasPrefix(cleanedParent, "../") {
+				_ = unix.Close(wsFD)
+				return fmt.Errorf("invalid destination parent %q", parentRelInWorkspace)
+			}
+			curFD := wsFD
+			for _, comp := range strings.Split(cleanedParent, "/") {
+				if vErr := validateRootEntryName(comp); vErr != nil {
+					_ = unix.Close(curFD)
+					return vErr
+				}
+				if mkErr := unix.Mkdirat(curFD, comp, 0o700); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+					_ = unix.Close(curFD)
+					return fmt.Errorf("create directory %q: %w", comp, mkErr)
+				}
+				nextFD, openErr := unix.Openat(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				_ = unix.Close(curFD)
+				if openErr != nil {
+					if errors.Is(openErr, unix.ELOOP) || errors.Is(openErr, unix.ENOTDIR) {
+						return fmt.Errorf("directory component %q must be a real directory, not a symlink: %w", comp, openErr)
+					}
+					return fmt.Errorf("open directory %q: %w", comp, openErr)
+				}
+				curFD = nextFD
+			}
+			dstParentFD = curFD
+		}
+	}
+	defer func() { _ = unix.Close(dstParentFD) }()
+
+	var st unix.Stat_t
+	if statErr := unix.Fstatat(dstParentFD, leafName, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+		return fmt.Errorf("destination %q already exists", leafName)
+	} else if !errors.Is(statErr, unix.ENOENT) {
+		return fmt.Errorf("inspect destination %q: %w", leafName, statErr)
+	}
+
+	if err := unix.Renameat(stageFD, leafName, dstParentFD, leafName); err != nil {
+		return err
+	}
+	return nil
+}
 
 type stageRepoOptions struct {
 	SessionDir       string
@@ -57,6 +189,7 @@ func materializeRepoOffline(ctx context.Context, opts stageRepoOptions) (attache
 	}
 
 	var workspaceRel string
+	var parentRelInWorkspace string
 	var leafName string
 	if isRoot {
 		workspaceRel = workspaceDirName
@@ -69,6 +202,7 @@ func materializeRepoOffline(ctx context.Context, opts stageRepoOptions) (attache
 	} else {
 		workspaceRel = path.Join(workspaceDirName, cleanRel)
 		parentRel := path.Dir(workspaceRel)
+		parentRelInWorkspace = path.Dir(cleanRel)
 		leafName = path.Base(workspaceRel)
 		if err := validateRootEntryName(leafName); err != nil {
 			return attachedRepo{}, fmt.Errorf("refuse to attach %q: %w", opts.RelRepo, err)
@@ -92,9 +226,7 @@ func materializeRepoOffline(ctx context.Context, opts stageRepoOptions) (attache
 	}
 	defer func() { _ = removeAllWithRetry(stageDir) }()
 
-	stageName := filepath.Base(stageDir)
 	stageRepoPath := filepath.Join(stageDir, leafName)
-	stageRel := path.Join(stageName, leafName)
 
 	repoName := strings.TrimSpace(opts.RepoName)
 	if repoName == "" {
@@ -125,7 +257,7 @@ func materializeRepoOffline(ctx context.Context, opts stageRepoOptions) (attache
 		}
 	}
 
-	if err := sessionRoot.Rename(filepath.FromSlash(stageRel), filepath.FromSlash(workspaceRel)); err != nil {
+	if err := renameStageChildIntoWorkspace(canonicalSessionDir, workspaceDirName, stageDir, parentRelInWorkspace, leafName, isRoot); err != nil {
 		return attachedRepo{}, fmt.Errorf("publish staged repository %q into workspace: %w", repoName, err)
 	}
 

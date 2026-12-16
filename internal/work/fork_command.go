@@ -92,12 +92,66 @@ func enforceChildReposTrustForSession(ctx context.Context, store *stateStore, cf
 		if sourceRepo == "" || sourceRepo == rootSource {
 			continue
 		}
-		repoCfg, repoRaw, _, cfgErr := loadProjectConfigWithRaw(sourceRepo)
+		repoCfg, repoRaw, _, cfgErr := loadAttachedRepoProjectConfigWithRaw(ctx, repo)
 		if cfgErr != nil {
 			return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
 		}
 		if err := enforceChildRepoConfigTrustIfNeeded(ctx, store, cfg, sourceRepo, repoCfg, repoRaw); err != nil {
 			return wrapCLIError(ExitPolicyRefused, ErrCodeUntrustedConfig, err)
+		}
+	}
+	return nil
+}
+
+// checkSessionWorkspaceActiveGitIndexLock inspects every attached repository's
+// .git directory inside session.RepoPath via FD-pinned *os.Root lookups and
+// refuses capture with ExitConflict (4) if an active .git/index.lock exists,
+// without disturbing legitimate rebase or split-index state.
+func checkSessionWorkspaceActiveGitIndexLock(session sessionRecord) error {
+	wsRoot, err := openRealDirRoot(session.RepoPath, "session workspace")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	for _, repo := range sessionReposForSnapshot(session) {
+		rel, relErr := resolveSnapshotWorktreeRel(session.RepoPath, repo.WorktreePath)
+		if relErr != nil {
+			return relErr
+		}
+		var repoRoot *os.Root
+		if rel == "." {
+			repoRoot, err = wsRoot.OpenRoot(".")
+		} else {
+			repoRoot, err = openRealSubpathRoot(wsRoot, rel, "session repo")
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		gitRoot, gitErr := openRealSubdirRoot(repoRoot, ".git", "session repo .git")
+		_ = repoRoot.Close()
+		if gitErr != nil {
+			continue
+		}
+		_, lockErr := gitRoot.Lstat("index.lock")
+		_ = gitRoot.Close()
+		if lockErr == nil {
+			repoLabel := strings.TrimSpace(repo.Name)
+			if repoLabel == "" {
+				repoLabel = rel
+			}
+			return newCLIError(
+				ExitConflict,
+				ErrCodeConflict,
+				fmt.Sprintf("cannot fork session %s while git index transaction is active in %s (.git/index.lock exists); retry once git finishes", session.Name, repoLabel),
+				nil,
+			)
+		}
+		if !errors.Is(lockErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect %s/.git/index.lock: %w", repo.Name, lockErr)
 		}
 	}
 	return nil
@@ -142,9 +196,10 @@ func (a *App) runForkLocal(
 	}
 
 	var projectCfg ProjectConfig
+	var rawProjectCfg []byte
+	hasProjectCfg := false
 	if strings.TrimSpace(srcSession.SourcePath) != "" {
-		var rawProjectCfg []byte
-		projectCfg, rawProjectCfg, _, err = loadProjectConfigWithRaw(srcSession.SourcePath)
+		projectCfg, rawProjectCfg, hasProjectCfg, err = loadProjectConfigForSessionWithRaw(setupCtx, srcSession)
 		if err != nil {
 			return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 		}
@@ -254,11 +309,19 @@ func (a *App) runForkLocal(
 		unlockSrc()
 		return cleanupOnFailure(err)
 	}
-	cloneErr := populateForkedWorkspace(srcSession, &newSession)
+	var cloneErr error
+	if lockErr := checkSessionWorkspaceActiveGitIndexLock(srcSession); lockErr != nil {
+		cloneErr = lockErr
+	} else {
+		cloneErr = populateForkedWorkspace(srcSession, &newSession)
+	}
 	resumeErr := resumeSrc()
 	if cloneErr != nil {
 		unlockSrc()
-		return cleanupOnFailure(errors.Join(cloneErr, resumeErr))
+		if resumeErr != nil {
+			return cleanupOnFailure(errors.Join(cloneErr, resumeErr))
+		}
+		return cleanupOnFailure(cloneErr)
 	}
 	if resumeErr != nil {
 		unlockSrc()
@@ -294,14 +357,8 @@ func (a *App) runForkLocal(
 		return cleanupOnFailure(wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err))
 	}
 
-	if err := a.runOnCreateHooks(setupCtx, cfg, store, rt, newSession, projectCfg); err != nil {
-		return cleanupOnFailure(err)
-	}
-	if err := a.runOnAttachHooks(setupCtx, cfg, store, rt, newSession, newSession.AttachedRepos); err != nil {
-		return cleanupOnFailure(err)
-	}
-	if err := a.runOnStartHooks(setupCtx, cfg, store, rt, newSession, projectCfg); err != nil {
-		return cleanupOnFailure(err)
+	if err := a.runOnStartHooksWithRaw(setupCtx, cfg, store, rt, newSession, projectCfg, rawProjectCfg, hasProjectCfg); err != nil {
+		return cleanupOnFailure(wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err))
 	}
 
 	newSession.Status = sessionStatusRunning

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Added
+
+- Add reversible session archiving: `work rm` now archives sessions by default (releasing the session name immediately), paired with `work list --archived`, `work restore <session> [--name NEW_NAME]`, `work purge [session] [--all-archived]`, `work rm --purge`, and `work prune --archived-older-than DURATION`.
+- Add `--force` to `work fetch` for intentional non-fast-forward updates to the target host branch, and stream delta bundles (`^base_commit`) from the session's active checked-out branch into the recorded session branch by default.
+- Add root-level `--host SSH_HOST|ALIAS` dispatch with `--client-protocol 2` handshake validation, multiplexed `ssh -O check` exit-255 disambiguation, and an out-of-band `--remote-status-file` channel for `--status-fd`.
+
+### Changed
+
+- **Breaking (`v0.5.x` → `v0.6.0` upgrade notes):**
+  - SQLite schema v6 is a clean break with no automatic migration from pre-`v0.6.0` databases. Before upgrading, finish or remove existing `v0.5.x` sessions, remove `<state.root>/work.db` (and its `-wal`/`-shm` sidecars if present), and re-run `work trust` for trusted projects (trust records live in `work.db`).
+  - Remove removed configuration keys (`container.isolation`, `[profiles.*] isolation`, `container.auto_seed`, `[ports]` Pitchfork settings, and custom `[deps]` command entries) from `config.toml` and `work.toml`.
+  - `work rm` archives sessions instead of permanently deleting them; pass `work rm --purge` or run `work purge` to delete session directories permanently.
+- Standardize every session on universal copy-on-write (CoW) private Git clones with zero host `.git` mounts, stateless 2-state containers (`running` / `stopped` — `work stop` and `work kill` remove the stateless container so the kernel tears down the entire PID namespace), whole-tree CoW `work snapshot` and `work fork` (including `.git/` state with container quiescing), and zero-restart `work attach` staged offline in host-private directories.
+- Replace the custom whole-workspace control-file diff engine with a detached `.work/control.git` baseline inspected inside an airgapped read-only container, and build dependency cache misses exclusively in credential-free throwaway builder containers with container-absolute symlink support for `uv` `.venv`.
+- Streamline `[tools]` agent mounts into a 2-tier model: isolate `pi`, `claude`, `codex`, and `agy` into the disposable session home with zero host RW mounts in `restricted` and `review`, while mounting static parent directories and pre-created `:ro` overlays in `trusted`.
+
+### Fixed
+
+- Harden lifecycle, concurrency, and remote reliability: trap signals and enforce bounded rollback timeouts across `work on`, `work fork`, `work attach`, and `work snapshot restore`, quarantine failed live attaches instead of deleting published repos, roll back `.workspace-old` cleanly when `work snapshot restore` fails mid-swap, handle `paused` containers and unclean `exec.active` teardown safely, and copy SQLite WAL/SHM sidecars when opening read-only `--plan` snapshots.
+- Align `work on --plan` and `work on` with `--base` and existing `--branch` commits so dependency planning (`deps_plan`), `work.toml` parsing, ports, hooks, and trust checks inspect the exact target commit rather than the host working tree.
+- Keep default `work fetch` targeting the recorded session branch when the session checks out a different branch inside the container (never creating or clobbering unrelated host branches), avoid repeating no-op updates after creating the target branch, and surface accurate container/transport diagnostics over `--host`.
+- Harden removal and recovery paths by retrying permission errors (`chmod` writable on `0555` directories), enforcing strict `.session.lock` → `.sessions.lock` lock ordering, and preserving `work rm` / `work prune` recovery across interrupted operations.
+
+### Removed
+
+- Remove linked worktree isolation (`--isolation`, `container.isolation`, `[profiles.*] isolation`, `--delete-branch`, and host `.git` read-only overlays), legacy clone mode, and `container.auto_seed` / `--no-seed`.
+- Remove in-container `control_spool` (`/run/work/work-attach`), `work attach --no-restart`, `work snapshot restore --preserve-attached`, `work fork --dirty` / `--branch` / `--no-deps`, built-in Pitchfork proxy registration (`--pitchfork`), custom `[deps]` shell commands, `work kill --exec-id` / `--signal`, and `--client-protocol 1`.
+
+### Security
+
+- Eliminate host-side `git` execution on untrusted session workspaces: `work status`, `work diff`, and `work fetch` inspect and bundle session repositories exclusively inside ephemeral `--network none --read-only --cap-drop=ALL` containers, importing bundles on the host with `fetch.fsckObjects=true` and hardened Git config overrides.
+- Write a fresh allowlisted `.git/config` in private clones (filtering non-allowlisted keys, repacking shared-object repos before stripping alternates, and sanitizing initialized submodule configs/hooks/symlinks), reject symlink/escape entries in `copy_ignored` (including `.git`/`.work` and case-insensitive `.env*`), and require `work trust` for `copy_ignored`, `container.canonical_root`, `container.home`, and child-repo `work.toml` settings.
+- Use FD-pinned `O_NOFOLLOW` directory descriptors (`openNoFollowDirFD` / `openRealSubpathDirFD` + `Renameat`) for offline staging publication, failed-attach quarantine, dependency cache capture/apply, and session-home/control-file operations so a running container cannot redirect host writes or renames through planted symlinks (such as `workspace/apps -> ../manifest`).
+- Harden dependency builder containers and runtime boundaries by dropping all capabilities (`--cap-drop=ALL`, `--security-opt no-new-privileges`, `--pids-limit`), pinning `HOME`/`XDG_*`/`MISE_*` paths away from workspace dotfiles, rejecting reserved container paths and mount-option characters, validating `--status-fd` and non-blocking `O_NOFOLLOW` reads, and authenticating `--remote-json-errors` with per-invocation nonce framing.
+
 ## [0.5.2] - 2026-12-14
 
 ### Changed

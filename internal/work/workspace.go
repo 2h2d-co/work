@@ -107,6 +107,19 @@ func detectWorkspaceTarget(ctx context.Context, targetDir string, forceWorkspace
 				Key:        projectKeyForPath(gitRoot),
 			}, nil
 		}
+		if out, _, revErr := runGitCapture(ctx, canonical, "rev-parse", "--is-bare-repository", "--is-inside-git-dir"); revErr == nil {
+			fields := strings.Fields(out)
+			isBare := len(fields) >= 1 && fields[0] == "true"
+			isInsideGitDir := len(fields) >= 2 && fields[1] == "true"
+			if isBare || isInsideGitDir {
+				return workspaceTarget{}, newCLIError(
+					ExitUsage,
+					ErrCodeInvalidArgument,
+					fmt.Sprintf("workspace path %s is a bare repository or .git directory; pass a repository working tree instead", canonical),
+					nil,
+				)
+			}
+		}
 	}
 
 	return workspaceTarget{
@@ -138,6 +151,40 @@ func resolveContainerHome(cfg *Config, projectCfg ProjectConfig) string {
 	return cfg.Container.EffectiveHome()
 }
 
+func sanitizeImageTagSlug(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "custom"
+	}
+	return slug
+}
+
+func deriveProjectContainerImageTag(projectCfg ProjectConfig) string {
+	cfRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(projectCfg.Container.Containerfile))))
+	root := strings.TrimSpace(projectCfg.sourceRoot)
+	slug := "custom"
+	if root != "" {
+		slug = sanitizeImageTagSlug(filepath.Base(root))
+	}
+	digest := sha256Hex([]byte(root + "\x00" + cfRel))[:8]
+	return fmt.Sprintf("work-project:%s-%s", slug, digest)
+}
+
 func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, runtimeOverride string) (runtimeName, image, shell string, cpus int, memory string) {
 	runtimeName = cfg.Container.EffectiveRuntime()
 	if strings.TrimSpace(projectCfg.Container.Runtime) != "" {
@@ -150,6 +197,8 @@ func resolveEffectiveContainerSettings(cfg *Config, projectCfg ProjectConfig, ru
 	image = cfg.Container.BaseImage
 	if strings.TrimSpace(projectCfg.Container.Image) != "" {
 		image = strings.TrimSpace(projectCfg.Container.Image)
+	} else if strings.TrimSpace(projectCfg.Container.Containerfile) != "" {
+		image = deriveProjectContainerImageTag(projectCfg)
 	}
 
 	shell = cfg.Container.Shell
@@ -625,7 +674,8 @@ func attachReposToSession(
 }
 
 func isEnvSecretFile(name string) bool {
-	return name == ".env" || strings.HasPrefix(name, ".env.")
+	lower := strings.ToLower(name)
+	return lower == ".env" || strings.HasPrefix(lower, ".env.")
 }
 
 func materializeWorkspaceControlFiles(sourceRoot string, destRoot string) error {
@@ -635,7 +685,7 @@ func materializeWorkspaceControlFiles(sourceRoot string, destRoot string) error 
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if _, skip := skippedWorkspaceDirs[name]; skip {
+		if _, skip := skippedWorkspaceDirs[name]; skip || hasGitPathSegment(name) || hasReservedWorkSegment(name) {
 			continue
 		}
 		if isEnvSecretFile(name) {
@@ -676,7 +726,7 @@ func copyWorkspaceDirSkippingRepos(srcDir string, dstDir string) error {
 	hasCopyableContent := false
 	for _, entry := range entries {
 		name := entry.Name()
-		if _, skip := skippedWorkspaceDirs[name]; skip {
+		if _, skip := skippedWorkspaceDirs[name]; skip || hasGitPathSegment(name) || hasReservedWorkSegment(name) {
 			continue
 		}
 		if isEnvSecretFile(name) {
@@ -701,7 +751,7 @@ func copyWorkspaceDirSkippingRepos(srcDir string, dstDir string) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if _, skip := skippedWorkspaceDirs[name]; skip {
+		if _, skip := skippedWorkspaceDirs[name]; skip || hasGitPathSegment(name) || hasReservedWorkSegment(name) {
 			continue
 		}
 		if isEnvSecretFile(name) {
@@ -874,6 +924,7 @@ func applyAgentToolSpec(
 	isolateAgentState bool,
 	mounts []mountSpec,
 ) ([]mountSpec, error) {
+	effectiveIsolate := isolateAgentState
 	hostBase := filepath.Join(hostHome, filepath.FromSlash(spec.hostBaseRel))
 	info, err := os.Stat(hostBase)
 	if err == nil && info.IsDir() {
@@ -883,7 +934,69 @@ func applyAgentToolSpec(
 		}
 		defer func() { _ = destBaseRoot.Close() }()
 
-		if isolateAgentState || spec.trustedCopyAll {
+		containerBase := path.Join(containerHome, spec.hostBaseRel)
+		var overlayMounts []mountSpec
+		if !effectiveIsolate && len(spec.trustedROOverlays) > 0 {
+			hostBaseRoot, openErr := os.OpenRoot(hostBase)
+			if openErr != nil {
+				return nil, fmt.Errorf("open host %s dir: %w", spec.name, openErr)
+			}
+			for _, overlay := range spec.trustedROOverlays {
+				src := filepath.Join(hostBase, overlay.name)
+				oInfo, oErr := hostBaseRoot.Lstat(overlay.name)
+				if errors.Is(oErr, os.ErrNotExist) {
+					if overlay.isDir {
+						if mkErr := hostBaseRoot.Mkdir(overlay.name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+							_ = hostBaseRoot.Close()
+							return nil, fmt.Errorf("prepare %s %s overlay dir: %w", spec.name, overlay.name, mkErr)
+						}
+					} else {
+						var placeholder []byte
+						if strings.HasSuffix(overlay.name, ".json") {
+							placeholder = []byte("{}\n")
+						}
+						f, createErr := hostBaseRoot.OpenFile(overlay.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+						if createErr != nil && !errors.Is(createErr, os.ErrExist) {
+							_ = hostBaseRoot.Close()
+							return nil, fmt.Errorf("prepare %s %s overlay file: %w", spec.name, overlay.name, createErr)
+						}
+						if createErr == nil {
+							if len(placeholder) > 0 {
+								if _, wErr := f.Write(placeholder); wErr != nil {
+									_ = f.Close()
+									_ = hostBaseRoot.Close()
+									return nil, fmt.Errorf("write %s %s overlay placeholder: %w", spec.name, overlay.name, wErr)
+								}
+							}
+							if cErr := f.Close(); cErr != nil {
+								_ = hostBaseRoot.Close()
+								return nil, fmt.Errorf("close %s %s overlay placeholder: %w", spec.name, overlay.name, cErr)
+							}
+						}
+					}
+					oInfo, oErr = hostBaseRoot.Lstat(overlay.name)
+				}
+				// Fail closed: never mount the parent host dir RW if any
+				// protected :ro overlay entry is missing/unreadable, a symlink
+				// (valid or dangling), or not the expected regular file/dir.
+				if oErr != nil ||
+					oInfo.Mode()&os.ModeSymlink != 0 ||
+					(overlay.isDir && !oInfo.IsDir()) ||
+					(!overlay.isDir && !oInfo.Mode().IsRegular()) {
+					effectiveIsolate = true
+					overlayMounts = nil
+					break
+				}
+				overlayMounts = append(overlayMounts, mountSpec{
+					Source:   src,
+					Target:   path.Join(containerBase, overlay.name),
+					ReadOnly: true,
+				})
+			}
+			_ = hostBaseRoot.Close()
+		}
+
+		if effectiveIsolate || spec.trustedCopyAll {
 			if spec.copyRegularOnly {
 				if err := copyAllowedRegularFilesInRoot(hostBase, destBaseRoot, spec.copyAllowlist); err != nil {
 					return nil, fmt.Errorf("copy %s config: %w", spec.name, err)
@@ -895,8 +1008,7 @@ func applyAgentToolSpec(
 			}
 		}
 
-		if !isolateAgentState {
-			containerBase := path.Join(containerHome, spec.hostBaseRel)
+		if !effectiveIsolate {
 			for _, rw := range spec.trustedRWMounts {
 				hostTarget := hostBase
 				containerTarget := containerBase
@@ -923,72 +1035,7 @@ func applyAgentToolSpec(
 					Target: containerTarget,
 				})
 			}
-
-			var hostBaseRoot *os.Root
-			if len(spec.trustedROOverlays) > 0 {
-				var openErr error
-				hostBaseRoot, openErr = os.OpenRoot(hostBase)
-				if openErr != nil {
-					return nil, fmt.Errorf("open host %s dir: %w", spec.name, openErr)
-				}
-				defer func() { _ = hostBaseRoot.Close() }()
-			}
-			for _, overlay := range spec.trustedROOverlays {
-				src := filepath.Join(hostBase, overlay.name)
-				oInfo, oErr := hostBaseRoot.Lstat(overlay.name)
-				if errors.Is(oErr, os.ErrNotExist) {
-					if overlay.isDir {
-						if mkErr := hostBaseRoot.Mkdir(overlay.name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-							return nil, fmt.Errorf("prepare %s %s overlay dir: %w", spec.name, overlay.name, mkErr)
-						}
-					} else {
-						var placeholder []byte
-						if strings.HasSuffix(overlay.name, ".json") {
-							placeholder = []byte("{}\n")
-						}
-						f, createErr := hostBaseRoot.OpenFile(overlay.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-						if createErr != nil && !errors.Is(createErr, os.ErrExist) {
-							return nil, fmt.Errorf("prepare %s %s overlay file: %w", spec.name, overlay.name, createErr)
-						}
-						if createErr == nil {
-							if len(placeholder) > 0 {
-								if _, wErr := f.Write(placeholder); wErr != nil {
-									_ = f.Close()
-									return nil, fmt.Errorf("write %s %s overlay placeholder: %w", spec.name, overlay.name, wErr)
-								}
-							}
-							if cErr := f.Close(); cErr != nil {
-								return nil, fmt.Errorf("close %s %s overlay placeholder: %w", spec.name, overlay.name, cErr)
-							}
-						}
-					}
-					oInfo, oErr = hostBaseRoot.Lstat(overlay.name)
-				}
-				if oErr != nil {
-					continue
-				}
-				mountSrc := src
-				if oInfo.Mode()&os.ModeSymlink != 0 {
-					resolved, evalErr := filepath.EvalSymlinks(src)
-					if evalErr != nil {
-						continue
-					}
-					resolvedInfo, statErr := os.Stat(resolved)
-					if statErr != nil {
-						continue
-					}
-					oInfo = resolvedInfo
-					mountSrc = resolved
-				}
-				if !oInfo.IsDir() && !oInfo.Mode().IsRegular() {
-					continue
-				}
-				mounts = append(mounts, mountSpec{
-					Source:   mountSrc,
-					Target:   path.Join(containerBase, overlay.name),
-					ReadOnly: true,
-				})
-			}
+			mounts = append(mounts, overlayMounts...)
 
 			for _, extraRO := range spec.trustedExtraRO {
 				src := filepath.Join(hostHome, filepath.FromSlash(extraRO.hostRel))
@@ -1014,7 +1061,7 @@ func applyAgentToolSpec(
 	}
 
 	extraCopies := spec.trustedExtraCopies
-	if isolateAgentState {
+	if effectiveIsolate {
 		extraCopies = spec.isolatedExtraCopies
 	}
 	for _, extra := range extraCopies {

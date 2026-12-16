@@ -40,7 +40,8 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && if ! getent group 1000 >/dev/null; then groupadd -g 1000 work; fi \
   && if ! getent passwd 1000 >/dev/null; then useradd -u 1000 -g 1000 -d /home/work -s /bin/bash -M work; fi \
-  && mkdir -p /dev /home/work /cache /mise/cache /mise/installs /mise/shims /mise/downloads /mise/state
+  && mkdir -p /dev /home/work /cache/mise /cache/pnpm/store /cache/uv /cache/npm /cache/go/pkg/mod /cache/go/build /mise/cache /mise/installs /mise/shims /mise/downloads /mise/state \
+  && chown -R 1000:1000 /cache /home/work
 
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
   && case "${arch}" in \
@@ -105,6 +106,7 @@ RUN --mount=type=secret,id=github_token \
   && if [ -f /mise/mise.lock ]; then chmod 0644 /mise/mise.lock; fi \
   && if [ -d /mise/locks ]; then chmod -R a+rX /mise/locks; fi \
   && chmod -R a+rX /mise \
+  && chown -R 1000:1000 /cache /home/work \
   && chmod -R a+rwX /cache /home/work
 
 WORKDIR /home/work

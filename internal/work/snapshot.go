@@ -314,7 +314,7 @@ func (a *App) newSnapshotRemoveCommand() *cobra.Command {
 				return formatSessionLookupError(sessionRef, err)
 			}
 
-			manifest, err := removeSessionSnapshot(stateRoot, session, snapRef)
+			manifest, updatedSession, err := removeSessionSnapshot(cmd.Context(), store, stateRoot, session, snapRef)
 			if err != nil {
 				return err
 			}
@@ -322,13 +322,13 @@ func (a *App) newSnapshotRemoveCommand() *cobra.Command {
 				return json.NewEncoder(a.out).Encode(snapshotRemoveJSONOutput{
 					ID:          manifest.ID,
 					Label:       manifest.Label,
-					SessionID:   session.ID,
-					SessionName: session.Name,
+					SessionID:   updatedSession.ID,
+					SessionName: updatedSession.Name,
 					Host:        "local",
 					Removed:     true,
 				})
 			}
-			_, _ = fmt.Fprintf(a.out, "Removed snapshot %s for session %s (%s)\n", manifest.ID, session.Name, session.ID)
+			_, _ = fmt.Fprintf(a.out, "Removed snapshot %s for session %s (%s)\n", manifest.ID, updatedSession.Name, updatedSession.ID)
 			return nil
 		},
 	}
@@ -531,6 +531,60 @@ func (a *App) quiesceSessionContainer(
 	}, nil
 }
 
+func checkReposForActiveGitIndexLock(workspacePath string, repos []snapshotRepoRecord) error {
+	wsRoot, err := openRealDirRoot(workspacePath, "session workspace")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	for _, repo := range repos {
+		var repoRoot *os.Root
+		closeRepoRoot := false
+		if repo.WorktreeRel == "" || repo.WorktreeRel == "." {
+			repoRoot = wsRoot
+		} else {
+			sub, subErr := openRealSubpathRoot(wsRoot, repo.WorktreeRel, "repository worktree")
+			if errors.Is(subErr, os.ErrNotExist) {
+				continue
+			}
+			if subErr != nil {
+				return subErr
+			}
+			repoRoot = sub
+			closeRepoRoot = true
+		}
+
+		gitRoot, gitErr := openRealSubdirRoot(repoRoot, ".git", "repository git directory")
+		if gitErr == nil {
+			_, lockErr := gitRoot.Lstat("index.lock")
+			_ = gitRoot.Close()
+			if closeRepoRoot {
+				_ = repoRoot.Close()
+			}
+			if lockErr == nil {
+				return newCLIError(
+					ExitConflict,
+					ErrCodeConflict,
+					fmt.Sprintf("cannot capture snapshot while Git index lock is active in repository %q (.git/index.lock); wait for the in-progress Git command to finish and retry", repo.Name),
+					nil,
+				)
+			}
+			if !errors.Is(lockErr, os.ErrNotExist) {
+				return fmt.Errorf("check Git index lock for %s: %w", repo.Name, lockErr)
+			}
+			continue
+		}
+		if closeRepoRoot {
+			_ = repoRoot.Close()
+		}
+		if errors.Is(gitErr, os.ErrNotExist) {
+			continue
+		}
+	}
+	return nil
+}
+
 func (a *App) saveSessionSnapshot(
 	ctx context.Context,
 	cfg *Config,
@@ -540,10 +594,7 @@ func (a *App) saveSessionSnapshot(
 	label string,
 ) (snapshotManifest, sessionRecord, error) {
 	sessionDir := sessionDirForRecord(stateRoot, session)
-	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
-		return snapshotManifest{}, session, err
-	}
-	unlockSession, err := acquireFileLock(filepath.Join(sessionDir, ".session.lock"))
+	unlockSession, err := acquireSessionLockIfDirExists(stateRoot, session)
 	if err != nil {
 		return snapshotManifest{}, session, err
 	}
@@ -556,6 +607,9 @@ func (a *App) saveSessionSnapshot(
 	session = current
 	if session.Status == sessionStatusArchived {
 		return snapshotManifest{}, session, archivedSessionError(session)
+	}
+	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
+		return snapshotManifest{}, session, err
 	}
 
 	repoInfo, err := os.Lstat(filepath.Clean(session.RepoPath))
@@ -617,6 +671,13 @@ func (a *App) saveSessionSnapshot(
 			_ = resumeContainer()
 		}
 	}()
+	if indexLockErr := checkReposForActiveGitIndexLock(session.RepoPath, repoRecords); indexLockErr != nil {
+		resumed = true
+		if resumeErr := resumeContainer(); resumeErr != nil {
+			return snapshotManifest{}, session, errors.Join(indexLockErr, resumeErr)
+		}
+		return snapshotManifest{}, session, indexLockErr
+	}
 	cloneErr := cloneTreeCoW(session.RepoPath, filepath.Join(stagingDir, snapshotTreeDir))
 	resumed = true
 	resumeErr := resumeContainer()
@@ -877,10 +938,7 @@ func (a *App) restoreSessionSnapshot(
 	force bool,
 ) (snapshotManifest, sessionRecord, error) {
 	sessionDir := sessionDirForRecord(stateRoot, session)
-	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
-		return snapshotManifest{}, session, err
-	}
-	unlockSession, err := acquireFileLock(filepath.Join(sessionDir, ".session.lock"))
+	unlockSession, err := acquireSessionLockIfDirExists(stateRoot, session)
 	if err != nil {
 		return snapshotManifest{}, session, err
 	}
@@ -894,6 +952,27 @@ func (a *App) restoreSessionSnapshot(
 	if session.Status == sessionStatusArchived {
 		return snapshotManifest{}, session, archivedSessionError(session)
 	}
+	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
+		return snapshotManifest{}, session, err
+	}
+
+	unlockExec, execAcquired, lockErr := acquireFileLockNonBlockingIfParentExists(sessionExecLockPath(sessionDir))
+	if lockErr != nil {
+		return snapshotManifest{}, session, lockErr
+	}
+	if !execAcquired {
+		label := strings.TrimSpace(session.Name)
+		if label == "" {
+			label = session.ID
+		}
+		return snapshotManifest{}, session, newCLIError(
+			ExitConflict,
+			ErrCodeConflict,
+			fmt.Sprintf("cannot restore snapshot while an exclusive exec is active: %v", formatExecLeaseContentionError(label, sessionExecLeasePath(sessionDir))),
+			nil,
+		)
+	}
+	defer unlockExec()
 
 	snapshotsDir := sessionSnapshotsDir(stateRoot, session)
 	snapDir, manifest, err := resolveSnapshotInDir(snapshotsDir, snapRef)
@@ -953,6 +1032,7 @@ func (a *App) restoreSessionSnapshot(
 
 	// Require confirmed containerStateMissing or successful rt.Remove BEFORE
 	// swapping workspace directories so bind-mount inodes are never orphaned.
+	var restoreRT containerRuntime
 	wasRunning := false
 	containerRemoved := false
 	if cfg != nil && strings.TrimSpace(session.ContainerName) != "" {
@@ -963,6 +1043,7 @@ func (a *App) restoreSessionSnapshot(
 		if availErr := rt.Available(ctx); availErr != nil {
 			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, availErr)
 		}
+		restoreRT = rt
 		state, stErr := rt.InspectState(ctx, session.ContainerName)
 		if stErr != nil {
 			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container %s before snapshot restore: %w", session.ContainerName, stErr))
@@ -978,6 +1059,7 @@ func (a *App) restoreSessionSnapshot(
 
 	origAttachedRepos := slices.Clone(session.AttachedRepos)
 	origUpdatedAt := session.UpdatedAt
+	origStatus := session.Status
 
 	backupWS, err := stageAndSwapWorkspaceFromSnapshotTree(treeSrc, session.RepoPath)
 	if err != nil {
@@ -989,19 +1071,32 @@ func (a *App) restoreSessionSnapshot(
 		return snapshotManifest{}, session, fmt.Errorf("restore snapshot tree into %s: %w", session.RepoPath, err)
 	}
 
+	containerRestarted := false
 	rollbackRestore := func() {
+		cleanCtx, cancel := newRollbackContext(ctx)
+		defer cancel()
+		if containerRestarted && restoreRT != nil && strings.TrimSpace(session.ContainerName) != "" {
+			_ = restoreRT.Remove(cleanCtx, session.ContainerName)
+			containerRestarted = false
+		}
 		rollbackSwappedWorkspace(session.RepoPath, backupWS)
 		session.AttachedRepos = slices.Clone(origAttachedRepos)
 		session.UpdatedAt = origUpdatedAt
-		cleanCtx, cancel := newRollbackContext(ctx)
-		defer cancel()
 		_ = store.updateSessionAttachedRepos(cleanCtx, session.ID, origAttachedRepos, time.Now())
 		if containerRemoved {
 			session.Status = sessionStatusStopped
 			_ = store.updateSessionStatus(cleanCtx, session.ID, sessionStatusStopped, time.Now())
+		} else {
+			session.Status = origStatus
+			_ = store.updateSessionStatus(cleanCtx, session.ID, origStatus, time.Now())
 		}
 		if cfg != nil {
 			_, _ = writeSessionManifest(stateRoot, cfg, session)
+		}
+		if wasRunning && cfg != nil && strings.TrimSpace(session.ContainerName) != "" {
+			if _, restartErr := a.ensureSessionContainerRunning(cleanCtx, cfg, store, &session, "", io.Discard); restartErr != nil {
+				a.verbosef("rollback restart of container %s after failed snapshot restore failed: %v", session.ContainerName, restartErr)
+			}
 		}
 	}
 
@@ -1011,7 +1106,7 @@ func (a *App) restoreSessionSnapshot(
 		rollbackRestore()
 		return snapshotManifest{}, session, err
 	}
-	if containerRemoved && !wasRunning {
+	if !wasRunning && (containerRemoved || session.Status == sessionStatusRunning) {
 		session.Status = sessionStatusStopped
 		if err := store.updateSessionStatus(ctx, session.ID, sessionStatusStopped, session.UpdatedAt); err != nil {
 			rollbackRestore()
@@ -1024,21 +1119,6 @@ func (a *App) restoreSessionSnapshot(
 			return snapshotManifest{}, session, err
 		}
 	}
-
-	if wasRunning {
-		if _, err := a.ensureSessionContainerRunning(ctx, cfg, store, &session, "", io.Discard); err != nil {
-			rollbackRestore()
-			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("restart container after snapshot restore: %w", err))
-		}
-	} else if session.Status == sessionStatusRunning {
-		// Container was confirmed missing and not restarted; reconcile stored status to stopped.
-		session.Status = sessionStatusStopped
-		if err := store.updateSessionStatus(ctx, session.ID, sessionStatusStopped, time.Now()); err != nil {
-			rollbackRestore()
-			return snapshotManifest{}, session, err
-		}
-	}
-
 	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
 		"snapshot_id": manifest.ID,
 		"label":       manifest.Label,
@@ -1048,28 +1128,53 @@ func (a *App) restoreSessionSnapshot(
 		return snapshotManifest{}, session, err
 	}
 
+	if wasRunning {
+		containerRestarted = true
+		if _, err := a.ensureSessionContainerRunning(ctx, cfg, store, &session, "", io.Discard); err != nil {
+			rollbackRestore()
+			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("restart container after snapshot restore: %w", err))
+		}
+	}
+
 	_ = removeAllWithRetry(backupWS)
 	return manifest, session, nil
 }
 
-func removeSessionSnapshot(stateRoot string, session sessionRecord, snapRef string) (snapshotManifest, error) {
+func removeSessionSnapshot(
+	ctx context.Context,
+	store *stateStore,
+	stateRoot string,
+	session sessionRecord,
+	snapRef string,
+) (snapshotManifest, sessionRecord, error) {
 	sessionDir := sessionDirForRecord(stateRoot, session)
-	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
-		return snapshotManifest{}, err
-	}
-	unlockSession, err := acquireFileLock(filepath.Join(sessionDir, ".session.lock"))
+	unlockSession, err := acquireSessionLockIfDirExists(stateRoot, session)
 	if err != nil {
-		return snapshotManifest{}, err
+		return snapshotManifest{}, session, err
 	}
 	defer unlockSession()
+
+	if store != nil {
+		current, getErr := store.getSession(ctx, session.ID)
+		if getErr != nil {
+			return snapshotManifest{}, session, formatSessionLookupError(session.ID, getErr)
+		}
+		session = current
+		if session.Status == sessionStatusArchived {
+			return snapshotManifest{}, session, archivedSessionError(session)
+		}
+	}
+	if err := ensurePrivateDir(sessionDir, "session directory"); err != nil {
+		return snapshotManifest{}, session, err
+	}
 
 	snapshotsDir := sessionSnapshotsDir(stateRoot, session)
 	snapDir, manifest, err := resolveSnapshotInDir(snapshotsDir, snapRef)
 	if err != nil {
-		return snapshotManifest{}, err
+		return snapshotManifest{}, session, err
 	}
 	if err := removeAllWithRetry(snapDir); err != nil {
-		return snapshotManifest{}, fmt.Errorf("remove snapshot %s: %w", manifest.ID, err)
+		return snapshotManifest{}, session, fmt.Errorf("remove snapshot %s: %w", manifest.ID, err)
 	}
-	return manifest, nil
+	return manifest, session, nil
 }

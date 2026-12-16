@@ -342,7 +342,7 @@ func parsePorcelainZ(raw string) (staged, unstaged, untracked int, changedFiles 
 		}
 		addFile(filePath)
 		// Rename/copy entries carry an extra NUL-terminated original path right after.
-		if x == 'R' || x == 'C' {
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
 			i++
 		}
 	}

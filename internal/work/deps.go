@@ -25,6 +25,7 @@ type depTargetSpec struct {
 	Command        string
 	Paths          []string // paths relative to Dir; empty means discoverNodeModulesPaths
 	ExcludeSubdirs []string // relative subdirs (relative to Dir) excluded from node_modules discovery
+	Trusted        bool     // whether the source repository was trusted when resolving this target
 }
 
 type depManifest struct {
@@ -73,6 +74,8 @@ func builtinDepCommand(mgr builtinDepManager, repoTrusted bool) string {
 
 var depHashSiblingFiles = []string{
 	"mise.toml",
+	".mise.toml",
+	".config/mise.toml",
 	"mise.lock",
 	".python-version",
 	"package.json",
@@ -81,6 +84,8 @@ var depHashSiblingFiles = []string{
 
 var depHashRootToolchainFiles = []string{
 	"mise.toml",
+	".mise.toml",
+	".config/mise.toml",
 	"mise.lock",
 	".python-version",
 }
@@ -165,6 +170,69 @@ func (s fsDepFileSource) readRegularFile(relSlash string) ([]byte, bool, error) 
 	return nil, false, nil
 }
 
+type gitDepFileSource struct {
+	ctx       context.Context
+	repoRoot  string
+	commitSHA string
+}
+
+func (s gitDepFileSource) lsTreeEntry(relSlash string) (mode string, objType string, ok bool, err error) {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return "040000", "tree", true, nil
+	}
+	out, _, lsErr := runGitCapture(s.ctx, s.repoRoot, "ls-tree", s.commitSHA, "--", cleaned)
+	if lsErr != nil {
+		return "", "", false, lsErr
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return "", "", false, nil
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return "", "", false, nil
+	}
+	return fields[0], fields[1], true, nil
+}
+
+func (s gitDepFileSource) hasDir(relSlash string) bool {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return true
+	}
+	_, objType, ok, err := s.lsTreeEntry(cleaned)
+	return err == nil && ok && objType == "tree"
+}
+
+func (s gitDepFileSource) hasRegularFile(relSlash string) bool {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return false
+	}
+	mode, objType, ok, err := s.lsTreeEntry(cleaned)
+	return err == nil && ok && objType == "blob" && (mode == "100644" || mode == "100755")
+}
+
+func (s gitDepFileSource) readRegularFile(relSlash string) ([]byte, bool, error) {
+	cleaned := cleanTargetRelDir(relSlash)
+	if cleaned == "." {
+		return nil, false, nil
+	}
+	mode, objType, ok, err := s.lsTreeEntry(cleaned)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok || objType != "blob" || (mode != "100644" && mode != "100755") {
+		return nil, false, nil
+	}
+	raw, err := runGitRaw(s.ctx, s.repoRoot, "show", s.commitSHA+":"+cleaned)
+	if err != nil {
+		return nil, false, err
+	}
+	return []byte(raw), true, nil
+}
+
 func depRelPath(dir string, rel string) string {
 	cleanedRel := cleanTargetRelDir(rel)
 	cleanedDir := cleanTargetRelDir(dir)
@@ -207,6 +275,7 @@ func resolveRepoDepTargetsFromSourceForTrust(repoRoot string, src depFileSource,
 			Lockfile: mgr.lockfile,
 			Command:  builtinDepCommand(mgr, repoTrusted),
 			Paths:    append([]string(nil), mgr.paths...),
+			Trusted:  repoTrusted,
 		})
 	}
 
@@ -241,6 +310,7 @@ func resolveRepoDepTargetsFromSourceForTrust(repoRoot string, src depFileSource,
 					Lockfile: mgr.lockfile,
 					Command:  builtinDepCommand(mgr, repoTrusted),
 					Paths:    append([]string(nil), mgr.paths...),
+					Trusted:  repoTrusted,
 				})
 			}
 		}
@@ -336,6 +406,11 @@ func computeDepCacheHashFromSource(src depFileSource, spec depTargetSpec, contai
 	}
 
 	writeKV("version", []byte("deps-v3"))
+	trustBoundary := "untrusted"
+	if spec.Trusted {
+		trustBoundary = "trusted"
+	}
+	writeKV("trust", []byte(trustBoundary))
 	writeKV("platform", []byte(currentTargetLinuxPlatform()))
 	writeKV("dir", []byte(spec.Dir))
 	writeKV("workdir", []byte(containerWorkdir))
@@ -792,7 +867,7 @@ func (a *App) hydrateRepoDepsInStage(
 	canBuild := !profile.ReadOnlyWorkspace && !session.Offline && profile.Network != networkNone && rt != nil
 
 	for _, spec := range specs {
-		if err := a.hydrateSingleDepTargetInStage(ctx, cfg, rt, profile, stateRoot, linuxPlatform, imageKey, session, stagedRepoPath, repo, spec, canBuild); err != nil {
+		if err := a.hydrateSingleDepTargetInStage(ctx, cfg, rt, profile, stateRoot, linuxPlatform, imageKey, session, stagedRepoPath, repo, spec, repoTrusted, canBuild); err != nil {
 			return err
 		}
 	}
@@ -811,6 +886,7 @@ func (a *App) hydrateSingleDepTargetInStage(
 	stagedRepoPath string,
 	repo attachedRepo,
 	spec depTargetSpec,
+	repoTrusted bool,
 	canBuild bool,
 ) error {
 	targetRoot := depTargetRootDir(stagedRepoPath, spec.Dir)
@@ -855,7 +931,7 @@ func (a *App) hydrateSingleDepTargetInStage(
 	}
 
 	a.verbosef("deps miss for %s/%s (%s); building in credential-free throwaway container", repo.Name, spec.ID, cacheHash)
-	if buildErr := a.buildDepTargetInEphemeralBuilder(ctx, cfg, rt, profile, stateRoot, session, stagedRepoPath, repo, spec, targetCacheDir, cacheHash); buildErr != nil {
+	if buildErr := a.buildDepTargetInEphemeralBuilder(ctx, cfg, rt, profile, stateRoot, session, stagedRepoPath, repo, spec, targetCacheDir, cacheHash, repoTrusted); buildErr != nil {
 		_, _ = fmt.Fprintf(a.errOut, "warning: dependency caching for %s/%s (%q) failed (%v); continuing without cache\n", repo.Name, spec.ID, spec.Command, buildErr)
 		return nil
 	}
@@ -882,6 +958,7 @@ func (a *App) buildDepTargetInEphemeralBuilder(
 	spec depTargetSpec,
 	targetCacheDir string,
 	cacheHash string,
+	repoTrusted bool,
 ) error {
 	depsRoot := filepath.Join(stateRoot, "deps")
 	if err := os.MkdirAll(depsRoot, 0o700); err != nil {
@@ -922,13 +999,17 @@ func (a *App) buildDepTargetInEphemeralBuilder(
 	if cfg != nil {
 		cacheRoot, _ = cfg.CacheRootPath()
 	}
+	builderProfile := profile
+	if !repoTrusted {
+		builderProfile.IsolateHostAgentState = true
+	}
 	hostHome, _ := os.UserHomeDir()
 	cacheMounts, cacheEnv := discoverHostCacheMounts(cacheMountOptions{
 		HostHome:          hostHome,
 		CacheRootOverride: cacheRoot,
 		StateRoot:         stateRoot,
 		GOOS:              runtime.GOOS,
-		Profile:           profile,
+		Profile:           builderProfile,
 		ContainerHome:     containerHome,
 	})
 	mounts = append(mounts, cacheMounts...)
@@ -939,8 +1020,15 @@ func (a *App) buildDepTargetInEphemeralBuilder(
 		"MISE_SYSTEM_DATA_DIR=" + containerMiseDataDir,
 		"MISE_DATA_DIR=" + sessionMiseDataDir,
 		"MISE_STATE_DIR=" + path.Join(containerHome, ".local", "state", "mise"),
-		"MISE_TRUSTED_CONFIG_PATHS=" + containerRepoPath + ":" + containerHome + ":" + containerMiseDataDir,
 		"PATH=" + path.Join(sessionMiseDataDir, "shims") + ":" + path.Join(containerMiseDataDir, "shims") + ":/usr/local/bin:/usr/bin:/bin",
+	}
+	if repoTrusted {
+		env = append(env, "MISE_TRUSTED_CONFIG_PATHS="+containerRepoPath+":"+containerHome+":"+containerMiseDataDir)
+	} else {
+		env = append(env,
+			"MISE_TRUSTED_CONFIG_PATHS="+containerHome+":"+containerMiseDataDir,
+			"MISE_IGNORED_CONFIG_PATHS="+containerRepoPath,
+		)
 	}
 	env = append(env, cacheEnv...)
 
@@ -961,7 +1049,14 @@ func (a *App) buildDepTargetInEphemeralBuilder(
 		return err
 	}
 
-	builtTargetRoot := depTargetRootDir(buildRepoPath, spec.Dir)
+	builtTargetRoot := buildRepoPath
+	if spec.Dir != "" && spec.Dir != "." {
+		validatedTargetRoot, targetErr := validateSubpathNoSymlinks(buildRepoPath, spec.Dir, true)
+		if targetErr != nil {
+			return fmt.Errorf("validate built dep target dir %s: %w", spec.Dir, targetErr)
+		}
+		builtTargetRoot = validatedTargetRoot
+	}
 	return captureDepCacheFromWorktree(targetCacheDir, spec, cacheHash, builtTargetRoot)
 }
 
@@ -1091,6 +1186,7 @@ type plannedDepRepo struct {
 	Name               string
 	SourcePath         string
 	ContainerWorkdir   string
+	BaseCommit         string
 	HasPreloadedConfig bool
 	ProjectCfg         ProjectConfig
 	RawProjectCfg      []byte
@@ -1132,12 +1228,31 @@ func planDepsForRepos(
 	linuxPlatform := currentTargetLinuxPlatform()
 
 	for _, repo := range repos {
-		src := fsDepFileSource{root: repo.SourcePath}
+		var src depFileSource = fsDepFileSource{root: repo.SourcePath}
+		baseCommit := strings.TrimSpace(repo.BaseCommit)
+		if baseCommit != "" {
+			resolvedCommit, revErr := gitResolveCommit(ctx, repo.SourcePath, baseCommit)
+			if revErr != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, revErr)
+			}
+			baseCommit = resolvedCommit
+			src = gitDepFileSource{
+				ctx:       ctx,
+				repoRoot:  repo.SourcePath,
+				commitSHA: baseCommit,
+			}
+		}
 		var repoProjectCfg ProjectConfig
 		var rawBytes []byte
 		if repo.HasPreloadedConfig {
 			repoProjectCfg = repo.ProjectCfg
 			rawBytes = repo.RawProjectCfg
+		} else if baseCommit != "" {
+			var err error
+			repoProjectCfg, rawBytes, _, err = loadProjectConfigFromGitCommitWithRaw(ctx, repo.SourcePath, baseCommit)
+			if err != nil {
+				return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+			}
 		} else {
 			var err error
 			repoProjectCfg, rawBytes, _, err = loadProjectConfigWithRaw(repo.SourcePath)

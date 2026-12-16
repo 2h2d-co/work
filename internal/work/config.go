@@ -191,6 +191,7 @@ type ProjectConfig struct {
 	CopyIgnored    []string               `toml:"copy_ignored"`
 	Init           []string               `toml:"init"`
 	EnvPassthrough []string               `toml:"env_passthrough"`
+	sourceRoot     string
 }
 
 // ProjectHooksConfig defines lifecycle shell hooks executed inside the session container.
@@ -444,64 +445,32 @@ func loadProjectConfigFromGitCommitWithRaw(ctx context.Context, repoRoot string,
 	return cfg, data, true, nil
 }
 
-// loadProjectConfigWithRawInWorktree safely reads work.toml directly from a
-// session worktree using an FD-pinned *os.Root and O_NOFOLLOW regular-file read
-// so untrusted refs or symlink attacks in a worktree can never escape or inherit
-// the host branch's work.toml.
-func loadProjectConfigWithRawInWorktree(worktreePath string, fallbackRoot string) (ProjectConfig, []byte, bool, error) {
-	trimmedWT := strings.TrimSpace(worktreePath)
-	if trimmedWT == "" {
-		if strings.TrimSpace(fallbackRoot) == "" {
-			return ProjectConfig{}, nil, false, nil
-		}
-		return loadProjectConfigWithRaw(fallbackRoot)
-	}
-	wtRoot, err := openRealDirRoot(trimmedWT, "repository worktree")
-	if err != nil {
-		return ProjectConfig{}, nil, false, err
-	}
-	defer func() { _ = wtRoot.Close() }()
-
-	data, err := readRegularFileInRoot(wtRoot, "work.toml")
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, nil
-	}
-	if errors.Is(err, syscall.ELOOP) {
-		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", filepath.Join(trimmedWT, "work.toml"))
-	}
-	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", filepath.Join(trimmedWT, "work.toml"), err)
-	}
-	cfg, err := parseProjectConfigBytes(trimmedWT, filepath.Join(trimmedWT, "work.toml"), data)
-	if err != nil {
-		return ProjectConfig{}, nil, false, err
-	}
-	return cfg, data, true, nil
-}
-
-// loadAttachedRepoProjectConfigWithRaw loads work.toml from repo.WorktreePath
-// (via *os.Root + O_NOFOLLOW) so checked-out --base refs never inherit main's
-// work.toml. Only when work.toml is absent from the worktree AND the worktree
-// was not created from a different --base commit AND work.toml is untracked at
-// source HEAD does it fall back to an untracked local work.toml in repo.SourcePath.
+// loadAttachedRepoProjectConfigWithRaw loads work.toml strictly from the host
+// source repository (at repo.BaseCommit via git when recorded, falling back to
+// an untracked local work.toml in repo.SourcePath only when BaseCommit is unset
+// or matches source HEAD with no tracked work.toml). It never reads work.toml
+// from container-writable repo.WorktreePath so a running container or forked
+// workspace cannot smuggle unverified hooks under [trust] paths.
 func loadAttachedRepoProjectConfigWithRaw(ctx context.Context, repo attachedRepo) (ProjectConfig, []byte, bool, error) {
-	if strings.TrimSpace(repo.WorktreePath) != "" {
-		cfg, raw, found, err := loadProjectConfigWithRawInWorktree(repo.WorktreePath, "")
-		if err != nil || found {
-			return cfg, raw, found, err
-		}
-	}
 	sourceRoot := strings.TrimSpace(repo.SourcePath)
 	if sourceRoot == "" {
 		return ProjectConfig{}, nil, false, nil
 	}
-	if headSHA, headErr := gitResolveCommit(ctx, sourceRoot, "HEAD"); headErr == nil {
-		if baseCommit := strings.TrimSpace(repo.BaseCommit); baseCommit != "" && baseCommit != headSHA {
-			return ProjectConfig{}, nil, false, nil
+	baseCommit := strings.TrimSpace(repo.BaseCommit)
+	if baseCommit != "" {
+		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, sourceRoot, baseCommit)
+		if err != nil {
+			return ProjectConfig{}, nil, false, err
 		}
-		if out, _, err := runGitCapture(ctx, sourceRoot, "ls-tree", headSHA, "--", "work.toml"); err == nil && strings.TrimSpace(out) != "" {
-			return ProjectConfig{}, nil, false, nil
+		if found {
+			return cfg, raw, true, nil
 		}
+		if headSHA, headErr := gitResolveCommit(ctx, sourceRoot, "HEAD"); headErr == nil && headSHA == baseCommit {
+			if out, _, lsErr := runGitCapture(ctx, sourceRoot, "ls-tree", headSHA, "--", "work.toml"); lsErr == nil && strings.TrimSpace(out) == "" {
+				return loadProjectConfigWithRaw(sourceRoot)
+			}
+		}
+		return ProjectConfig{}, nil, false, nil
 	}
 	return loadProjectConfigWithRaw(sourceRoot)
 }
@@ -589,6 +558,13 @@ func parseProjectConfigBytes(root string, label string, data []byte) (ProjectCon
 	}
 	if _, err := cfg.effectivePorts(); err != nil {
 		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
+	}
+	if trimmedRoot := strings.TrimSpace(root); trimmedRoot != "" {
+		if canonicalRoot, evalErr := evalSymlinksOrAbs(trimmedRoot); evalErr == nil {
+			cfg.sourceRoot = canonicalRoot
+		} else {
+			cfg.sourceRoot = filepath.Clean(trimmedRoot)
+		}
 	}
 	return cfg, nil
 }
@@ -1004,7 +980,7 @@ func validateDepTargetName(name string) error {
 func hasGitPathSegment(relPath string) bool {
 	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath))))
 	for _, seg := range strings.Split(cleaned, "/") {
-		if seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return true
 		}
 	}

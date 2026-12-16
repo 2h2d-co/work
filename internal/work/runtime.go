@@ -94,6 +94,10 @@ type containerPauser interface {
 	UnpauseContainer(ctx context.Context, name string) error
 }
 
+type containerInstanceInspector interface {
+	ContainerInstanceID(ctx context.Context, name string) (string, error)
+}
+
 type containerRuntime interface {
 	Name() string
 	Binary() string
@@ -332,6 +336,18 @@ func (d *dockerRuntime) InspectState(ctx context.Context, name string) (containe
 	default:
 		return containerStateStopped, nil
 	}
+}
+
+func (d *dockerRuntime) ContainerInstanceID(ctx context.Context, name string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
+			return "", nil
+		}
+		return "", newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("docker inspect %s failed: %v: %s", name, err, stderr), err)
+	}
+	return strings.TrimSpace(stdout), nil
 }
 
 func (d *dockerRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
@@ -781,6 +797,71 @@ func (a *appleRuntime) InspectState(ctx context.Context, name string) (container
 		return containerStateMissing, newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("container inspect %s failed: %v: %s", name, err, stderr), err)
 	}
 	return parseAppleInspectState(stdout), nil
+}
+
+func (a *appleRuntime) ContainerInstanceID(ctx context.Context, name string) (string, error) {
+	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+			return "", nil
+		}
+		return "", newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("container inspect %s failed: %v: %s", name, err, stderr), err)
+	}
+	return parseAppleContainerInstanceID(stdout), nil
+}
+
+type appleContainerInstanceEntry struct {
+	ID            string          `json:"id"`
+	StartedDate   json.RawMessage `json:"startedDate"`
+	CreatedDate   json.RawMessage `json:"createdDate"`
+	PID           json.RawMessage `json:"pid"`
+	Configuration struct {
+		ID string `json:"id"`
+	} `json:"configuration"`
+}
+
+func normalizeAppleJSONScalar(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == `""` || trimmed == "0" {
+		return ""
+	}
+	return trimmed
+}
+
+func (e appleContainerInstanceEntry) instanceID() string {
+	started := normalizeAppleJSONScalar(e.StartedDate)
+	created := normalizeAppleJSONScalar(e.CreatedDate)
+	pid := normalizeAppleJSONScalar(e.PID)
+	if started == "" && created == "" && pid == "" {
+		return ""
+	}
+	id := strings.TrimSpace(e.Configuration.ID)
+	if id == "" {
+		id = strings.TrimSpace(e.ID)
+	}
+	return strings.Join([]string{id, started, created, pid}, "|")
+}
+
+func parseAppleContainerInstanceID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return ""
+	}
+	var entries []appleContainerInstanceEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+		for _, entry := range entries {
+			if id := entry.instanceID(); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	var single appleContainerInstanceEntry
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		return single.instanceID()
+	}
+	return ""
 }
 
 func (a *appleRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {

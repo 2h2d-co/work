@@ -38,20 +38,21 @@ func sha256Hex(data []byte) string {
 }
 
 // childRepoConfigRequiresTrust reports whether a child repository's work.toml
-// defines behavior active for child repos (on_attach hooks) that requires
-// explicit user trust. Container-level fields (image, containerfile, shell,
-// runtime, ssh, on_create, on_start) are ignored for child repos and do not
-// require trust.
+// defines behavior active for child repos (on_attach hooks or copy_ignored)
+// that requires explicit user trust. Container-level fields (image,
+// containerfile, shell, runtime, ssh, on_create, on_start) are ignored for
+// child repos and do not require trust.
 func childRepoConfigRequiresTrust(cfg ProjectConfig) bool {
-	return len(cfg.effectiveOnAttachHooks()) > 0
+	return len(cfg.effectiveOnAttachHooks()) > 0 || len(cfg.effectiveCopyIgnored()) > 0
 }
 
 // projectConfigRequiresTrust reports whether a project's work.toml defines
-// executable or privileged behavior (lifecycle hooks/init commands, custom
-// container image/containerfile/shell/runtime/canonical_root/home, or enabling
-// SSH) that requires explicit user trust.
+// executable or privileged behavior (lifecycle hooks/init commands,
+// copy_ignored host file copies, custom container
+// image/containerfile/shell/runtime/canonical_root/home, or enabling SSH) that
+// requires explicit user trust.
 func projectConfigRequiresTrust(cfg ProjectConfig) bool {
-	if cfg.hasConfiguredHooks() {
+	if cfg.hasConfiguredHooks() || len(cfg.effectiveCopyIgnored()) > 0 {
 		return true
 	}
 	if strings.TrimSpace(cfg.Container.Containerfile) != "" ||
@@ -262,7 +263,7 @@ func (a *App) newTrustCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "trust [PATH]",
 		Short:   "Trust a repository's work.toml configuration or list trusted configs",
-		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, or custom container image, shell, runtime, canonical_root, home, SSH, or Containerfile. Defaults to the current directory.",
+		Long:    "Record the SHA-256 hash of a repository's work.toml so work can execute its lifecycle hooks, init commands, copy_ignored host file copies, or custom container image, shell, runtime, canonical_root, home, SSH, or Containerfile. Defaults to the current directory.",
 		Example: "  work trust\n  work trust ~/dev/my-repo\n  work trust --list --json",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

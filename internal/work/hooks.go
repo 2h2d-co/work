@@ -150,17 +150,6 @@ func (a *App) executeHookCommands(
 	return nil
 }
 
-func (a *App) runOnCreateHooks(
-	ctx context.Context,
-	cfg *Config,
-	store *stateStore,
-	rt containerRuntime,
-	session sessionRecord,
-	projectCfg ProjectConfig,
-) error {
-	return a.runOnCreateHooksWithRaw(ctx, cfg, store, rt, session, projectCfg, nil, false)
-}
-
 func (a *App) runOnCreateHooksWithRaw(
 	ctx context.Context,
 	cfg *Config,
@@ -180,17 +169,6 @@ func (a *App) runOnCreateHooksWithRaw(
 		rawProjectCfg,
 		hasRaw,
 	)
-}
-
-func (a *App) runOnStartHooks(
-	ctx context.Context,
-	cfg *Config,
-	store *stateStore,
-	rt containerRuntime,
-	session sessionRecord,
-	projectCfg ProjectConfig,
-) error {
-	return a.runOnStartHooksWithRaw(ctx, cfg, store, rt, session, projectCfg, nil, false)
 }
 
 func (a *App) runOnStartHooksWithRaw(

@@ -18,6 +18,16 @@ const (
 	controlFilesReservedKey   = ".work/control-files"
 )
 
+func hasReservedWorkSegment(relPath string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath))))
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.EqualFold(seg, ".work") {
+			return true
+		}
+	}
+	return false
+}
+
 // initWorkspaceControlGitBaseline creates a detached Git repository at
 // <workspaceDir>/.work/control.git (never creating <workspaceDir>/.git) and
 // commits the initial non-repo workspace control files so status/diff can
@@ -25,14 +35,28 @@ const (
 // This runs strictly inside a host-private staging directory before publication.
 func initWorkspaceControlGitBaseline(ctx context.Context, workspaceDir string, discoveredChildRepos []string) error {
 	cleanWS := filepath.Clean(workspaceDir)
-	controlGitDir := filepath.Join(cleanWS, ".work", "control.git")
-	if err := os.MkdirAll(filepath.Dir(controlGitDir), 0o750); err != nil {
+	controlParentDir := filepath.Join(cleanWS, ".work")
+	if info, lstatErr := os.Lstat(controlParentDir); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("workspace control dir %s must be a real directory", controlParentDir)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("stat workspace control dir: %w", lstatErr)
+	}
+	controlGitDir := filepath.Join(controlParentDir, "control.git")
+	if err := removeAllWithRetry(controlGitDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear existing workspace control git dir: %w", err)
+	}
+	if err := os.MkdirAll(controlParentDir, 0o750); err != nil {
 		return fmt.Errorf("create workspace control dir: %w", err)
 	}
 	if _, err := runGit(ctx, cleanWS, "--git-dir", controlGitDir, "--work-tree", cleanWS, "init"); err != nil {
 		return fmt.Errorf("init workspace control git baseline: %w", err)
 	}
-	_, _, _ = runGitCapture(ctx, cleanWS, "--git-dir", controlGitDir, "config", "--local", "--unset-all", "core.worktree")
+	const minimalControlGitConfig = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+	if err := atomicWritePrivateFile(filepath.Join(controlGitDir, "config"), []byte(minimalControlGitConfig)); err != nil {
+		return fmt.Errorf("write workspace control git config: %w", err)
+	}
 
 	excludeLines := make([]string, 0, len(discoveredChildRepos)+1)
 	excludeLines = append(excludeLines, "/.work/")
@@ -92,9 +116,10 @@ func initWorkspaceControlGitBaseline(ctx context.Context, workspaceDir string, d
 	const addBatchSize = 500
 	for start := 0; start < len(stagedFiles); start += addBatchSize {
 		end := min(start+addBatchSize, len(stagedFiles))
-		addArgs := make([]string, 0, 9+(end-start))
+		addArgs := make([]string, 0, 11+(end-start))
 		addArgs = append(addArgs,
 			"-c", "core.excludesFile=/dev/null",
+			"-c", "core.attributesFile=/dev/null",
 			"--git-dir", controlGitDir,
 			"--work-tree", cleanWS,
 			"add", "-f", "--",
@@ -109,6 +134,7 @@ func initWorkspaceControlGitBaseline(ctx context.Context, workspaceDir string, d
 		ctx,
 		cleanWS,
 		"-c", "core.excludesFile=/dev/null",
+		"-c", "core.attributesFile=/dev/null",
 		"-c", "user.name=work",
 		"-c", "user.email=work@local",
 		"-c", "commit.gpgsign=false",
@@ -186,6 +212,9 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		if hasGitPathSegment(cleaned) {
 			return fmt.Errorf("copy_ignored %q must not reference .git", raw)
 		}
+		if hasReservedWorkSegment(cleaned) {
+			return fmt.Errorf("copy_ignored %q must not reference .work", raw)
+		}
 		if _, dup := seen[cleaned]; dup {
 			continue
 		}
@@ -208,6 +237,12 @@ func copyIgnoredFiles(sourceRoot string, destRoot string, copyEnv bool, extraPat
 		relToSrc, relErr := filepath.Rel(canonicalSource, resolvedSrc)
 		if relErr != nil || relToSrc == "." || relToSrc == ".." || strings.HasPrefix(relToSrc, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("copy_ignored %q resolves outside the project root", raw)
+		}
+		if hasGitPathSegment(relToSrc) {
+			return fmt.Errorf("copy_ignored %q resolves into .git", raw)
+		}
+		if hasReservedWorkSegment(relToSrc) {
+			return fmt.Errorf("copy_ignored %q resolves into .work", raw)
 		}
 		if !copyEnv && isEnvSecretFile(filepath.Base(resolvedSrc)) {
 			continue

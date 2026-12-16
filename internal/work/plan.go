@@ -221,7 +221,8 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 	if err := validateWorkspaceStateSeparation(target.SourcePath, stateRoot, "state.root"); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
-	projectCfg, rawProjectCfg, _, err := loadProjectConfigForTargetAndBaseWithRaw(ctx, target, opts.BaseRef)
+	effectiveConfigRef := effectiveOnConfigRef(ctx, target, opts)
+	projectCfg, rawProjectCfg, _, err := loadProjectConfigForTargetAndBaseWithRaw(ctx, target, effectiveConfigRef)
 	if err != nil {
 		return err
 	}
@@ -272,7 +273,8 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 			Name:               target.Name,
 			SourcePath:         target.SourcePath,
 			ContainerWorkdir:   canonicalPath,
-			HasPreloadedConfig: strings.TrimSpace(opts.BaseRef) != "",
+			BaseCommit:         effectiveConfigRef,
+			HasPreloadedConfig: strings.TrimSpace(effectiveConfigRef) != "",
 			ProjectCfg:         projectCfg,
 			RawProjectCfg:      rawProjectCfg,
 		})
@@ -284,10 +286,13 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 		reposToAttach = append(reposToAttach, selected...)
 		for _, relRepo := range selected {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
+			childTarget := workspaceTarget{SourcePath: sourceRepo, Mode: workspaceModeWorktree}
+			childConfigRef := effectiveOnConfigRef(ctx, childTarget, opts)
 			plannedRepos = append(plannedRepos, plannedDepRepo{
 				Name:             relRepo,
 				SourcePath:       sourceRepo,
 				ContainerWorkdir: path.Join(canonicalPath, relRepo),
+				BaseCommit:       childConfigRef,
 			})
 		}
 	default:
@@ -324,9 +329,10 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 			if repo.SourcePath == target.SourcePath {
 				continue
 			}
-			repoCfg, repoRaw, found, cfgErr := loadProjectConfigWithRaw(repo.SourcePath)
+			childTarget := workspaceTarget{SourcePath: repo.SourcePath, Mode: workspaceModeWorktree}
+			repoCfg, repoRaw, found, cfgErr := loadProjectConfigForTargetAndBaseWithRaw(ctx, childTarget, repo.BaseCommit)
 			if cfgErr != nil {
-				return wrapCLIError(ExitUsage, ErrCodeConfigError, cfgErr)
+				return cfgErr
 			}
 			if !found {
 				continue

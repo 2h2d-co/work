@@ -219,7 +219,7 @@ func (a *App) dispatchRemoteWithOptionsIO(ctx context.Context, host string, inte
 	}
 	protocolArgs := prependClientProtocolArgs(remoteWorkArgs)
 	allocateTTY := interactive && isTerminalReader(stdin)
-	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(protocolArgs))
+	a.verbosef("remote dispatch to %s: %s", cleanHost, formatRemoteWorkCommand(redactRemoteArgsForLog(protocolArgs)))
 
 	bufferStderrOnly := shouldBufferRemoteStderr(remoteWorkArgs)
 	stderrCapture := &cappedBuffer{limit: remoteStderrCaptureLimit}
@@ -489,9 +489,6 @@ func (a *App) maybeForwardCommandRemote(cmd *cobra.Command, posArgs []string) (b
 		sshTarget, forwardAgent, hostRuntime = optionalCfg.ResolveHostAlias(a.host)
 	}
 
-	remoteArgs := buildForwardedCommandArgs(cmd, posArgs, subPath, hostRuntime, onOverrides)
-	interactive := isRemoteCommandInteractive(cmd, topCmd)
-
 	if topCmd == "exec" {
 		statusFD := flagIntValue(cmd, "status-fd")
 		if statusFD < 0 {
@@ -514,6 +511,14 @@ func (a *App) maybeForwardCommandRemote(cmd *cobra.Command, posArgs []string) (b
 			}
 			return true, err
 		}
+		remoteArgs, buildErr := buildForwardedCommandArgs(cmd, posArgs, subPath, hostRuntime, onOverrides)
+		if buildErr != nil {
+			if statusFD > 0 {
+				_ = writeExecStatusFD(statusFD, false, buildErr)
+			}
+			return true, buildErr
+		}
+		interactive := isRemoteCommandInteractive(cmd, topCmd)
 
 		dispatchCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		defer stopSignals()
@@ -550,6 +555,12 @@ func (a *App) maybeForwardCommandRemote(cmd *cobra.Command, posArgs []string) (b
 		return true, a.dispatchRemoteWithOptionsIO(dispatchCtx, sshTarget, interactive, forwardAgent, remoteArgs, execStdin, a.out)
 	}
 
+	remoteArgs, buildErr := buildForwardedCommandArgs(cmd, posArgs, subPath, hostRuntime, onOverrides)
+	if buildErr != nil {
+		return true, buildErr
+	}
+	interactive := isRemoteCommandInteractive(cmd, topCmd)
+
 	jsonMode := flagBoolValue(cmd, "json")
 	if jsonMode && (topCmd != "events" || !flagBoolValue(cmd, "follow")) {
 		return true, a.dispatchRemoteJSONWithOptions(cmd.Context(), sshTarget, sshTarget, forwardAgent, remoteArgs)
@@ -572,13 +583,37 @@ func isRemoteCommandInteractive(cmd *cobra.Command, topCmd string) bool {
 	}
 }
 
+func redactRemoteArgsForLog(args []string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := 0; i < len(out); i++ {
+		if out[i] == "--" {
+			break
+		}
+		if (out[i] == "--env" || out[i] == "-e") && i+1 < len(out) {
+			if eq := strings.IndexByte(out[i+1], '='); eq > 0 {
+				out[i+1] = out[i+1][:eq+1] + "<redacted>"
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(out[i], "--env=") {
+			val := strings.TrimPrefix(out[i], "--env=")
+			if eq := strings.IndexByte(val, '='); eq > 0 {
+				out[i] = "--env=" + val[:eq+1] + "<redacted>"
+			}
+		}
+	}
+	return out
+}
+
 func buildForwardedCommandArgs(
 	cmd *cobra.Command,
 	posArgs []string,
 	subPath []string,
 	hostRuntime string,
 	onOverrides remoteOnAliasOverrides,
-) []string {
+) ([]string, error) {
 	dash := cmd.ArgsLenAtDash()
 	var beforeDash, afterDash []string
 	hasDash := dash >= 0
@@ -600,7 +635,11 @@ func buildForwardedCommandArgs(
 	remoteArgs = append(remoteArgs, subPath...)
 	remoteArgs = append(remoteArgs, beforeDash...)
 
+	var visitErr error
 	cmd.Flags().Visit(func(f *pflag.Flag) {
+		if visitErr != nil {
+			return
+		}
 		switch f.Name {
 		case "host", "config", "client-protocol", "status-fd", "remote-status-file", "cancel-on-stdin-eof", "verbose", "debug":
 			return
@@ -612,7 +651,16 @@ func buildForwardedCommandArgs(
 			}
 		}
 		if sv, ok := f.Value.(pflag.SliceValue); ok {
-			for _, v := range sv.GetSlice() {
+			values := sv.GetSlice()
+			if len(subPath) == 1 && subPath[0] == "exec" && f.Name == "env" {
+				resolved, err := resolveExecEnvFlags(values)
+				if err != nil {
+					visitErr = err
+					return
+				}
+				values = resolved
+			}
+			for _, v := range values {
 				remoteArgs = append(remoteArgs, "--"+f.Name, v)
 			}
 			return
@@ -627,6 +675,9 @@ func buildForwardedCommandArgs(
 		}
 		remoteArgs = append(remoteArgs, "--"+f.Name, f.Value.String())
 	})
+	if visitErr != nil {
+		return nil, visitErr
+	}
 
 	if onOverrides.applied {
 		if strings.TrimSpace(onOverrides.workspacePath) != "" {
@@ -649,7 +700,7 @@ func buildForwardedCommandArgs(
 		remoteArgs = append(remoteArgs, "--")
 		remoteArgs = append(remoteArgs, afterDash...)
 	}
-	return remoteArgs
+	return remoteArgs, nil
 }
 
 func insertFlagBeforeDash(args []string, flagArgs ...string) []string {

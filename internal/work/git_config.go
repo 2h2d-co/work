@@ -104,8 +104,8 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 				continue
 			}
 			srcPath := filepath.Join(hostSSHDir, name)
-			linfo, lerr := os.Lstat(srcPath)
-			if lerr != nil || !linfo.Mode().IsRegular() {
+			sinfo, serr := os.Stat(srcPath)
+			if serr != nil || !sinfo.Mode().IsRegular() {
 				continue
 			}
 			if destSSHRoot == nil {
@@ -155,8 +155,8 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 
 		for _, name := range allowedGitConfigFiles {
 			srcPath := filepath.Join(hostGitConfigDir, name)
-			linfo, lerr := os.Lstat(srcPath)
-			if lerr != nil || !linfo.Mode().IsRegular() {
+			sinfo, serr := os.Stat(srcPath)
+			if serr != nil || !sinfo.Mode().IsRegular() {
 				continue
 			}
 			if name == "config" {

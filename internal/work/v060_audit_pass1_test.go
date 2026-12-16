@@ -282,6 +282,16 @@ func TestPass1CopyIgnoredOsRootContainmentCopyEnvGlobAndChildRepoCopyIgnored(t *
 	if _, err := runCLI("init", "--runtime", "docker"); err != nil {
 		t.Fatal(err)
 	}
+	// Untrusted child repo copy_ignored must be refused with ExitPolicyRefused (7).
+	if _, err := runCLI("on", "child-copy-untrusted", "--workspace", wsRoot, "--workspace-root", "--repos", "api", "--no-deps", "--detach", "--json"); ExitCodeForError(err) != ExitPolicyRefused {
+		t.Fatalf("expected untrusted child repo copy_ignored to fail with exit %d, got err=%v (exit %d)", ExitPolicyRefused, err, ExitCodeForError(err))
+	}
+	if _, err := runCLI("trust", apiRepo); err != nil {
+		t.Fatalf("work trust api failed: %v", err)
+	}
+	if _, err := runCLI("trust", webRepo); err != nil {
+		t.Fatalf("work trust web failed: %v", err)
+	}
 	onOut, err := runCLI("on", "child-copy", "--workspace", wsRoot, "--workspace-root", "--repos", "api", "--no-deps", "--detach", "--json")
 	if err != nil {
 		t.Fatalf("work on failed: %v", err)
@@ -619,17 +629,32 @@ func TestPass1DeltaBundleFetchActiveBranchEmptyAndForce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Empty delta fetch (branch tip == BaseCommit) returns Updated: false with zero error.
+	// 1. First fetch when branch tip == BaseCommit creates the target branch on host
+	// (Updated: true); repeating with no new commits returns Updated: false.
 	emptyFetchOut, err := runCLI("fetch", "delta-sess", "--json")
 	if err != nil {
-		t.Fatalf("empty delta work fetch failed: %v", err)
+		t.Fatalf("initial work fetch failed: %v", err)
 	}
 	var emptyRes fetchSessionOutput
 	if err := json.Unmarshal([]byte(emptyFetchOut), &emptyRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(emptyRes.Repos) != 1 || emptyRes.Repos[0].Updated || emptyRes.Repos[0].Commit != baseSHA {
-		t.Fatalf("expected Updated=false Commit=%s for empty delta fetch, got %+v", baseSHA, emptyRes)
+	if len(emptyRes.Repos) != 1 || !emptyRes.Repos[0].Updated || emptyRes.Repos[0].Commit != baseSHA {
+		t.Fatalf("expected Updated=true Commit=%s for initial fetch creating target branch, got %+v", baseSHA, emptyRes)
+	}
+	if !gitBranchExists(ctx, repo, emptyRes.Repos[0].TargetBranch) {
+		t.Fatalf("expected target branch %q to exist on host after initial fetch", emptyRes.Repos[0].TargetBranch)
+	}
+	noopFetchOut, err := runCLI("fetch", "delta-sess", "--json")
+	if err != nil {
+		t.Fatalf("repeat no-op work fetch failed: %v", err)
+	}
+	var noopRes fetchSessionOutput
+	if err := json.Unmarshal([]byte(noopFetchOut), &noopRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(noopRes.Repos) != 1 || noopRes.Repos[0].Updated || noopRes.Repos[0].Commit != baseSHA || noopRes.Repos[0].PreviousCommit != baseSHA {
+		t.Fatalf("expected Updated=false Commit=%s for repeat no-op fetch, got %+v", baseSHA, noopRes)
 	}
 
 	// 2. Commit on pinned branch -> delta bundle uses ^<baseSHA>.
@@ -671,7 +696,8 @@ func TestPass1DeltaBundleFetchActiveBranchEmptyAndForce(t *testing.T) {
 		t.Fatalf("expected delta bundle create with ^%s, specs=%+v", baseSHA, fakeDocker.ephemeralSpecs)
 	}
 
-	// 3. Switch checked-out branch inside session -> `work fetch` fetches the active branch!
+	// 3. Switch checked-out branch inside session -> `work fetch` bundles the active
+	// branch commits into the recorded session branch (Option A), leaving unrelated host branches untouched.
 	if _, err := runGit(ctx, sess.WorkspacePath, "checkout", "-b", "feature/active"); err != nil {
 		t.Fatal(err)
 	}
@@ -696,11 +722,14 @@ func TestPass1DeltaBundleFetchActiveBranchEmptyAndForce(t *testing.T) {
 	if err := json.Unmarshal([]byte(activeFetchOut), &activeRes); err != nil {
 		t.Fatal(err)
 	}
-	if activeRes.Repos[0].SourceBranch != "feature/active" || activeRes.Repos[0].TargetBranch != "feature/active" || activeRes.Repos[0].Commit != activeSHA {
-		t.Fatalf("expected active branch feature/active fetched, got %+v", activeRes.Repos[0])
+	if activeRes.Repos[0].SourceBranch != "feature/active" || activeRes.Repos[0].TargetBranch != sess.Branch || activeRes.Repos[0].Commit != activeSHA {
+		t.Fatalf("expected active branch feature/active fetched into %s, got %+v", sess.Branch, activeRes.Repos[0])
+	}
+	if gitBranchExists(ctx, repo, "feature/active") {
+		t.Fatal("default work fetch must not create or overwrite unrelated host branch feature/active")
 	}
 
-	// 4. Diverge host feature/active -> non-ff fails with ExitConflict (4), `--force` succeeds!
+	// 4. Diverge host session branch -> non-ff fails with ExitConflict (4), `--force` succeeds!
 	if _, err := runGit(ctx, sess.WorkspacePath, "reset", "--hard", baseSHA); err != nil {
 		t.Fatal(err)
 	}
