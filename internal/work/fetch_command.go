@@ -122,7 +122,7 @@ func validateFetchBranchName(ctx context.Context, repoDir string, branch string)
 	if trimmed == "" {
 		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "branch name must not be empty", nil)
 	}
-	if trimmed == "@" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
+	if trimmed == "@" || trimmed == "HEAD" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
 		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid branch name %q", branch), nil)
 	}
 	if _, err := runGit(ctx, repoDir, "check-ref-format", "refs/heads/"+trimmed); err != nil {

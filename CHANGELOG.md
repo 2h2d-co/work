@@ -28,14 +28,14 @@
 ### Removed
 
 - Remove linked worktree isolation (`--isolation`, `container.isolation`, `[profiles.*] isolation`, `--delete-branch`, and host `.git` read-only overlays), legacy clone mode, and `container.auto_seed` / `--no-seed`.
-- Remove in-container `control_spool` (`/run/work/work-attach`), `work attach --no-restart`, `work snapshot restore --preserve-attached`, `work fork --dirty` / `--branch` / `--no-deps`, built-in Pitchfork proxy registration (`--pitchfork`), custom `[deps]` shell commands, `work kill --exec-id` / `--signal`, and `--client-protocol 1`.
+- Remove in-container `control_spool` (`/run/work/work-attach`), `work attach --no-restart`, `work snapshot restore --preserve-attached`, `work fork --branch` / `--no-deps`, built-in Pitchfork proxy registration (`--pitchfork`), custom `[deps]` shell commands, `work kill --exec-id` / `--signal`, and `--client-protocol 1`.
 
 ### Security
 
 - Eliminate host-side `git` execution on untrusted session workspaces: `work status`, `work diff`, and `work fetch` inspect and bundle session repositories exclusively inside ephemeral `--network none --read-only --cap-drop=ALL` containers, importing bundles on the host with `fetch.fsckObjects=true` and hardened Git config overrides.
 - Write a fresh allowlisted `.git/config` in private clones (filtering non-allowlisted keys, repacking shared-object repos before stripping alternates, and sanitizing initialized submodule configs/hooks/symlinks), reject symlink/escape entries in `copy_ignored` (including `.git`/`.work` and case-insensitive `.env*`), and require `work trust` for `copy_ignored`, `container.canonical_root`, `container.home`, and child-repo `work.toml` settings.
 - Use FD-pinned `O_NOFOLLOW` directory descriptors (`openNoFollowDirFD` / `openRealSubpathDirFD` + `Renameat`) for offline staging publication, failed-attach quarantine, dependency cache capture/apply, and session-home/control-file operations so a running container cannot redirect host writes or renames through planted symlinks (such as `workspace/apps -> ../manifest`).
-- Harden dependency builder containers and runtime boundaries by dropping all capabilities (`--cap-drop=ALL`, `--security-opt no-new-privileges`, `--pids-limit`), pinning `HOME`/`XDG_*`/`MISE_*` paths away from workspace dotfiles, rejecting reserved container paths and mount-option characters, validating `--status-fd` and non-blocking `O_NOFOLLOW` reads, and authenticating `--remote-json-errors` with per-invocation nonce framing.
+- Harden dependency builder containers and runtime boundaries by dropping all capabilities (`--cap-drop=ALL`, `--security-opt no-new-privileges`, `--pids-limit`), pinning `HOME`/`XDG_*`/`MISE_*` paths away from workspace dotfiles, rejecting reserved container paths and mount-option characters, and validating `--status-fd` and non-blocking `O_NOFOLLOW` reads.
 
 ## [0.5.2] - 2026-12-14
 

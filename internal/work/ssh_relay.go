@@ -1,6 +1,7 @@
 package work
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -431,7 +432,7 @@ func sessionSSHEnabled(cfg *Config, session sessionRecord) bool {
 	}
 	var projectCfg ProjectConfig
 	if strings.TrimSpace(session.SourcePath) != "" {
-		if loaded, ok, err := loadProjectConfig(session.SourcePath); err == nil && ok {
+		if loaded, _, ok, err := loadProjectConfigForSessionWithRaw(context.Background(), session); err == nil && ok {
 			projectCfg = loaded
 		}
 	}

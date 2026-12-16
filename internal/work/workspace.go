@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -175,13 +176,21 @@ func sanitizeImageTagSlug(raw string) string {
 }
 
 func deriveProjectContainerImageTag(projectCfg ProjectConfig) string {
+	return deriveProjectContainerImageTagWithDigest(projectCfg, projectCfg.containerfileHash)
+}
+
+func deriveProjectContainerImageTagWithDigest(projectCfg ProjectConfig, contentDigest string) string {
 	cfRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(projectCfg.Container.Containerfile))))
 	root := strings.TrimSpace(projectCfg.sourceRoot)
 	slug := "custom"
 	if root != "" {
 		slug = sanitizeImageTagSlug(filepath.Base(root))
 	}
-	digest := sha256Hex([]byte(root + "\x00" + cfRel))[:8]
+	seed := root + "\x00" + cfRel
+	if trimmedDigest := strings.TrimSpace(contentDigest); trimmedDigest != "" {
+		seed += "\x00" + trimmedDigest
+	}
+	digest := sha256Hex([]byte(seed))[:8]
 	return fmt.Sprintf("work-project:%s-%s", slug, digest)
 }
 
@@ -401,6 +410,18 @@ func populateSessionWorkspace(
 	session *sessionRecord,
 	hydrateDeps func(ctx context.Context, stagedRepoPath string, repo attachedRepo) error,
 ) error {
+	return populateSessionWorkspaceWithVerify(ctx, projectCfg, target, opts, session, nil, hydrateDeps)
+}
+
+func populateSessionWorkspaceWithVerify(
+	ctx context.Context,
+	projectCfg ProjectConfig,
+	target workspaceTarget,
+	opts sessionCreateOptions,
+	session *sessionRecord,
+	verifyRepoConfig func(sourceRepo string, pcfg ProjectConfig, raw []byte, found bool) error,
+	hydrateDeps func(ctx context.Context, stagedRepoPath string, repo attachedRepo) error,
+) error {
 	workspacePath := session.RepoPath
 	sessionDir := filepath.Dir(filepath.Clean(workspacePath))
 	if err := validateWorkspaceStateSeparation(target.SourcePath, sessionDir, "state.root"); err != nil {
@@ -429,6 +450,7 @@ func populateSessionWorkspace(
 			BaseRef:          opts.BaseRef,
 			CopyEnv:          opts.CopyEnv,
 			ExtraCopyIgnored: projectCfg.effectiveCopyIgnored(),
+			VerifyRepoConfig: verifyRepoConfig,
 			HydrateDeps:      hydrateDeps,
 		})
 		if wtErr != nil {
@@ -447,15 +469,16 @@ func populateSessionWorkspace(
 		for _, relRepo := range reposToAttach {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
 			repo, wtErr := materializeRepoOffline(ctx, stageRepoOptions{
-				SessionDir:    sessionDir,
-				WorkspaceRoot: workspacePath,
-				RelRepo:       relRepo,
-				RepoName:      relRepo,
-				SourceRepo:    sourceRepo,
-				Branch:        branch,
-				BaseRef:       opts.BaseRef,
-				CopyEnv:       opts.CopyEnv,
-				HydrateDeps:   hydrateDeps,
+				SessionDir:       sessionDir,
+				WorkspaceRoot:    workspacePath,
+				RelRepo:          relRepo,
+				RepoName:         relRepo,
+				SourceRepo:       sourceRepo,
+				Branch:           branch,
+				BaseRef:          opts.BaseRef,
+				CopyEnv:          opts.CopyEnv,
+				VerifyRepoConfig: verifyRepoConfig,
+				HydrateDeps:      hydrateDeps,
 			})
 			if wtErr != nil {
 				return cleanupWorktrees(wtErr)
@@ -617,6 +640,18 @@ func attachReposToSession(
 	copyEnv bool,
 	hydrateDeps func(ctx context.Context, stagedRepoPath string, repo attachedRepo) error,
 ) ([]attachedRepo, error) {
+	return attachReposToSessionWithVerify(ctx, session, repoNames, branchOverride, copyEnv, nil, hydrateDeps)
+}
+
+func attachReposToSessionWithVerify(
+	ctx context.Context,
+	session *sessionRecord,
+	repoNames []string,
+	branchOverride string,
+	copyEnv bool,
+	verifyRepoConfig func(sourceRepo string, pcfg ProjectConfig, raw []byte, found bool) error,
+	hydrateDeps func(ctx context.Context, stagedRepoPath string, repo attachedRepo) error,
+) ([]attachedRepo, error) {
 	if session.WorkspaceMode != workspaceModeWorkspace {
 		return nil, fmt.Errorf("session %s is a single-repo session (%s); `work attach` applies to whole-workspace sessions", session.ID, session.WorkspaceMode)
 	}
@@ -654,14 +689,15 @@ func attachReposToSession(
 		}
 		sourceRepo := filepath.Join(session.SourcePath, filepath.FromSlash(relRepo))
 		repo, err := materializeRepoOffline(ctx, stageRepoOptions{
-			SessionDir:    sessionDir,
-			WorkspaceRoot: session.RepoPath,
-			RelRepo:       relRepo,
-			RepoName:      relRepo,
-			SourceRepo:    sourceRepo,
-			Branch:        branch,
-			CopyEnv:       copyEnv,
-			HydrateDeps:   hydrateDeps,
+			SessionDir:       sessionDir,
+			WorkspaceRoot:    session.RepoPath,
+			RelRepo:          relRepo,
+			RepoName:         relRepo,
+			SourceRepo:       sourceRepo,
+			Branch:           branch,
+			CopyEnv:          copyEnv,
+			VerifyRepoConfig: verifyRepoConfig,
+			HydrateDeps:      hydrateDeps,
 		})
 		if err != nil {
 			return newlyAttached, err
@@ -941,57 +977,74 @@ func applyAgentToolSpec(
 			if openErr != nil {
 				return nil, fmt.Errorf("open host %s dir: %w", spec.name, openErr)
 			}
+			// Read-only pre-pass over every protected :ro overlay entry BEFORE
+			// creating any missing placeholders so fallback never mutates hostBase.
 			for _, overlay := range spec.trustedROOverlays {
-				src := filepath.Join(hostBase, overlay.name)
 				oInfo, oErr := hostBaseRoot.Lstat(overlay.name)
 				if errors.Is(oErr, os.ErrNotExist) {
-					if overlay.isDir {
-						if mkErr := hostBaseRoot.Mkdir(overlay.name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-							_ = hostBaseRoot.Close()
-							return nil, fmt.Errorf("prepare %s %s overlay dir: %w", spec.name, overlay.name, mkErr)
-						}
-					} else {
-						var placeholder []byte
-						if strings.HasSuffix(overlay.name, ".json") {
-							placeholder = []byte("{}\n")
-						}
-						f, createErr := hostBaseRoot.OpenFile(overlay.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-						if createErr != nil && !errors.Is(createErr, os.ErrExist) {
-							_ = hostBaseRoot.Close()
-							return nil, fmt.Errorf("prepare %s %s overlay file: %w", spec.name, overlay.name, createErr)
-						}
-						if createErr == nil {
-							if len(placeholder) > 0 {
-								if _, wErr := f.Write(placeholder); wErr != nil {
-									_ = f.Close()
-									_ = hostBaseRoot.Close()
-									return nil, fmt.Errorf("write %s %s overlay placeholder: %w", spec.name, overlay.name, wErr)
-								}
-							}
-							if cErr := f.Close(); cErr != nil {
-								_ = hostBaseRoot.Close()
-								return nil, fmt.Errorf("close %s %s overlay placeholder: %w", spec.name, overlay.name, cErr)
-							}
-						}
-					}
-					oInfo, oErr = hostBaseRoot.Lstat(overlay.name)
+					continue
 				}
-				// Fail closed: never mount the parent host dir RW if any
-				// protected :ro overlay entry is missing/unreadable, a symlink
-				// (valid or dangling), or not the expected regular file/dir.
 				if oErr != nil ||
 					oInfo.Mode()&os.ModeSymlink != 0 ||
 					(overlay.isDir && !oInfo.IsDir()) ||
 					(!overlay.isDir && !oInfo.Mode().IsRegular()) {
 					effectiveIsolate = true
-					overlayMounts = nil
 					break
 				}
-				overlayMounts = append(overlayMounts, mountSpec{
-					Source:   src,
-					Target:   path.Join(containerBase, overlay.name),
-					ReadOnly: true,
-				})
+			}
+			if !effectiveIsolate {
+				for _, overlay := range spec.trustedROOverlays {
+					src := filepath.Join(hostBase, overlay.name)
+					oInfo, oErr := hostBaseRoot.Lstat(overlay.name)
+					if errors.Is(oErr, os.ErrNotExist) {
+						if overlay.isDir {
+							if mkErr := hostBaseRoot.Mkdir(overlay.name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+								_ = hostBaseRoot.Close()
+								return nil, fmt.Errorf("prepare %s %s overlay dir: %w", spec.name, overlay.name, mkErr)
+							}
+						} else {
+							var placeholder []byte
+							if strings.HasSuffix(overlay.name, ".json") {
+								placeholder = []byte("{}\n")
+							}
+							f, createErr := hostBaseRoot.OpenFile(overlay.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+							if createErr != nil && !errors.Is(createErr, os.ErrExist) {
+								_ = hostBaseRoot.Close()
+								return nil, fmt.Errorf("prepare %s %s overlay file: %w", spec.name, overlay.name, createErr)
+							}
+							if createErr == nil {
+								if len(placeholder) > 0 {
+									if _, wErr := f.Write(placeholder); wErr != nil {
+										_ = f.Close()
+										_ = hostBaseRoot.Close()
+										return nil, fmt.Errorf("write %s %s overlay placeholder: %w", spec.name, overlay.name, wErr)
+									}
+								}
+								if cErr := f.Close(); cErr != nil {
+									_ = hostBaseRoot.Close()
+									return nil, fmt.Errorf("close %s %s overlay placeholder: %w", spec.name, overlay.name, cErr)
+								}
+							}
+						}
+						oInfo, oErr = hostBaseRoot.Lstat(overlay.name)
+					}
+					// Fail closed: never mount the parent host dir RW if any
+					// protected :ro overlay entry is missing/unreadable, a symlink
+					// (valid or dangling), or not the expected regular file/dir.
+					if oErr != nil ||
+						oInfo.Mode()&os.ModeSymlink != 0 ||
+						(overlay.isDir && !oInfo.IsDir()) ||
+						(!overlay.isDir && !oInfo.Mode().IsRegular()) {
+						effectiveIsolate = true
+						overlayMounts = nil
+						break
+					}
+					overlayMounts = append(overlayMounts, mountSpec{
+						Source:   src,
+						Target:   path.Join(containerBase, overlay.name),
+						ReadOnly: true,
+					})
+				}
 			}
 			_ = hostBaseRoot.Close()
 		}
@@ -1615,8 +1668,8 @@ func buildContainerStartSpec(
 func copyAllowedRegularFilesInRoot(srcDir string, dstRoot *os.Root, allowed []string) error {
 	for _, name := range allowed {
 		srcPath := filepath.Join(srcDir, name)
-		info, err := os.Lstat(srcPath)
-		if errors.Is(err, os.ErrNotExist) {
+		info, err := os.Stat(srcPath)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
 			continue
 		}
 		if err != nil {
@@ -1643,6 +1696,15 @@ func copyAllowedEntriesInRoot(srcDir string, dstRoot *os.Root, allowed []string)
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
+			// Follow user-owned regular-file symlinks (Stow/Nix/chezmoi dotfiles),
+			// matching ~/.config/git/* and ~/.ssh/*.pub.
+			targetInfo, statErr := os.Stat(srcPath)
+			if statErr != nil || !targetInfo.Mode().IsRegular() {
+				continue
+			}
+			if err := copyFileToRoot(srcPath, dstRoot, name, targetInfo.Mode().Perm()); err != nil {
+				return err
+			}
 			continue
 		}
 		if info.IsDir() {

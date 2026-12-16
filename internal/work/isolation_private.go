@@ -414,13 +414,39 @@ func isSafeGitRemoteName(v string) bool {
 	return !strings.ContainsAny(v, ":/\\ \t")
 }
 
+var gitInternalSubdirs = map[string]struct{}{
+	"objects":   {},
+	"refs":      {},
+	"reftable":  {},
+	"hooks":     {},
+	"info":      {},
+	"logs":      {},
+	"worktrees": {},
+	"branches":  {},
+}
+
+func isRegularNonSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
+func isRealDirNonSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
+// isPrivateSubmoduleGitDir identifies an actual Git repository directory under
+// .git/modules (requiring a regular HEAD file, an objects directory, and a
+// refs or reftable directory) so grouped parent directories containing child
+// submodules named "config" or "hooks" are never mistaken for Git dirs.
 func isPrivateSubmoduleGitDir(dir string) bool {
-	for _, marker := range []string{"HEAD", "config", "objects", "refs", "hooks", "config.worktree", "worktrees"} {
-		if _, err := os.Lstat(filepath.Join(dir, marker)); err == nil {
-			return true
-		}
+	if !isRegularNonSymlink(filepath.Join(dir, "HEAD")) {
+		return false
 	}
-	return false
+	if !isRealDirNonSymlink(filepath.Join(dir, "objects")) {
+		return false
+	}
+	return isRealDirNonSymlink(filepath.Join(dir, "refs")) || isRealDirNonSymlink(filepath.Join(dir, "reftable"))
 }
 
 func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstModulesDir string) error {
@@ -435,6 +461,7 @@ func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstMod
 		return nil
 	}
 
+	sanitizedGitDirs := make(map[string]struct{})
 	return filepath.WalkDir(dstModulesDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -442,9 +469,15 @@ func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstMod
 		if p == dstModulesDir || !d.IsDir() {
 			return nil
 		}
+		if _, parentIsGitDir := sanitizedGitDirs[filepath.Dir(p)]; parentIsGitDir {
+			if _, skip := gitInternalSubdirs[d.Name()]; skip {
+				return filepath.SkipDir
+			}
+		}
 		if !isPrivateSubmoduleGitDir(p) {
 			return nil
 		}
+		sanitizedGitDirs[p] = struct{}{}
 
 		rel, relErr := filepath.Rel(dstModulesDir, p)
 		if relErr != nil {
@@ -456,8 +489,6 @@ func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstMod
 			"hooks",
 			"config.worktree",
 			"worktrees",
-			filepath.Join("objects", "info", "alternates"),
-			filepath.Join("objects", "info", "http-alternates"),
 		} {
 			if rmErr := removeAllWithRetry(filepath.Join(p, unsafeEntry)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				return rmErr
@@ -469,10 +500,20 @@ func sanitizePrivateGitModules(ctx context.Context, srcModulesDir string, dstMod
 		if cfgErr := writeAllowlistedPrivateGitConfig(ctx, srcSubDir, p); cfgErr != nil {
 			return cfgErr
 		}
-		if nestedErr := sanitizePrivateGitModules(ctx, filepath.Join(srcSubDir, "modules"), filepath.Join(p, "modules")); nestedErr != nil {
-			return nestedErr
+		if isRealDirNonSymlink(srcSubDir) {
+			if altErr := materializeSharedAlternates(ctx, srcSubDir, p); altErr != nil {
+				return altErr
+			}
 		}
-		return filepath.SkipDir
+		for _, altEntry := range []string{
+			filepath.Join("objects", "info", "alternates"),
+			filepath.Join("objects", "info", "http-alternates"),
+		} {
+			if rmErr := removeAllWithRetry(filepath.Join(p, altEntry)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		return nil
 	})
 }
 

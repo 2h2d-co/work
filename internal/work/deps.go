@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -135,39 +136,89 @@ type fsDepFileSource struct {
 	root string
 }
 
-func (s fsDepFileSource) hasDir(relSlash string) bool {
+func (s fsDepFileSource) openRoot() (*os.Root, error) {
+	return os.OpenRoot(filepath.Clean(s.root))
+}
+
+func (s fsDepFileSource) openParentAndBase(relSlash string) (*os.Root, *os.Root, string, bool) {
 	cleaned := cleanTargetRelDir(relSlash)
 	if cleaned == "." {
-		info, err := os.Stat(s.root)
-		return err == nil && info.IsDir()
+		return nil, nil, "", false
 	}
-	info, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(cleaned)))
-	return err == nil && info.IsDir()
+	root, err := s.openRoot()
+	if err != nil {
+		return nil, nil, "", false
+	}
+	parentRel := path.Dir(cleaned)
+	base := path.Base(cleaned)
+	if parentRel == "." {
+		return root, root, base, true
+	}
+	parentRoot, pErr := openRealSubpathRoot(root, parentRel, "dep path")
+	if pErr != nil {
+		_ = root.Close()
+		return nil, nil, "", false
+	}
+	return root, parentRoot, base, true
+}
+
+func (s fsDepFileSource) hasDir(relSlash string) bool {
+	cleaned := cleanTargetRelDir(relSlash)
+	root, err := s.openRoot()
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	if cleaned == "." {
+		info, statErr := root.Lstat(".")
+		return statErr == nil && info.IsDir()
+	}
+	sub, subErr := openRealSubpathRoot(root, cleaned, "dep dir")
+	if subErr != nil {
+		return false
+	}
+	_ = sub.Close()
+	return true
 }
 
 func (s fsDepFileSource) hasRegularFile(relSlash string) bool {
-	cleaned := cleanTargetRelDir(relSlash)
-	if cleaned == "." {
+	root, parentRoot, base, ok := s.openParentAndBase(relSlash)
+	if !ok {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(cleaned)))
-	return err == nil && info.Mode().IsRegular()
+	defer func() {
+		if parentRoot != root {
+			_ = parentRoot.Close()
+		}
+		_ = root.Close()
+	}()
+	info, err := parentRoot.Lstat(base)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
 
 func (s fsDepFileSource) readRegularFile(relSlash string) ([]byte, bool, error) {
-	cleaned := cleanTargetRelDir(relSlash)
-	if cleaned == "." {
+	root, parentRoot, base, ok := s.openParentAndBase(relSlash)
+	if !ok {
 		return nil, false, nil
 	}
-	fullPath := filepath.Join(s.root, filepath.FromSlash(cleaned))
-	if info, sErr := os.Stat(fullPath); sErr == nil && info.Mode().IsRegular() {
-		data, err := os.ReadFile(filepath.Clean(fullPath))
-		if err != nil {
-			return nil, false, err
+	defer func() {
+		if parentRoot != root {
+			_ = parentRoot.Close()
 		}
-		return data, true, nil
+		_ = root.Close()
+	}()
+	info, err := parentRoot.Lstat(base)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false, nil
 	}
-	return nil, false, nil
+	data, readErr := readRegularFileInRoot(parentRoot, base)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, syscall.ELOOP) {
+			return nil, false, nil
+		}
+		return nil, false, readErr
+	}
+	return data, true, nil
 }
 
 type gitDepFileSource struct {

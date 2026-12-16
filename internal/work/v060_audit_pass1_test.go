@@ -85,19 +85,25 @@ func TestPass1AllowlistedPrivateGitConfigBlocksIncludesFiltersHooksAndExtURLs(t 
 		t.Fatal(err)
 	}
 
-	// Verify host gitHookDisableArgs detects both local and included Git 2.52+ [hook "<name>"] entries.
-	disableArgs := gitHookDisableArgs(ctx, repo)
-	joinedDisable := strings.Join(disableArgs, " ")
-	for _, want := range []string{
-		"hook.localhook.command=",
-		"hook.localhook.event=",
-		"hook.localhook.enabled=false",
-		"hook.inchook.command=",
-		"hook.inchook.event=",
-		"hook.inchook.enabled=false",
+	// Verify host gitHookDisableConfigEntries detects both local and included Git 2.52+ [hook "<name>"] entries.
+	disableEntries, err := gitHookDisableConfigEntries(ctx, repo)
+	if err != nil {
+		t.Fatalf("gitHookDisableConfigEntries failed: %v", err)
+	}
+	gotDisable := make(map[string]string, len(disableEntries))
+	for _, kv := range disableEntries {
+		gotDisable[kv.Key] = kv.Value
+	}
+	for k, wantVal := range map[string]string{
+		"hook.localhook.command": "",
+		"hook.localhook.event":   "",
+		"hook.localhook.enabled": "false",
+		"hook.inchook.command":   "",
+		"hook.inchook.event":     "",
+		"hook.inchook.enabled":   "false",
 	} {
-		if !strings.Contains(joinedDisable, want) {
-			t.Fatalf("gitHookDisableArgs missing %q in %q", want, joinedDisable)
+		if got, ok := gotDisable[k]; !ok || got != wantVal {
+			t.Fatalf("gitHookDisableConfigEntries[%q] = (%q, %v), want (%q, true); all=%+v", k, got, ok, wantVal, disableEntries)
 		}
 	}
 

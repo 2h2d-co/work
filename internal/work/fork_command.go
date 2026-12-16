@@ -223,7 +223,7 @@ func (a *App) runForkLocal(
 	if jsonOutput {
 		buildOut = a.errOut
 	}
-	if err := a.ensureImageReady(setupCtx, rt, cfg, srcSession.Image, srcSession.SourcePath, projectCfg, buildOut); err != nil {
+	if err := a.ensureImageReadyForCommit(setupCtx, rt, cfg, srcSession.Image, srcSession.SourcePath, srcSession.BaseCommit, projectCfg, buildOut); err != nil {
 		return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err)
 	}
 
@@ -336,6 +336,12 @@ func (a *App) runForkLocal(
 	}
 	if len(srcPorts) > 0 {
 		if err := saveSessionPorts(newSessionRoot, srcPorts); err != nil {
+			unlockSrc()
+			return cleanupOnFailure(err)
+		}
+	}
+	if strings.TrimSpace(srcSession.SourcePath) != "" {
+		if err := saveSessionVerifiedProjectConfigWithMeta(newSessionRoot, projectCfg, rawProjectCfg, hasProjectCfg); err != nil {
 			unlockSrc()
 			return cleanupOnFailure(err)
 		}

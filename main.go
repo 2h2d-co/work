@@ -13,9 +13,13 @@ func main() {
 	cmd := work.NewRootCommand(version)
 	executed, err := cmd.ExecuteC()
 	if err != nil {
-		jsonMode := work.CommandRequestedJSON(executed, os.Args[1:])
 		if !work.IsAlreadyReportedError(err) {
-			work.WriteCLIError(os.Stderr, err, jsonMode)
+			jsonMode := work.CommandRequestedJSON(executed, os.Args[1:])
+			if !jsonMode && work.CommandRequestedProgressJSON(executed, os.Args[1:]) {
+				work.WriteProgressTerminalError(os.Stderr, err)
+			} else {
+				work.WriteCLIError(os.Stderr, err, jsonMode)
+			}
 		}
 		os.Exit(work.ExitCodeForError(err))
 	}

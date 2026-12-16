@@ -430,9 +430,10 @@ func initStateDB(db *sql.DB, dbPath string) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_name ON sessions(name) WHERE status != 'archived'`,
 		`CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated_at_unix DESC)`,
 		`CREATE TABLE IF NOT EXISTS trusted_configs (
-	path TEXT PRIMARY KEY,
+	path TEXT NOT NULL,
 	sha256 TEXT NOT NULL,
-	trusted_at TEXT NOT NULL
+	trusted_at TEXT NOT NULL,
+	PRIMARY KEY (path, sha256)
 )`,
 	}
 	for _, statement := range statements {
@@ -913,23 +914,22 @@ func (s *stateStore) deleteSessionWithEvent(
 func (s *stateStore) setTrustedConfig(ctx context.Context, path string, sha256Hash string, trustedAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO trusted_configs(path, sha256, trusted_at)
 VALUES (?, ?, ?)
-ON CONFLICT(path) DO UPDATE SET
-	sha256 = excluded.sha256,
+ON CONFLICT(path, sha256) DO UPDATE SET
 	trusted_at = excluded.trusted_at`, path, sha256Hash, trustedAt.UTC().Format(time.RFC3339))
 	return err
 }
 
-func (s *stateStore) getTrustedConfig(ctx context.Context, path string) (trustedConfigRecord, bool, error) {
-	var rec trustedConfigRecord
-	err := s.db.QueryRowContext(ctx, `SELECT path, sha256, trusted_at FROM trusted_configs WHERE path = ?`, path).
-		Scan(&rec.Path, &rec.SHA256, &rec.TrustedAt)
+func (s *stateStore) hasTrustedConfig(ctx context.Context, path string, sha256Hash string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM trusted_configs WHERE path = ? AND sha256 = ?`, path, sha256Hash).
+		Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
-		return trustedConfigRecord{}, false, nil
+		return false, nil
 	}
 	if err != nil {
-		return trustedConfigRecord{}, false, err
+		return false, err
 	}
-	return rec, true, nil
+	return true, nil
 }
 
 func (s *stateStore) deleteTrustedConfig(ctx context.Context, path string) (bool, error) {
@@ -945,7 +945,7 @@ func (s *stateStore) deleteTrustedConfig(ctx context.Context, path string) (bool
 }
 
 func (s *stateStore) listTrustedConfigs(ctx context.Context) ([]trustedConfigRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT path, sha256, trusted_at FROM trusted_configs ORDER BY path ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT path, sha256, trusted_at FROM trusted_configs ORDER BY path ASC, sha256 ASC`)
 	if err != nil {
 		return nil, err
 	}

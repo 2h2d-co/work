@@ -1,6 +1,7 @@
 package work
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,13 @@ type execLeaseMetadata struct {
 	Owner     string `json:"owner"`
 	HostPID   int    `json:"host_pid"`
 	StartedAt string `json:"started_at"`
+}
+
+type execActiveMarker struct {
+	Owner               string `json:"owner"`
+	HostPID             int    `json:"host_pid"`
+	StartedAt           string `json:"started_at"`
+	ContainerInstanceID string `json:"container_instance_id,omitempty"`
 }
 
 type execLease struct {
@@ -55,11 +63,94 @@ func hasExecActiveMarker(sessionDir string) bool {
 }
 
 func writeExecActiveMarker(sessionDir string, owner string) error {
+	return writeExecActiveMarkerWithInstance(sessionDir, owner, "")
+}
+
+func writeExecActiveMarkerWithInstance(sessionDir string, owner string, containerInstanceID string) error {
 	if strings.TrimSpace(sessionDir) == "" {
 		return nil
 	}
-	payload := fmt.Sprintf("owner=%s pid=%d started=%s\n", strings.TrimSpace(owner), os.Getpid(), time.Now().UTC().Format(time.RFC3339))
-	return atomicWritePrivateFile(sessionExecActivePath(sessionDir), []byte(payload))
+	marker := execActiveMarker{
+		Owner:               strings.TrimSpace(owner),
+		HostPID:             os.Getpid(),
+		StartedAt:           time.Now().UTC().Format(time.RFC3339),
+		ContainerInstanceID: strings.TrimSpace(containerInstanceID),
+	}
+	data, err := json.MarshalIndent(marker, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode exec active marker: %w", err)
+	}
+	data = append(data, '\n')
+	return atomicWritePrivateFile(sessionExecActivePath(sessionDir), data)
+}
+
+func readExecActiveMarker(sessionDir string) (execActiveMarker, bool) {
+	if strings.TrimSpace(sessionDir) == "" {
+		return execActiveMarker{}, false
+	}
+	data, err := os.ReadFile(filepath.Clean(sessionExecActivePath(sessionDir)))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return execActiveMarker{}, false
+		}
+		return execActiveMarker{}, true
+	}
+	var marker execActiveMarker
+	if err := json.Unmarshal(data, &marker); err != nil {
+		// Legacy plain-text marker: treat as active with unknown container instance ID.
+		return execActiveMarker{}, true
+	}
+	marker.ContainerInstanceID = strings.TrimSpace(marker.ContainerInstanceID)
+	return marker, true
+}
+
+func inspectContainerInstanceID(ctx context.Context, rt containerRuntime, containerName string) (string, bool, error) {
+	inspector, ok := rt.(containerInstanceInspector)
+	if !ok {
+		return "", false, nil
+	}
+	id, err := inspector.ContainerInstanceID(ctx, containerName)
+	if err != nil {
+		return "", true, err
+	}
+	return strings.TrimSpace(id), true, nil
+}
+
+func (a *App) recoverInterruptedExecContainer(
+	ctx context.Context,
+	cfg *Config,
+	session sessionRecord,
+	sessionDir string,
+	runtimeOverride string,
+) error {
+	marker, exists := readExecActiveMarker(sessionDir)
+	if !exists {
+		return nil
+	}
+	checkRT, rtErr := a.resolveSessionRuntime(ctx, cfg, session, runtimeOverride)
+	if rtErr != nil {
+		return classifyRuntimeResolveError(rtErr)
+	}
+	if availErr := checkRT.Available(ctx); availErr != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, availErr)
+	}
+	if marker.ContainerInstanceID != "" {
+		currentID, supported, idErr := inspectContainerInstanceID(ctx, checkRT, session.ContainerName)
+		if supported {
+			if idErr != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container from prior unclean exec: %w", idErr))
+			}
+			if currentID == "" || currentID != marker.ContainerInstanceID {
+				removeExecActiveMarker(sessionDir)
+				return nil
+			}
+		}
+	}
+	if rmErr := checkRT.Remove(ctx, session.ContainerName); rmErr != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("clean up container from prior unclean exec: %w", rmErr))
+	}
+	removeExecActiveMarker(sessionDir)
+	return nil
 }
 
 func removeExecActiveMarker(sessionDir string) {

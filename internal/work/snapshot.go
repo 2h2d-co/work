@@ -517,10 +517,34 @@ func (a *App) quiesceSessionContainer(
 			return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("pause running container %s: %w", session.ContainerName, pauseErr))
 		}
 	}
+	stateRoot, stateErr := cfg.StateRootPath()
+	if stateErr != nil {
+		return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, stateErr)
+	}
+	sessionDir := sessionDirForRecord(stateRoot, session)
+	unlockExec, execAcquired, lockErr := acquireFileLockNonBlockingIfParentExists(sessionExecLockPath(sessionDir))
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	if !execAcquired {
+		label := strings.TrimSpace(session.Name)
+		if label == "" {
+			label = session.ID
+		}
+		return nil, newCLIError(
+			ExitConflict,
+			ErrCodeConflict,
+			fmt.Sprintf("cannot quiesce running container without pause support while an exclusive exec is active: %v", formatExecLeaseContentionError(label, sessionExecLeasePath(sessionDir))),
+			nil,
+		)
+	}
 	if err := rt.Remove(ctx, session.ContainerName); err != nil {
+		unlockExec()
 		return nil, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("quiesce running container %s: %w", session.ContainerName, err))
 	}
+	removeExecActiveMarker(sessionDir)
 	return func() error {
+		defer unlockExec()
 		restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		sessCopy := session
@@ -1053,6 +1077,7 @@ func (a *App) restoreSessionSnapshot(
 			if rmErr := rt.Remove(ctx, session.ContainerName); rmErr != nil {
 				return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("remove container %s before snapshot restore: %w", session.ContainerName, rmErr))
 			}
+			removeExecActiveMarker(sessionDir)
 			containerRemoved = true
 		}
 	}
@@ -1119,14 +1144,6 @@ func (a *App) restoreSessionSnapshot(
 			return snapshotManifest{}, session, err
 		}
 	}
-	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
-		"snapshot_id": manifest.ID,
-		"label":       manifest.Label,
-		"repo_count":  len(manifest.Repos),
-	}); err != nil {
-		rollbackRestore()
-		return snapshotManifest{}, session, err
-	}
 
 	if wasRunning {
 		containerRestarted = true
@@ -1134,6 +1151,15 @@ func (a *App) restoreSessionSnapshot(
 			rollbackRestore()
 			return snapshotManifest{}, session, wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("restart container after snapshot restore: %w", err))
 		}
+	}
+
+	if _, err := store.appendEvent(ctx, session.ID, session.Name, eventSnapshotRestored, map[string]any{
+		"snapshot_id": manifest.ID,
+		"label":       manifest.Label,
+		"repo_count":  len(manifest.Repos),
+	}); err != nil {
+		rollbackRestore()
+		return snapshotManifest{}, session, err
 	}
 
 	_ = removeAllWithRetry(backupWS)

@@ -130,14 +130,7 @@ func isProjectConfigTrusted(ctx context.Context, store *stateStore, cfg *Config,
 	if store == nil {
 		return false, nil
 	}
-	rec, ok, err := store.getTrustedConfig(ctx, workTOMLPath)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	return rec.SHA256 == sha256Hex(rawBytes), nil
+	return store.hasTrustedConfig(ctx, workTOMLPath, sha256Hex(rawBytes))
 }
 
 // isRepoTrustedForDeps reports whether repoSourcePath is trusted for automatic

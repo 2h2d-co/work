@@ -152,6 +152,7 @@ type stageRepoOptions struct {
 	BaseRef          string
 	CopyEnv          bool
 	ExtraCopyIgnored []string
+	VerifyRepoConfig func(sourceRepo string, pcfg ProjectConfig, raw []byte, found bool) error
 	HydrateDeps      func(ctx context.Context, stagedRepoPath string, repo attachedRepo) error
 }
 
@@ -239,12 +240,17 @@ func materializeRepoOffline(ctx context.Context, opts stageRepoOptions) (attache
 
 	extraCopyIgnored := opts.ExtraCopyIgnored
 	if extraCopyIgnored == nil {
-		repoCfg, _, found, cfgErr := loadAttachedRepoProjectConfigWithRaw(ctx, repo)
+		repoCfg, repoRaw, found, cfgErr := loadAttachedRepoProjectConfigWithRaw(ctx, repo)
 		if cfgErr != nil {
 			return attachedRepo{}, cfgErr
 		}
 		if found {
 			extraCopyIgnored = repoCfg.effectiveCopyIgnored()
+			if len(extraCopyIgnored) > 0 && opts.VerifyRepoConfig != nil {
+				if err := opts.VerifyRepoConfig(opts.SourceRepo, repoCfg, repoRaw, found); err != nil {
+					return attachedRepo{}, err
+				}
+			}
 		}
 	}
 	if err := copyIgnoredFiles(opts.SourceRepo, stageRepoPath, opts.CopyEnv, extraCopyIgnored); err != nil {

@@ -3,6 +3,7 @@ package work
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -184,14 +185,16 @@ type configFile struct {
 
 // ProjectConfig holds optional per-project or per-workspace settings from work.toml.
 type ProjectConfig struct {
-	Container      ProjectContainerConfig `toml:"container"`
-	Deps           ProjectDepsConfig      `toml:"deps,omitempty"`
-	Hooks          ProjectHooksConfig     `toml:"hooks,omitempty"`
-	Ports          []any                  `toml:"ports,omitempty"`
-	CopyIgnored    []string               `toml:"copy_ignored"`
-	Init           []string               `toml:"init"`
-	EnvPassthrough []string               `toml:"env_passthrough"`
-	sourceRoot     string
+	Container           ProjectContainerConfig `toml:"container"`
+	Deps                ProjectDepsConfig      `toml:"deps,omitempty"`
+	Hooks               ProjectHooksConfig     `toml:"hooks,omitempty"`
+	Ports               []any                  `toml:"ports,omitempty"`
+	CopyIgnored         []string               `toml:"copy_ignored"`
+	Init                []string               `toml:"init"`
+	EnvPassthrough      []string               `toml:"env_passthrough"`
+	sourceRoot          string
+	containerfileHash   string
+	containerfileCommit string
 }
 
 // ProjectHooksConfig defines lifecycle shell hooks executed inside the session container.
@@ -406,6 +409,18 @@ func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) 
 	if err != nil {
 		return ProjectConfig{}, nil, false, err
 	}
+	if cfRel := strings.TrimSpace(cfg.Container.Containerfile); cfRel != "" {
+		if resolved, vErr := validatePathInsideRoot(root, cfRel, "container.containerfile"); vErr == nil {
+			if cfInfo, sErr := os.Lstat(resolved); sErr == nil && cfInfo.Mode()&os.ModeSymlink == 0 && cfInfo.Mode().IsRegular() {
+				if cfFile, oErr := os.OpenFile(filepath.Clean(resolved), os.O_RDONLY|syscall.O_NOFOLLOW, 0); oErr == nil {
+					if cfBytes, rErr := io.ReadAll(cfFile); rErr == nil {
+						cfg.containerfileHash = "sha256:" + sha256Hex(cfBytes)
+					}
+					_ = cfFile.Close()
+				}
+			}
+		}
+	}
 	return cfg, data, true, nil
 }
 
@@ -442,7 +457,119 @@ func loadProjectConfigFromGitCommitWithRaw(ctx context.Context, repoRoot string,
 	if err != nil {
 		return ProjectConfig{}, nil, false, err
 	}
+	if cfRel := strings.TrimSpace(cfg.Container.Containerfile); cfRel != "" {
+		cfg.containerfileCommit = commitSHA
+		cleanCF := filepath.ToSlash(filepath.Clean(filepath.FromSlash(cfRel)))
+		if cfOut, _, cfErr := runGitCapture(ctx, repoRoot, "ls-tree", commitSHA, "--", cleanCF); cfErr == nil {
+			cfFields := strings.Fields(strings.TrimSpace(cfOut))
+			if len(cfFields) >= 3 && cfFields[1] == "blob" && (cfFields[0] == "100644" || cfFields[0] == "100755") {
+				cfg.containerfileHash = "blob:" + cfFields[2]
+			}
+		}
+	}
 	return cfg, data, true, nil
+}
+
+const sessionProjectConfigFileName = "project-work.json"
+
+type persistedSessionProjectConfig struct {
+	Found             bool   `json:"found"`
+	Raw               []byte `json:"raw,omitempty"`
+	Commit            string `json:"commit,omitempty"`
+	ContainerfileHash string `json:"containerfile_hash,omitempty"`
+}
+
+// sessionVerifiedProjectConfigPath returns the host-private path inside
+// sessionDir (outside the container-mounted manifest/ directory) where the
+// session's verified work.toml bytes are persisted for restarts and forks.
+func sessionVerifiedProjectConfigPath(sessionDir string) string {
+	return filepath.Join(filepath.Clean(sessionDir), sessionProjectConfigFileName)
+}
+
+func saveSessionVerifiedProjectConfig(sessionDir string, raw []byte, found bool) error {
+	return saveSessionVerifiedProjectConfigWithMeta(sessionDir, ProjectConfig{}, raw, found)
+}
+
+func saveSessionVerifiedProjectConfigWithMeta(sessionDir string, projectCfg ProjectConfig, raw []byte, found bool) error {
+	if strings.TrimSpace(sessionDir) == "" {
+		return errors.New("session directory is required to save project config")
+	}
+	env := persistedSessionProjectConfig{
+		Found: found,
+	}
+	if found {
+		env.Raw = raw
+		env.Commit = strings.TrimSpace(projectCfg.containerfileCommit)
+		env.ContainerfileHash = strings.TrimSpace(projectCfg.containerfileHash)
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("encode verified session project config: %w", err)
+	}
+	return atomicWritePrivateFile(sessionVerifiedProjectConfigPath(sessionDir), append(data, '\n'))
+}
+
+func loadSessionVerifiedProjectConfig(sessionDir string, sourceRoot string) (ProjectConfig, []byte, bool, bool, error) {
+	if strings.TrimSpace(sessionDir) == "" {
+		return ProjectConfig{}, nil, false, false, nil
+	}
+	dirRoot, err := os.OpenRoot(filepath.Clean(sessionDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, nil, false, false, nil
+	}
+	if err != nil {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("open session directory %s: %w", sessionDir, err)
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	p := sessionVerifiedProjectConfigPath(sessionDir)
+	info, err := dirRoot.Lstat(sessionProjectConfigFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, nil, false, false, nil
+	}
+	if err != nil {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("stat persisted project config %s: %w", p, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("refuse symlinked persisted project config %s", p)
+	}
+	if !info.Mode().IsRegular() {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("persisted project config %s must be a regular file", p)
+	}
+	data, err := readRegularFileInRoot(dirRoot, sessionProjectConfigFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectConfig{}, nil, false, false, nil
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("refuse symlinked persisted project config %s", p)
+	}
+	if err != nil {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("read persisted project config %s: %w", p, err)
+	}
+	var env persistedSessionProjectConfig
+	if err := json.Unmarshal(data, &env); err != nil {
+		return ProjectConfig{}, nil, false, false, fmt.Errorf("decode persisted project config %s: %w", p, err)
+	}
+	if !env.Found {
+		return ProjectConfig{}, nil, false, true, nil
+	}
+	cfg, err := parseProjectConfigBytes(sourceRoot, p, env.Raw)
+	if err != nil {
+		return ProjectConfig{}, nil, false, false, err
+	}
+	cfg.containerfileCommit = strings.TrimSpace(env.Commit)
+	cfg.containerfileHash = strings.TrimSpace(env.ContainerfileHash)
+	return cfg, env.Raw, true, true, nil
+}
+
+func sessionDirFromRecord(session sessionRecord) string {
+	if p := strings.TrimSpace(session.RepoPath); p != "" {
+		return filepath.Dir(filepath.Clean(p))
+	}
+	if p := strings.TrimSpace(session.HomePath); p != "" {
+		return filepath.Dir(filepath.Clean(p))
+	}
+	return ""
 }
 
 // loadAttachedRepoProjectConfigWithRaw loads work.toml strictly from the host
@@ -485,16 +612,35 @@ func loadProjectConfigForTargetWithRaw(target workspaceTarget) (ProjectConfig, [
 
 func loadProjectConfigForTargetAndBaseWithRaw(ctx context.Context, target workspaceTarget, baseRef string) (ProjectConfig, []byte, bool, error) {
 	trimmedBase := strings.TrimSpace(baseRef)
-	if target.Mode == workspaceModeWorktree && trimmedBase != "" {
-		baseCommit, err := gitResolveCommit(ctx, target.SourcePath, trimmedBase)
-		if err != nil {
-			return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	if target.Mode == workspaceModeWorktree {
+		var baseCommit string
+		var headSHA string
+		if trimmedBase != "" {
+			var err error
+			baseCommit, err = gitResolveCommit(ctx, target.SourcePath, trimmedBase)
+			if err != nil {
+				return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+			}
+			if h, headErr := gitResolveCommit(ctx, target.SourcePath, "HEAD"); headErr == nil {
+				headSHA = h
+			}
+		} else if h, headErr := gitResolveCommit(ctx, target.SourcePath, "HEAD"); headErr == nil {
+			baseCommit = h
+			headSHA = h
 		}
-		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, target.SourcePath, baseCommit)
-		if err != nil {
-			return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+		if baseCommit != "" {
+			cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, target.SourcePath, baseCommit)
+			if err != nil {
+				return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+			}
+			if found {
+				return cfg, raw, true, nil
+			}
+			if headSHA != "" && headSHA == baseCommit {
+				return loadProjectConfigForTargetWithRaw(target)
+			}
+			return ProjectConfig{}, nil, false, nil
 		}
-		return cfg, raw, found, nil
 	}
 	return loadProjectConfigForTargetWithRaw(target)
 }
@@ -503,6 +649,15 @@ func loadProjectConfigForSessionWithRaw(ctx context.Context, session sessionReco
 	sourcePath := strings.TrimSpace(session.SourcePath)
 	if sourcePath == "" {
 		return ProjectConfig{}, nil, false, nil
+	}
+	if sessionDir := sessionDirFromRecord(session); sessionDir != "" {
+		cfg, raw, found, persisted, err := loadSessionVerifiedProjectConfig(sessionDir, sourcePath)
+		if err != nil {
+			return ProjectConfig{}, nil, false, err
+		}
+		if persisted {
+			return cfg, raw, found, nil
+		}
 	}
 	if session.WorkspaceMode == workspaceModeWorktree && strings.TrimSpace(session.BaseCommit) != "" {
 		baseCommit := strings.TrimSpace(session.BaseCommit)
@@ -513,10 +668,10 @@ func loadProjectConfigForSessionWithRaw(ctx context.Context, session sessionReco
 		if found {
 			return cfg, raw, true, nil
 		}
-		if headSHA, headErr := gitResolveCommit(ctx, sourcePath, "HEAD"); headErr == nil && headSHA == baseCommit {
-			if lsOut, _, lsErr := runGitCapture(ctx, sourcePath, "ls-tree", headSHA, "--", "work.toml"); lsErr == nil && strings.TrimSpace(lsOut) == "" {
-				return loadProjectConfigWithRaw(sourcePath)
-			}
+		// Fallback for untracked personal work.toml when work.toml is untracked at
+		// both BaseCommit (already verified above) and host HEAD.
+		if lsOut, _, lsErr := runGitCapture(ctx, sourcePath, "ls-tree", "HEAD", "--", "work.toml"); lsErr == nil && strings.TrimSpace(lsOut) == "" {
+			return loadProjectConfigWithRaw(sourcePath)
 		}
 		return ProjectConfig{}, nil, false, nil
 	}

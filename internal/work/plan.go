@@ -103,15 +103,22 @@ func checkImageBuildNeeded(
 	sourceRoot string,
 	projectCfg ProjectConfig,
 ) (bool, string, error) {
+	cfRel := strings.TrimSpace(projectCfg.Container.Containerfile)
 	containerfile := ""
-	if strings.TrimSpace(projectCfg.Container.Containerfile) != "" {
-		resolved, err := validatePathInsideRoot(sourceRoot, projectCfg.Container.Containerfile, "container.containerfile")
-		if err != nil {
-			return false, "", wrapCLIError(ExitPolicyRefused, ErrCodePolicyRefused, err)
+	if cfRel != "" {
+		if commitSHA := strings.TrimSpace(projectCfg.containerfileCommit); commitSHA != "" {
+			if err := validateContainerfileInCommit(ctx, sourceRoot, commitSHA, cfRel); err != nil {
+				return false, "", wrapCLIError(ExitPolicyRefused, ErrCodePolicyRefused, err)
+			}
+		} else {
+			resolved, err := validatePathInsideRoot(sourceRoot, cfRel, "container.containerfile")
+			if err != nil {
+				return false, "", wrapCLIError(ExitPolicyRefused, ErrCodePolicyRefused, err)
+			}
+			containerfile = resolved
 		}
-		containerfile = resolved
 	}
-	if containerfile == "" && image != defaultBuiltImage {
+	if cfRel == "" && image != defaultBuiltImage {
 		return false, "", nil
 	}
 	if rt == nil {
@@ -180,7 +187,42 @@ func planAttachRepos(session sessionRecord, repoNames []string) ([]string, []str
 	return toAttach, alreadyAttached, nil
 }
 
+func validateBranchBaseConflict(ctx context.Context, repoPath string, branch string, baseRef string) error {
+	trimmedBranch := strings.TrimSpace(branch)
+	trimmedBase := strings.TrimSpace(baseRef)
+	if trimmedBranch == "" || trimmedBase == "" {
+		return nil
+	}
+	if !gitBranchExists(ctx, repoPath, trimmedBranch) {
+		return nil
+	}
+	branchCommit, err := gitResolveCommit(ctx, repoPath, "refs/heads/"+trimmedBranch)
+	if err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	resolvedBase, err := gitResolveCommit(ctx, repoPath, trimmedBase)
+	if err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if branchCommit != resolvedBase {
+		return newCLIError(
+			ExitConflict,
+			ErrCodeConflict,
+			fmt.Sprintf(
+				"branch %q already exists at %s, which conflicts with --base %q (%s)",
+				trimmedBranch,
+				shortCommitSHA(branchCommit),
+				trimmedBase,
+				shortCommitSHA(resolvedBase),
+			),
+			nil,
+		)
+	}
+	return nil
+}
+
 func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreateOptions, jsonOutput bool) error {
+	ctx = withNoLazyFetch(ctx)
 	resolvedProf, err := resolveProfile(cfg, opts.Profile)
 	if err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
@@ -220,6 +262,11 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 	}
 	if err := validateWorkspaceStateSeparation(target.SourcePath, stateRoot, "state.root"); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if target.Mode == workspaceModeWorktree {
+		if err := validateBranchBaseConflict(ctx, target.SourcePath, opts.Branch, opts.BaseRef); err != nil {
+			return err
+		}
 	}
 	effectiveConfigRef := effectiveOnConfigRef(ctx, target, opts)
 	projectCfg, rawProjectCfg, _, err := loadProjectConfigForTargetAndBaseWithRaw(ctx, target, effectiveConfigRef)
@@ -286,6 +333,9 @@ func (a *App) runOnPlanLocal(ctx context.Context, cfg *Config, opts sessionCreat
 		reposToAttach = append(reposToAttach, selected...)
 		for _, relRepo := range selected {
 			sourceRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
+			if err := validateBranchBaseConflict(ctx, sourceRepo, opts.Branch, opts.BaseRef); err != nil {
+				return err
+			}
 			childTarget := workspaceTarget{SourcePath: sourceRepo, Mode: workspaceModeWorktree}
 			childConfigRef := effectiveOnConfigRef(ctx, childTarget, opts)
 			plannedRepos = append(plannedRepos, plannedDepRepo{
@@ -533,9 +583,11 @@ func (a *App) runAttachPlanLocal(
 	cfg *Config,
 	sessionRef string,
 	repos []string,
+	branch string,
 	noDeps bool,
 	jsonOutput bool,
 ) error {
+	ctx = withNoLazyFetch(ctx)
 	stateRoot, err := cfg.StateRootPath()
 	if err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
@@ -578,6 +630,7 @@ func (a *App) runAttachPlanLocal(
 			Name:             relRepo,
 			SourcePath:       sourceRepo,
 			ContainerWorkdir: path.Join(session.ContainerProjectPath, relRepo),
+			BaseCommit:       effectiveAttachConfigRef(ctx, sourceRepo, branch, session),
 		})
 	}
 	resolvedProf, err := resolveProfile(cfg, session.Profile)

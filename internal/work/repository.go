@@ -57,6 +57,31 @@ type repoDiffOutput struct {
 	ChangedControlFiles []string `json:"changed_control_files,omitempty"`
 }
 
+type gitNoLazyFetchContextKey struct{}
+
+// withNoLazyFetch returns a context instructing host Git invocations to set
+// GIT_NO_LAZY_FETCH=1 so read-only queries (such as --plan) never trigger
+// promisor fetches or mutate partial-clone object stores.
+func withNoLazyFetch(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, gitNoLazyFetchContextKey{}, true)
+}
+
+func isNoLazyFetchContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(gitNoLazyFetchContextKey{}).(bool)
+	return v
+}
+
+type gitConfigKV struct {
+	Key   string
+	Value string
+}
+
 // safeGitEnv returns a minimal hardened environment for host-side Git commands
 // executed strictly on trusted host source repositories or host-private staging
 // directories (never on container-writable session workspaces).
@@ -108,6 +133,61 @@ func safeGitEnv() []string {
 	return env
 }
 
+func safeGitEnvForContext(ctx context.Context) []string {
+	env := safeGitEnv()
+	if !isNoLazyFetchContext(ctx) {
+		return env
+	}
+	filtered := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_NO_LAZY_FETCH=") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return append(filtered, "GIT_NO_LAZY_FETCH=1")
+}
+
+// appendGitConfigEnv merges key/value Git config overrides into env using
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<N> / GIT_CONFIG_VALUE_<N>. Unlike CLI -c
+// flags, GIT_CONFIG_KEY_<N> does not split subsection names on '=' (e.g.
+// [hook "x=y"]). Fails closed if any key or value cannot be represented in an
+// environment variable.
+func appendGitConfigEnv(env []string, pairs []gitConfigKV) ([]string, error) {
+	if len(pairs) == 0 {
+		return env, nil
+	}
+	existingCount := 0
+	out := make([]string, 0, len(env)+len(pairs)*2+1)
+	for _, entry := range env {
+		if rawCount, ok := strings.CutPrefix(entry, "GIT_CONFIG_COUNT="); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(rawCount))
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid existing GIT_CONFIG_COUNT %q", rawCount)
+			}
+			existingCount = n
+			continue
+		}
+		out = append(out, entry)
+	}
+	idx := existingCount
+	for _, kv := range pairs {
+		if kv.Key == "" || strings.ContainsAny(kv.Key, "\x00\r\n") {
+			return nil, fmt.Errorf("refuse unrepresentable git config key %q in GIT_CONFIG_KEY", kv.Key)
+		}
+		if strings.ContainsRune(kv.Value, '\x00') {
+			return nil, fmt.Errorf("refuse NUL byte in git config value for %q", kv.Key)
+		}
+		out = append(out,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", idx, kv.Key),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", idx, kv.Value),
+		)
+		idx++
+	}
+	out = append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", idx))
+	return out, nil
+}
+
 func gitArgsNoHooks(args ...string) []string {
 	out := make([]string, 0, len(args)+8)
 	out = append(out,
@@ -140,35 +220,41 @@ func isMutatingGitSubcommand(args []string) bool {
 	return false
 }
 
-// gitHookDisableArgs enumerates any local or included Git 2.52+ [hook "<name>"]
-// entries in dir and returns CLI `-c` overrides that neutralize every entry's
-// command, event, and enabled flag without executing hooks.
-func gitHookDisableArgs(ctx context.Context, dir string) []string {
+// gitHookDisableConfigEntries enumerates any local or included Git 2.52+
+// [hook "<name>"] entries in dir and returns GIT_CONFIG_KEY/VALUE overrides
+// that neutralize every entry's command, event, and enabled flag without
+// executing hooks (including subsection names containing '=').
+func gitHookDisableConfigEntries(ctx context.Context, dir string) ([]gitConfigKV, error) {
 	if strings.TrimSpace(dir) == "" {
-		return nil
+		return nil, nil
 	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	err := runProcess(ctx, "git", gitArgsNoHooks("config", "--includes", "--list", "--name-only", "-z"), processOptions{
+	if runProcess(ctx, "git", gitArgsNoHooks("config", "--includes", "--list", "--name-only", "-z"), processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    safeGitEnvForContext(ctx),
 		Stdout: &stdout,
 		Stderr: &stderr,
-	})
-	if err != nil {
-		return nil
+	}) == nil {
+		return buildGitHookDisableConfigEntries(parseNullSeparatedGitConfigKeys(stdout.String()))
 	}
-	keys := parseNullSeparatedGitConfigKeys(stdout.String())
+	return nil, nil
+}
+
+func buildGitHookDisableConfigEntries(keys []string) ([]gitConfigKV, error) {
 	if len(keys) == 0 {
-		return nil
+		return nil, nil
 	}
 	seenFriendly := make(map[string]struct{})
 	seenPlain := make(map[string]struct{})
-	var out []string
+	var out []gitConfigKV
 	for _, key := range keys {
 		lower := strings.ToLower(key)
 		if !strings.HasPrefix(lower, "hook.") {
 			continue
+		}
+		if strings.ContainsAny(key, "\x00\r\n") {
+			return nil, fmt.Errorf("refuse unrepresentable git hook config key %q", key)
 		}
 		firstDot := strings.IndexByte(key, '.')
 		lastDot := strings.LastIndexByte(key, '.')
@@ -182,32 +268,39 @@ func gitHookDisableArgs(ctx context.Context, dir string) []string {
 			}
 			seenFriendly[friendly] = struct{}{}
 			out = append(out,
-				"-c", "hook."+friendly+".command=",
-				"-c", "hook."+friendly+".event=",
-				"-c", "hook."+friendly+".enabled=false",
+				gitConfigKV{Key: "hook." + friendly + ".command", Value: ""},
+				gitConfigKV{Key: "hook." + friendly + ".event", Value: ""},
+				gitConfigKV{Key: "hook." + friendly + ".enabled", Value: "false"},
 			)
 		} else if firstDot > 0 {
 			if _, dup := seenPlain[lower]; dup {
 				continue
 			}
 			seenPlain[lower] = struct{}{}
-			out = append(out, "-c", key+"=")
+			out = append(out, gitConfigKV{Key: key, Value: ""})
 		}
 	}
-	return out
+	return out, nil
 }
 
 func runGitCapture(ctx context.Context, dir string, args ...string) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	fullArgs := gitArgsNoHooks()
+	env := safeGitEnvForContext(ctx)
 	if isMutatingGitSubcommand(args) {
-		fullArgs = append(fullArgs, gitHookDisableArgs(ctx, dir)...)
+		hookEntries, hookErr := gitHookDisableConfigEntries(ctx, dir)
+		if hookErr != nil {
+			return "", "", hookErr
+		}
+		var envErr error
+		env, envErr = appendGitConfigEnv(env, hookEntries)
+		if envErr != nil {
+			return "", "", envErr
+		}
 	}
-	fullArgs = append(fullArgs, args...)
-	err := runProcess(ctx, "git", fullArgs, processOptions{
+	err := runProcess(ctx, "git", gitArgsNoHooks(args...), processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    env,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -228,9 +321,21 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
+	env := safeGitEnvForContext(ctx)
+	if isMutatingGitSubcommand(args) {
+		hookEntries, hookErr := gitHookDisableConfigEntries(ctx, dir)
+		if hookErr != nil {
+			return "", hookErr
+		}
+		var envErr error
+		env, envErr = appendGitConfigEnv(env, hookEntries)
+		if envErr != nil {
+			return "", envErr
+		}
+	}
 	err := runProcess(ctx, "git", gitArgsNoHooks(args...), processOptions{
 		Dir:    dir,
-		Env:    safeGitEnv(),
+		Env:    env,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -254,11 +359,7 @@ func parseNullSeparatedGitConfigKeys(raw string) []string {
 		if entry == "" {
 			continue
 		}
-		key, _, _ := strings.Cut(entry, "\n")
-		key = strings.TrimSpace(key)
-		if key != "" {
-			keys = append(keys, key)
-		}
+		keys = append(keys, entry)
 	}
 	return keys
 }
