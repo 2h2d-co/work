@@ -500,6 +500,12 @@ func TestExporterFixedMountRootSymlinkRefusalAndContainerfiles(t *testing.T) {
 	if gotLinuxUser := containerUserForOS(runtimeDocker, "linux", 1000, 1000); gotLinuxUser != "1000:1000" {
 		t.Fatalf("containerUserForOS(docker, linux, 1000, 1000) = %q, want 1000:1000", gotLinuxUser)
 	}
+	if gotDarwinUser := containerUserForOS(runtimeDocker, "darwin", 501, 20); gotDarwinUser != "" {
+		t.Fatalf("containerUserForOS(docker, darwin, 501, 20) = %q, want empty", gotDarwinUser)
+	}
+	if gotAppleUser := containerUserForOS(runtimeApple, "linux", 1000, 1000); gotAppleUser != "" {
+		t.Fatalf("containerUserForOS(apple, linux, 1000, 1000) = %q, want empty", gotAppleUser)
+	}
 
 	// Symlinked relative repo path must be refused.
 	outside := filepath.Join(tmp, "outside-repo")
