@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - Add pure-Go (`CGO_ENABLED=0`) filesystem-native session store under `<state.root>/sessions/<name>/` (`session.json` with 128-bit `session_id`, `workspace/`, `home/`, `review/`) with host-private `.stage-*` atomic publication, store-level per-session advisory `flock` locking (`<state.root>/locks/<name>.lock`), and container ownership labels (`work.session.id`, `work.session.name`, `work.state.root`).
