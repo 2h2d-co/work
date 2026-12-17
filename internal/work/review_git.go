@@ -1012,12 +1012,16 @@ func fetchReposViaExporter(
 	// Phase 2: Pure-plumbing unbundle & authoritative fast-forward verification
 	// across all selected repos BEFORE updating ANY host branch ref.
 	for _, p := range prepared {
-		if _, err := runGit(ctx, p.repo.SourcePath,
-			"-c", "transfer.fsckObjects=true",
-			"-c", "fetch.fsckObjects=true",
-			"bundle", "unbundle", p.bundlePath,
-		); err != nil {
-			return nil, wrapGitPrepError(fmt.Sprintf("unbundle %s into %s", p.repo.Name, p.repo.SourcePath), err)
+		// Skip unbundling when the host source repo already contains the commit
+		// so untouched repos in multi-repo sessions do not accumulate duplicate packs.
+		if _, _, haveErr := runGitCapture(ctx, p.repo.SourcePath, "cat-file", "-e", p.state.HeadCommit+"^{commit}"); haveErr != nil {
+			if _, err := runGit(ctx, p.repo.SourcePath,
+				"-c", "transfer.fsckObjects=true",
+				"-c", "fetch.fsckObjects=true",
+				"bundle", "unbundle", p.bundlePath,
+			); err != nil {
+				return nil, wrapGitPrepError(fmt.Sprintf("unbundle %s into %s", p.repo.Name, p.repo.SourcePath), err)
+			}
 		}
 		if p.prevCommit != "" && !force {
 			if _, _, ancErr := runGitCapture(ctx, p.repo.SourcePath, "merge-base", "--is-ancestor", p.prevCommit, p.state.HeadCommit); ancErr != nil {

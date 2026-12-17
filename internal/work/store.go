@@ -201,10 +201,15 @@ func (s *sessionStore) lockStore() (func(), error) {
 // outside the session directory so archiving, purging, restoring, or recreating the
 // session never unlinks or invalidates the lock.
 func (s *sessionStore) LockSessionName(name string) (func(), error) {
+	return s.LockSessionNameContext(context.Background(), name)
+}
+
+// LockSessionNameContext acquires the per-session lock while honoring ctx cancellation.
+func (s *sessionStore) LockSessionNameContext(ctx context.Context, name string) (func(), error) {
 	if err := validateSessionName(name); err != nil {
 		return nil, err
 	}
-	unlock, err := acquireFileLock(filepath.Join(s.LocksDir(), name+".lock"))
+	unlock, err := acquireFileLockContext(ctx, filepath.Join(s.LocksDir(), name+".lock"))
 	if err != nil {
 		return nil, err
 	}
@@ -530,23 +535,34 @@ func (s *sessionStore) Restore(archivedID string, newName string) (SessionSpec, 
 
 // PurgeActive permanently deletes an active session directory.
 func (s *sessionStore) PurgeActive(name string) error {
-	return s.purgeActiveSession(name, false, "")
+	return s.purgeActiveSession(context.Background(), name, false, "")
 }
 
 // PurgeActiveWithID deletes an active session only if its persisted SessionID matches expectedSessionID.
 func (s *sessionStore) PurgeActiveWithID(name string, expectedSessionID string) error {
-	return s.purgeActiveSession(name, true, expectedSessionID)
+	return s.purgeActiveSession(context.Background(), name, true, expectedSessionID)
 }
 
-func (s *sessionStore) purgeActiveSession(name string, checkID bool, expectedSessionID string) error {
+// PurgeActiveWithIDContext deletes an active session while honoring ctx cancellation.
+func (s *sessionStore) PurgeActiveWithIDContext(ctx context.Context, name string, expectedSessionID string) error {
+	return s.purgeActiveSession(ctx, name, true, expectedSessionID)
+}
+
+func (s *sessionStore) purgeActiveSession(ctx context.Context, name string, checkID bool, expectedSessionID string) error {
 	if err := validateSessionName(name); err != nil {
 		return err
 	}
-	unlock, err := s.lockStore()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unlock, err := s.lockStoreContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	srcDir := s.SessionDir(name)
 	if _, err := os.Lstat(srcDir); errors.Is(err, os.ErrNotExist) {

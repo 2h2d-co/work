@@ -262,7 +262,7 @@ if [[ $(git rev-parse "$release_commit^") != "$source_sha" ||
 	exit 1
 fi
 
-git tag "$tag"
+git -c tag.gpgSign=false tag "$tag"
 if [[ $(git cat-file -t "refs/tags/$tag") != commit ]]; then
 	echo "release tag $tag must be a lightweight tag" >&2
 	exit 1

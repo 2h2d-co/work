@@ -417,7 +417,7 @@ func (a *App) newOnCommand() *cobra.Command {
 
 			// Acquire store-level per-session lock during create/publish/start,
 			// releasing before entering any interactive shell.
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -633,8 +633,8 @@ func (a *App) execInSession(
 	defer stopRelay()
 
 	execEnv := appendExecSSHEnv(cfg, rt, session, extraEnv, relaySock)
-	tty := isTerminalReader(a.stdin)
-	return rt.Exec(ctx, containerExecSpec{
+	tty := isTerminalReader(a.stdin) && isTerminalWriter(a.out)
+	err := rt.Exec(ctx, containerExecSpec{
 		ContainerName: session.ContainerName,
 		Workdir:       wd,
 		Env:           execEnv,
@@ -642,6 +642,14 @@ func (a *App) execInSession(
 		Interactive:   true,
 		TTY:           tty,
 	}, a.stdin, a.out, a.errOut)
+	if err != nil {
+		var exitErr ExitError
+		if errors.As(err, &exitErr) {
+			return ReportedError{Err: err}
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *App) newResumeCommand() *cobra.Command {
@@ -668,7 +676,7 @@ func (a *App) newResumeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -742,7 +750,7 @@ func (a *App) newExecCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -781,7 +789,7 @@ func (a *App) newStopCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -904,7 +912,7 @@ func (a *App) newAttachCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -1202,7 +1210,7 @@ func (a *App) newRemoveCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			unlock, err := store.LockSessionName(sessionName)
+			unlock, err := store.LockSessionNameContext(cmd.Context(), sessionName)
 			if err != nil {
 				return err
 			}
@@ -1241,7 +1249,7 @@ func (a *App) newRemoveCommand() *cobra.Command {
 			}
 
 			if purge {
-				if err := store.PurgeActiveWithID(sessionName, expectedSessionID); err != nil {
+				if err := store.PurgeActiveWithIDContext(cmd.Context(), sessionName, expectedSessionID); err != nil {
 					return err
 				}
 				if jsonOutput {

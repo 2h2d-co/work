@@ -13,7 +13,7 @@
 ## Requirements
 
 - macOS (`arm64`) or Linux (`amd64` / `arm64`)
-- `git` on `PATH`
+- `git` 2.46+ on `PATH`
 - Docker (`docker`) or Apple `container` (macOS)
 - `ssh` on `PATH` when using `--host`
 
@@ -188,7 +188,7 @@ work fork warm-base task-b
 
 When `--json` is passed on a failing command, `work` writes a structured `{"error":{"code":...,"exit_code":...,"message":...}}` JSON envelope to stderr (except `work doctor --json`, which reports failures in its stdout JSON document without duplicating stderr output).
 
-For `work exec` (and interactive shells opened by `work on` / `work resume` / `work fork`), errors raised by `work` itself use the `0–7` codes above, while the exit status of the command executed inside the container is passed through directly.
+For `work exec` (and interactive shells opened by `work on` / `work resume`), errors raised by `work` itself use the `0–7` codes above, while the exit status of the command executed inside the container is passed through directly.
 
 ## Development
 
