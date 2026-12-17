@@ -91,7 +91,7 @@ func (a *App) newForkCommand() *cobra.Command {
 				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
 			}
 			if state == containerStateRunning || state == containerStateStopped {
-				if err := verifyContainerOwnership(cmd.Context(), rt, srcSpec); err != nil {
+				if err := verifyContainerOwnership(cmd.Context(), rt, store.Root(), srcSpec); err != nil {
 					return err
 				}
 			}

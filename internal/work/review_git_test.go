@@ -895,3 +895,70 @@ root = "`+stateRoot+`"
 		t.Errorf("InspectionError must sanitize ANSI escapes, got:\n%q", errStText)
 	}
 }
+
+func TestExporterTrackedEditNotHiddenAndGitignoredNestedAllowed(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	srcRepo := filepath.Join(tmp, "fixture-repo")
+	initTestRepo(t, srcRepo)
+	if err := os.WriteFile(filepath.Join(srcRepo, ".gitignore"), []byte("scratch/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRepo, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "src", "service.go"), []byte("package src\nconst Mode = \"safe\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, srcRepo, "add", ".gitignore", "src/service.go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, srcRepo, "commit", "-m", "add service"); err != nil {
+		t.Fatal(err)
+	}
+
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, "[container]\nruntime=\"docker\"\nbase_image=\"work-base:debian13-mise\"\nshell=\"/bin/bash\"\n[state]\nroot=\""+stateRoot+"\"\n")
+
+	rt := newFakeLifecycleRuntime(t)
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "exp-check", srcRepo, "-d"); code != ExitSuccess {
+		t.Fatalf("work on failed (%d): %s", code, stderr)
+	}
+	wsPath := filepath.Join(stateRoot, "sessions", "exp-check", "workspace")
+
+	// 1. Editing a tracked file while an empty .git dir sits in the same directory
+	// MUST still be visible in work status and work diff.
+	if err := os.WriteFile(filepath.Join(wsPath, "src", "service.go"), []byte("package src\nconst Mode = \"EDITED\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsPath, "src", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, diffJSON, stderr := runTestApp(t, cfgPath, rt, "diff", "exp-check", "--json")
+	if code != ExitSuccess {
+		t.Fatalf("work diff with nested empty .git failed (%d): %s", code, stderr)
+	}
+	if !strings.Contains(diffJSON, "EDITED") {
+		t.Fatalf("expected tracked file edit to appear in uncommitted diff, got:\n%s", diffJSON)
+	}
+	_ = os.RemoveAll(filepath.Join(wsPath, "src", ".git"))
+
+	// 2. An unborn nested git repo inside a .gitignore directory must NOT crash work diff.
+	if err := os.MkdirAll(filepath.Join(wsPath, "scratch", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, filepath.Join(wsPath, "scratch", "sub"), "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runTestApp(t, cfgPath, rt, "diff", "exp-check")
+	if code != ExitSuccess {
+		t.Fatalf("work diff with gitignored unborn nested repo failed (%d): %s", code, stderr)
+	}
+}

@@ -111,8 +111,8 @@ env_passthrough = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
 
 [state]
 root = "~/.local/state/work"
-# Optional dedicated cache root; must reside within state.root:
-# cache_root = "~/.local/state/work/cache"
+# Optional dedicated cache root; must be a cache subdirectory inside state.root:
+# cache_root = "~/.local/state/work/cache/shared"
 
 [tools]
 pi = true
@@ -187,6 +187,8 @@ work fork warm-base task-b
 | `7` | Policy or security boundary refused (e.g. writable mount outside `state.root`) |
 
 When `--json` is passed on a failing command, `work` writes a structured `{"error":{"code":...,"exit_code":...,"message":...}}` JSON envelope to stderr (except `work doctor --json`, which reports failures in its stdout JSON document without duplicating stderr output).
+
+For `work exec` (and interactive shells opened by `work on` / `work resume` / `work fork`), errors raised by `work` itself use the `0–7` codes above, while the exit status of the command executed inside the container is passed through directly.
 
 ## Development
 

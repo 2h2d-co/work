@@ -3,6 +3,7 @@ package work
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -17,13 +18,37 @@ const (
 )
 
 var (
-	ghMiseShimPattern     = regexp.MustCompile(`(?i)[^\s"'!]*mise/shims/gh\b`)
 	localBinMisePat       = regexp.MustCompile(`~/\.local/bin/mise\b`)
 	allowedGitConfigFiles = []string{
 		"config",
 		"ignore",
 		"attributes",
 		"allowed_signers",
+	}
+	allowedGitConfigSections = map[string]bool{
+		"advice":    true,
+		"alias":     true,
+		"branch":    true,
+		"color":     true,
+		"column":    true,
+		"commit":    true,
+		"core":      true,
+		"diff":      true,
+		"fetch":     true,
+		"format":    true,
+		"gpg":       true,
+		"init":      true,
+		"log":       true,
+		"merge":     true,
+		"pager":     true,
+		"pull":      true,
+		"push":      true,
+		"rebase":    true,
+		"rerere":    true,
+		"status":    true,
+		"submodule": true,
+		"tag":       true,
+		"user":      true,
 	}
 )
 
@@ -76,38 +101,72 @@ type gitConfigOverride struct {
 	Value string
 }
 
-// sanitizeGitConfig rewrites host-specific home paths and macOS-only helpers so
-// a host git config works natively inside a Linux container at containerHome.
+func parseGitConfigSectionHeader(trimmed string) (string, bool) {
+	if !strings.HasPrefix(trimmed, "[") {
+		return "", false
+	}
+	end := strings.IndexByte(trimmed, ']')
+	if end <= 1 {
+		return "", false
+	}
+	header := strings.TrimSpace(trimmed[1:end])
+	if header == "" {
+		return "", false
+	}
+	section := header
+	if idx := strings.IndexAny(header, " \t\""); idx >= 0 {
+		section = header[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(section)), true
+}
+
+// sanitizeGitConfig keeps only allowlisted non-credential git config sections
+// (dropping http.*, credential.*, include*, url.*, etc.) and rewrites host-specific
+// home paths and macOS-only signing helpers for Linux containers.
 func sanitizeGitConfig(raw string, hostHome string, containerHome string) (string, bool) {
 	needsSSHProgramOverride := false
 	lines := strings.Split(raw, "\n")
 	cleanHostHome := strings.TrimRight(filepath.Clean(hostHome), "/")
 	cleanContainerHome := strings.TrimRight(path.Clean(containerHome), "/")
 
-	for i, line := range lines {
+	out := make([]string, 0, len(lines))
+	inAllowedSection := false
+	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			if inAllowedSection || len(out) == 0 {
+				out = append(out, line)
+			}
+			continue
+		}
+		if section, ok := parseGitConfigSectionHeader(trimmed); ok {
+			inAllowedSection = allowedGitConfigSections[section]
+			if inAllowedSection {
+				out = append(out, line)
+			}
+			continue
+		}
+		if !inAllowedSection {
+			continue
+		}
 		lower := strings.ToLower(trimmed)
 
 		// Detect macOS-only SSH signing helper (e.g. 1Password op-ssh-sign inside /Applications/*.app).
 		if strings.HasPrefix(lower, "program") && (strings.Contains(line, "/Applications/") || strings.Contains(lower, "op-ssh-sign")) {
 			needsSSHProgramOverride = true
-			lines[i] = "# stripped host-only gpg.ssh.program for container"
+			out = append(out, "# stripped host-only gpg.ssh.program for container")
 			continue
 		}
 
 		updated := line
-		// Rewrite mise-shimmed gh credential helper before generic home replacement.
-		if strings.Contains(lower, "gh auth git-credential") {
-			updated = ghMiseShimPattern.ReplaceAllString(updated, "gh")
-		}
 		if cleanHostHome != "" && cleanHostHome != "/" {
 			updated = strings.ReplaceAll(updated, cleanHostHome+"/", cleanContainerHome+"/")
 		}
 		// Point host ~/.local/bin/mise hook invocations at /usr/local/bin/mise inside the container.
 		updated = localBinMisePat.ReplaceAllString(updated, "/usr/local/bin/mise")
-		lines[i] = updated
+		out = append(out, updated)
 	}
-	return strings.Join(lines, "\n"), needsSSHProgramOverride
+	return strings.Join(out, "\n"), needsSSHProgramOverride
 }
 
 func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostHome string, safeDirectories []string) ([]gitConfigOverride, error) {
@@ -186,7 +245,7 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 
 	needsSSHOverride := false
 
-	// Copy and sanitize ~/.gitconfig when present.
+	// Copy and sanitize ~/.gitconfig when present; remove stale copy if deleted on host.
 	hostGitConfig := filepath.Join(hostHome, ".gitconfig")
 	if info, err := os.Stat(hostGitConfig); err == nil && info.Mode().IsRegular() {
 		data, readErr := os.ReadFile(filepath.Clean(hostGitConfig))
@@ -200,6 +259,8 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 		if err := atomicWritePrivateFileInRoot(homeRoot, ".gitconfig", []byte(sanitized)); err != nil {
 			return nil, fmt.Errorf("write session .gitconfig: %w", err)
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		_ = removePathInRootNoFollow(homeRoot, ".gitconfig")
 	}
 
 	// Copy and sanitize allowlisted ~/.config/git/* files when present.

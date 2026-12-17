@@ -28,7 +28,7 @@ type sessionStatusOutput struct {
 	Repos         []repoGitStatus   `json:"repos"`
 }
 
-func (a *App) liveSessionStatus(ctx context.Context, cfg *Config, session SessionSpec) string {
+func (a *App) liveSessionStatus(ctx context.Context, cfg *Config, stateRoot string, session SessionSpec) string {
 	if session.ArchivedAt != nil {
 		return "archived"
 	}
@@ -41,7 +41,7 @@ func (a *App) liveSessionStatus(ctx context.Context, cfg *Config, session Sessio
 		return "unknown"
 	}
 	if state == containerStateRunning {
-		if verifyContainerOwnership(ctx, rt, session) != nil {
+		if verifyContainerOwnership(ctx, rt, stateRoot, session) != nil {
 			return "unknown"
 		}
 		return string(containerStateRunning)
@@ -163,7 +163,7 @@ func (a *App) newStatusCommand() *cobra.Command {
 				if stateErr != nil {
 					liveStatus = "unknown"
 				} else if state == containerStateRunning {
-					if verifyContainerOwnership(cmd.Context(), rt, session) != nil {
+					if verifyContainerOwnership(cmd.Context(), rt, store.Root(), session) != nil {
 						liveStatus = "unknown"
 					} else {
 						liveStatus = string(containerStateRunning)

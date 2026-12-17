@@ -400,8 +400,8 @@ func TestSSHRelayInRootInvariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) != 2 || parts[0] != "r" || len(parts[1]) != 8 {
-		t.Fatalf("relayDir relative path = %q, want r/<8hex>", rel)
+	if len(parts) != 2 || parts[0] != "r" || len(parts[1]) != 16 {
+		t.Fatalf("relayDir relative path = %q, want r/<16hex>", rel)
 	}
 	if err := validateWritableMountRule([]mountSpec{{Source: relayDir, Target: containerSSHRelayDir, ReadOnly: false}}, shortStateRoot); err != nil {
 		t.Fatalf("relayDir failed validateWritableMountRule: %v", err)
@@ -423,6 +423,63 @@ func TestSSHRelayInRootInvariant(t *testing.T) {
 	// startSSHAgentRelay must also reject ':' / control chars in SSH_AUTH_SOCK.
 	if _, err := startSSHAgentRelay(relayDir, "/tmp/bad:agent.sock"); err == nil {
 		t.Errorf("expected startSSHAgentRelay to reject ':' in SSH_AUTH_SOCK")
+	}
+
+	// Distinct SessionIDs produce distinct relay dirs.
+	dirA, err := sessionSSHRelayDir(shortStateRoot, SessionSpec{Name: "a", SessionID: "0123456789abcdef0123456789abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirB, err := sessionSSHRelayDir(shortStateRoot, SessionSpec{Name: "b", SessionID: "fedcba9876543210fedcba9876543210"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirA == dirB {
+		t.Fatalf("expected distinct relay dirs for distinct SessionIDs, got %q", dirA)
+	}
+}
+
+func TestDockerEnvFileAndCacheRootValidation(t *testing.T) {
+	// 1. Docker --env-file keeps HOME/PATH/secrets out of CLI argv and child env.
+	entries := []string{"HOME=/home/work", "PATH=/mise/shims:/usr/bin", "API_TOKEN=super-secret-value"}
+	envFile, cleanup, err := writeDockerEnvFile(entries)
+	if err != nil {
+		t.Fatalf("writeDockerEnvFile: %v", err)
+	}
+	defer cleanup()
+	info, err := os.Stat(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("envFile mode = %o, want 0600", info.Mode().Perm())
+	}
+	spec := containerStartSpec{Name: "work-env-test", Image: defaultBuiltImage, Env: entries}
+	args, extraEnv := dockerRunArgsWithEnvFile(spec, "linux", envFile)
+	if !slices.Contains(args, "--env-file") || !slices.Contains(args, envFile) {
+		t.Fatalf("expected --env-file %s in args: %v", envFile, args)
+	}
+	if slices.Contains(args, "super-secret-value") || len(extraEnv) != 0 {
+		t.Fatalf("expected zero secret values on argv and zero extraEnv clobbering host HOME/PATH; args=%v extraEnv=%v", args, extraEnv)
+	}
+
+	// 2. state.cache_root rejects state.root itself and host-private store subdirs,
+	// and normalizes <state.root>/cache -> cache/shared.
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	for _, bad := range []string{
+		stateRoot,
+		filepath.Join(stateRoot, "sessions"),
+		filepath.Join(stateRoot, "archive"),
+		filepath.Join(stateRoot, "locks"),
+		filepath.Join(stateRoot, "r"),
+	} {
+		if _, err := resolveContainerCacheRelPath(stateRoot, bad); err == nil {
+			t.Errorf("expected resolveContainerCacheRelPath(%q) to fail", bad)
+		}
+	}
+	gotRel, err := resolveContainerCacheRelPath(stateRoot, filepath.Join(stateRoot, "cache"))
+	if err != nil || gotRel != "cache/shared" {
+		t.Fatalf("resolveContainerCacheRelPath(cache) = (%q, %v), want (cache/shared, nil)", gotRel, err)
 	}
 }
 

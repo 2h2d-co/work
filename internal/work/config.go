@@ -322,8 +322,8 @@ func (c *Config) validate() error {
 		if err := validateHostMountPath("state.cache_root", cacheRoot); err != nil {
 			return err
 		}
-		if !isPathWithin(cacheRoot, stateRoot) {
-			return fmt.Errorf("state.cache_root %q must reside within state.root %q", c.State.CacheRoot, c.State.Root)
+		if _, err := resolveContainerCacheRelPath(stateRoot, cacheRoot); err != nil {
+			return err
 		}
 	}
 	for alias, hostCfg := range c.Hosts {

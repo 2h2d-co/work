@@ -119,6 +119,7 @@ func (a *App) runDoctor(ctx context.Context, runtimeOverride string) doctorRepor
 		} else if report.checkPrivatePath("state", "state.root", stateRoot, "state root", true, 0o700, "state root does not exist; run `work init`") {
 			report.checkPrivatePath("state", "state.sessions", filepath.Join(stateRoot, "sessions"), "sessions directory", true, 0o700, "sessions directory does not exist; run `work init`")
 			report.checkPrivatePath("state", "state.archive", filepath.Join(stateRoot, "archive"), "archive directory", true, 0o700, "archive directory does not exist; run `work init`")
+			report.checkPrivatePath("state", "state.locks", filepath.Join(stateRoot, "locks"), "locks directory", true, 0o700, "locks directory does not exist; run `work init`")
 			report.checkPrivatePath("state", "state.cache", filepath.Join(stateRoot, "cache"), "cache directory", true, 0o700, "cache directory does not exist; run `work init`")
 			if supportsCoW(stateRoot) {
 				report.add(doctorStatusOK, "state", "state.cow", stateRoot, "filesystem supports copy-on-write cloning")

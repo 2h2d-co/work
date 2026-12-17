@@ -520,3 +520,54 @@ func TestPrepareGitAndSSHConfigValidatesPubKeysAndRejectsSymlinks(t *testing.T) 
 		t.Errorf("symlinked known_hosts must NOT be copied")
 	}
 }
+
+func TestSanitizeGitConfigStripsCredentialsAndEmptyHookNeutralized(t *testing.T) {
+	// 1. sanitizeGitConfig strips http.*, credential.*, include*, and url.* sections.
+	raw := "[user]\n\tname = Dev\n[http]\n\textraHeader = Authorization: Bearer secret-tok\n[credential]\n\thelper = store\n[include]\n\tpath = ~/.secret-git\n"
+	sanitized, _ := sanitizeGitConfig(raw, "/Users/dev", "/home/work")
+	if !strings.Contains(sanitized, "name = Dev") {
+		t.Errorf("expected [user] preserved, got:\n%s", sanitized)
+	}
+	for _, forbidden := range []string{"secret-tok", "extraHeader", "credential", "include", ".secret-git"} {
+		if strings.Contains(sanitized, forbidden) {
+			t.Errorf("expected %q stripped from sanitized .gitconfig, got:\n%s", forbidden, sanitized)
+		}
+	}
+
+	// 2. isSafeGitRemoteURL rejects credential-bearing HTTP(S) URLs while allowing SSH.
+	if isSafeGitRemoteURL("https://user:" + "example-pw" + "@example.invalid/org/repo.git") {
+		t.Errorf("expected https userinfo remote URL to be rejected")
+	}
+	if isSafeGitRemoteURL("https://fixture-token" + "@example.invalid/org/repo.git") {
+		t.Errorf("expected https token remote URL to be rejected")
+	}
+	if !isSafeGitRemoteURL("ssh://git@example.invalid/org/repo.git") {
+		t.Errorf("expected ssh://git@ remote URL to be allowed")
+	}
+	if isSafeGitRemoteURL("ssh://git:" + "example-pw" + "@example.invalid/org/repo.git") {
+		t.Errorf("expected ssh://git:pw@ remote URL to be rejected")
+	}
+
+	// 3. Empty-subsection [hook ""] (hook..command) MUST be neutralized.
+	kvs, err := buildGitNeutralizeConfigEntries([]string{"hook..command", "hook..event"})
+	if err != nil {
+		t.Fatalf("buildGitNeutralizeConfigEntries: %v", err)
+	}
+	var foundCmd bool
+	for _, kv := range kvs {
+		if kv.Key == "hook..command" && kv.Value == "" {
+			foundCmd = true
+		}
+	}
+	if !foundCmd {
+		t.Fatalf("expected hook..command neutralization entry, got %+v", kvs)
+	}
+
+	// 4. validateBaseRef rejects leading '-' and control chars with ExitUsage.
+	for _, bad := range []string{"--all", "-q", "main\nfoo"} {
+		err := validateBaseRef(bad)
+		if err == nil || ExitCodeForError(err) != ExitUsage {
+			t.Errorf("validateBaseRef(%q) = %v (exit %d), want ExitUsage", bad, err, ExitCodeForError(err))
+		}
+	}
+}

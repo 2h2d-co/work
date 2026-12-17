@@ -1,6 +1,7 @@
 package work
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -482,5 +483,89 @@ func TestCopyWorkspaceScratchFilesEnvGateAtEveryDepth(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dstWithEnv, mustExist)); err != nil {
 			t.Errorf("expected %s to be copied with --copy-env: %v", mustExist, err)
 		}
+	}
+}
+
+func TestCredentialReconcileOverlappingMultiRepoAndCancelledPurge(t *testing.T) {
+	tmp := t.TempDir()
+	hostHome := filepath.Join(tmp, "host-home")
+	sessionHome := filepath.Join(tmp, "session-home")
+	if err := os.MkdirAll(filepath.Join(hostHome, ".pi", "agent"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authSrc := filepath.Join(hostHome, ".pi", "agent", "auth.json")
+	if err := os.WriteFile(authSrc, []byte(`{"token":"old"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", hostHome, nil); err != nil {
+		t.Fatal(err)
+	}
+	// User file outside allowlist must survive refresh.
+	userNote := filepath.Join(sessionHome, ".pi", "agent", "user-notes.txt")
+	if err := os.WriteFile(userNote, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Delete host credential and refresh: session copy must disappear while user-notes.txt remains.
+	if err := os.Remove(authSrc); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareSessionHomeAndMounts(ToolsConfig{}, sessionHome, "/home/work", hostHome, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(sessionHome, ".pi", "agent", "auth.json")); !os.IsNotExist(err) {
+		t.Errorf("expected deleted host credential to be pruned on refresh")
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Errorf("expected non-allowlisted user file to survive refresh: %v", err)
+	}
+
+	// Overlapping multi-repo paths, empty --repo=, and empty --branch= must fail with ExitUsage.
+	fakeHome := filepath.Join(tmp, "fake-home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	ws := filepath.Join(tmp, "ws")
+	initTestRepo(t, filepath.Join(ws, "outer"))
+	initTestRepo(t, filepath.Join(ws, "outer", "inner"))
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, "[container]\nruntime=\"docker\"\nbase_image=\"work-base:debian13-mise\"\nshell=\"/bin/bash\"\nread_only_root=true\n[state]\nroot=\""+stateRoot+"\"\n")
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, _ := runTestApp(t, cfgPath, rt, "on", "overlap", ws, "--workspace-root", "--repo", "outer,outer/inner", "-d"); code != ExitUsage {
+		t.Fatalf("overlapping multi-repo work on exit = %d, want %d", code, ExitUsage)
+	}
+	if code, _, _ := runTestApp(t, cfgPath, rt, "on", "empty-sel", ws, "--workspace-root", "--repo=", "-d"); code != ExitUsage {
+		t.Fatalf("empty --repo= work on exit = %d, want %d", code, ExitUsage)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "ok-sess", filepath.Join(ws, "outer"), "-d"); code != ExitSuccess {
+		t.Fatalf("work on ok-sess failed (%d): %s", code, stderr)
+	}
+	if code, _, _ := runTestApp(t, cfgPath, rt, "fetch", "ok-sess", "--branch="); code != ExitUsage {
+		t.Fatalf("empty --branch= work fetch exit = %d, want %d", code, ExitUsage)
+	}
+	// Session container tmpfs must allow execution (/tmp:rw,exec,nosuid,nodev) for go test ./...
+	spec := mustSessionSpec(t, stateRoot, "ok-sess")
+	if !slices.Contains(rt.startSpecs[spec.ContainerName].Tmpfs, "/tmp:rw,exec,nosuid,nodev") {
+		t.Errorf("expected executable /tmp tmpfs in session container, got %v", rt.startSpecs[spec.ContainerName].Tmpfs)
+	}
+
+	// Cancelled PurgeArchivedContext must NOT delete the archive.
+	store, err := openSessionStore(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivedSpec, archivedDir, err := store.Archive("ok-sess")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := store.PurgeArchivedContext(canceledCtx, archivedSpec.ArchivedID); err == nil {
+		t.Fatalf("expected canceled PurgeArchivedContext to return error")
+	}
+	if _, err := os.Stat(archivedDir); err != nil {
+		t.Errorf("canceled purge deleted archive %s: %v", archivedDir, err)
 	}
 }

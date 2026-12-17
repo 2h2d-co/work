@@ -1,6 +1,7 @@
 package work
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -137,7 +138,7 @@ func openSessionStore(stateRoot string) (*sessionStore, error) {
 		return nil, fmt.Errorf("create state root %s: %w", cleaned, err)
 	}
 	if err := ensurePrivateDir(cleaned, "state root"); err != nil {
-		return nil, err
+		return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 	}
 	canonicalRoot, err := resolveCanonicalPathWithAncestor(cleaned)
 	if err != nil {
@@ -149,7 +150,7 @@ func openSessionStore(stateRoot string) (*sessionStore, error) {
 			return nil, fmt.Errorf("create state %s directory: %w", sub, err)
 		}
 		if err := ensurePrivateDir(dir, "state "+sub+" directory"); err != nil {
-			return nil, err
+			return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 		}
 	}
 	// Create container-writable <state.root>/cache/shared beneath the host-private
@@ -684,16 +685,32 @@ func (s *sessionStore) CleanStaleStages(maxAge time.Duration) ([]string, error) 
 	return removed, nil
 }
 
+func (s *sessionStore) lockStoreContext(ctx context.Context) (func(), error) {
+	return acquireFileLockContext(ctx, filepath.Join(s.root, ".store.lock"))
+}
+
 // PurgeArchived permanently deletes an archived session directory.
 func (s *sessionStore) PurgeArchived(archivedID string) error {
+	return s.PurgeArchivedContext(context.Background(), archivedID)
+}
+
+// PurgeArchivedContext permanently deletes an archived session directory while
+// honoring context cancellation before acquiring the lock and before deleting.
+func (s *sessionStore) PurgeArchivedContext(ctx context.Context, archivedID string) error {
 	if err := validateArchiveID(archivedID); err != nil {
 		return err
 	}
-	unlock, err := s.lockStore()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unlock, err := s.lockStoreContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if _, err := os.Lstat(s.ArchiveEntryDir(archivedID)); errors.Is(err, os.ErrNotExist) {
 		return newCLIError(ExitNotFound, ErrCodeNotFound, fmt.Sprintf("archived session %q not found", archivedID), errSessionNotFound)
@@ -704,6 +721,12 @@ func (s *sessionStore) PurgeArchived(archivedID string) error {
 // PurgeAllArchived permanently deletes every archived session under archive/.
 // Active sessions under sessions/ are never touched.
 func (s *sessionStore) PurgeAllArchived() ([]string, error) {
+	return s.PurgeAllArchivedContext(context.Background())
+}
+
+// PurgeAllArchivedContext permanently deletes every archived session under
+// archive/, checking context cancellation between entries.
+func (s *sessionStore) PurgeAllArchivedContext(ctx context.Context) ([]string, error) {
 	entries, err := os.ReadDir(s.ArchiveDir())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -713,6 +736,9 @@ func (s *sessionStore) PurgeAllArchived() ([]string, error) {
 	}
 	var purged []string
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return purged, err
+		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
@@ -720,7 +746,7 @@ func (s *sessionStore) PurgeAllArchived() ([]string, error) {
 		if validateArchiveID(id) != nil {
 			continue
 		}
-		if err := s.PurgeArchived(id); err != nil {
+		if err := s.PurgeArchivedContext(ctx, id); err != nil {
 			return purged, err
 		}
 		purged = append(purged, id)
@@ -732,6 +758,12 @@ func (s *sessionStore) PurgeAllArchived() ([]string, error) {
 // PruneArchived permanently removes archived sessions older than olderThan
 // based on archived_at in session.json. Active sessions are never touched.
 func (s *sessionStore) PruneArchived(olderThan time.Duration, now time.Time) ([]string, error) {
+	return s.PruneArchivedContext(context.Background(), olderThan, now)
+}
+
+// PruneArchivedContext permanently removes expired archived sessions while
+// checking context cancellation before locking and between deletions.
+func (s *sessionStore) PruneArchivedContext(ctx context.Context, olderThan time.Duration, now time.Time) ([]string, error) {
 	if olderThan <= 0 {
 		return nil, newCLIError(ExitUsage, ErrCodeInvalidArgument, "older-than duration must be positive", nil)
 	}
@@ -750,6 +782,9 @@ func (s *sessionStore) PruneArchived(olderThan time.Duration, now time.Time) ([]
 
 	var purged []string
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return purged, err
+		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
@@ -762,7 +797,7 @@ func (s *sessionStore) PruneArchived(olderThan time.Duration, now time.Time) ([]
 			continue
 		}
 		if spec.ArchivedAt.Before(cutoff) {
-			if err := s.PurgeArchived(id); err != nil {
+			if err := s.PurgeArchivedContext(ctx, id); err != nil {
 				return purged, err
 			}
 			purged = append(purged, id)

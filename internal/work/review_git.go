@@ -211,13 +211,17 @@ fi
 HEAD_SHA="$(git --git-dir="${TMP_DIR}/safe-src" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
 BRANCH_NAME="$(git --git-dir="${TMP_DIR}/safe-src" symbolic-ref --short -q HEAD 2>/dev/null || true)"
 
-# 2. Initialize a brand-new export repo and import committed HEAD (if any).
+# 2. Initialize a brand-new export repo backed by read-only workspace objects via
+# alternates so existing history never fills the 512 MiB tmpfs.
 git init -q --bare "${TMP_DIR}/export.git"
 printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tautocrlf = false\n\tsafecrlf = false\n\tattributesFile = /dev/null\n\texcludesFile = /dev/null\n[safe]\n\tdirectory = %s\n' "${WORK_DIR}" > "${TMP_DIR}/export.git/config"
 : > "${TMP_DIR}/export.git/info/exclude"
+if [ -d "${WORK_DIR}/.git/objects" ] && [ ! -L "${WORK_DIR}/.git/objects" ]; then
+  mkdir -p "${TMP_DIR}/export.git/objects/info"
+  printf '%s\n' "${WORK_DIR}/.git/objects" > "${TMP_DIR}/export.git/objects/info/alternates"
+fi
 
 if [ -n "$HEAD_SHA" ]; then
-  git --git-dir="${TMP_DIR}/export.git" -c protocol.file.allow=always fetch -q --no-tags "${TMP_DIR}/safe-src" "$HEAD_SHA"
   git --git-dir="${TMP_DIR}/export.git" update-ref --no-deref HEAD "$HEAD_SHA"
 fi
 
@@ -245,43 +249,84 @@ if [ "$MODE" = "head" ]; then
     WT_TREE="$(git mktree < /dev/null)"
   fi
 else
-  # 3b. Full mode: snapshot worktree while gracefully skipping unborn/invalid nested .git dirs.
-  find "${WORK_DIR}" -mindepth 2 -name .git -prune > "${TMP_DIR}/nested-list" 2>/dev/null || true
+  # 3b. Full mode: always record tracked edits/deletions first so nested .git
+  # entries can never mask changes to tracked files, then stage untracked files
+  # while safely skipping non-ignored unborn/invalid nested .git directories.
+  git -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null add -u -- .
+
+  : > "${TMP_DIR}/nested-excludes"
+  : > "${TMP_DIR}/nested-skipped"
+  : > "${TMP_DIR}/nested-dirty"
+  find "${WORK_DIR}" -mindepth 2 -name .git -prune -exec /bin/sh -c '
+    WORK_DIR="$1"
+    TMP_DIR="$2"
+    shift 2
+    NL="$(printf "\nX")"
+    NL="${NL%X}"
+    for g in "$@"; do
+      case "$g" in
+        "${WORK_DIR}/"*) rel="${g#${WORK_DIR}/}" ;;
+        *) continue ;;
+      esac
+      rel="${rel%/.git}"
+      [ -n "$rel" ] || continue
+      case "$rel" in
+        *"$NL"*)
+          printf "1\n" >> "${TMP_DIR}/nested-dirty"
+          continue
+          ;;
+      esac
+      # Skip tracked submodules (160000 gitlinks) — git add -u already handled them.
+      case "$(git ls-files --stage -- "$rel" 2>/dev/null || true)" in
+        160000\ *) continue ;;
+      esac
+      # Skip nested repos inside .gitignore directories so git add never fails on them.
+      if git check-ignore -q -- "$rel" 2>/dev/null; then
+        continue
+      fi
+      NESTED_HEAD=""
+      if [ ! -L "$g" ] && [ -d "$g" ]; then
+        rm -rf "${TMP_DIR}/nested-check"
+        mkdir -p "${TMP_DIR}/nested-check/refs"
+        printf "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n[safe]\n\tdirectory = *\n" > "${TMP_DIR}/nested-check/config"
+        if [ -d "${g}/objects" ] && [ ! -L "${g}/objects" ]; then
+          ln -s "${g}/objects" "${TMP_DIR}/nested-check/objects"
+        else
+          mkdir -p "${TMP_DIR}/nested-check/objects"
+        fi
+        if [ -f "${g}/HEAD" ] && [ ! -L "${g}/HEAD" ]; then
+          cp "${g}/HEAD" "${TMP_DIR}/nested-check/HEAD"
+        fi
+        if [ -f "${g}/packed-refs" ] && [ ! -L "${g}/packed-refs" ]; then
+          cp "${g}/packed-refs" "${TMP_DIR}/nested-check/packed-refs"
+        fi
+        if [ -d "${g}/refs/heads" ] && [ ! -L "${g}/refs/heads" ]; then
+          cp -P -R "${g}/refs/heads" "${TMP_DIR}/nested-check/refs/heads"
+        fi
+        NESTED_HEAD="$(git --git-dir="${TMP_DIR}/nested-check" rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)"
+      fi
+      if [ -z "$NESTED_HEAD" ]; then
+        # Only exclude if HEAD does not track files beneath this path.
+        if [ -z "$(git ls-files -- "$rel" 2>/dev/null || true)" ]; then
+          printf "%s\n" "$rel" >> "${TMP_DIR}/nested-excludes"
+        fi
+        printf "work-skipped-nested: %s\n" "$rel" >> "${TMP_DIR}/nested-skipped"
+      fi
+    done
+  ' _ "${WORK_DIR}" "${TMP_DIR}" {} + 2>/dev/null || true
+
   set -- -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null add -A -- .
-  while IFS= read -r g; do
-    [ -n "$g" ] || continue
-    rel="${g#${WORK_DIR}/}"
-    rel="${rel%/.git}"
+  while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    NESTED_HEAD=""
-    if [ ! -L "$g" ] && [ -d "$g" ]; then
-      rm -rf "${TMP_DIR}/nested-check"
-      mkdir -p "${TMP_DIR}/nested-check/refs"
-      printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n[safe]\n\tdirectory = *\n' > "${TMP_DIR}/nested-check/config"
-      if [ -d "${g}/objects" ] && [ ! -L "${g}/objects" ]; then
-        ln -s "${g}/objects" "${TMP_DIR}/nested-check/objects"
-      else
-        mkdir -p "${TMP_DIR}/nested-check/objects"
-      fi
-      if [ -f "${g}/HEAD" ] && [ ! -L "${g}/HEAD" ]; then
-        cp "${g}/HEAD" "${TMP_DIR}/nested-check/HEAD"
-      fi
-      if [ -f "${g}/packed-refs" ] && [ ! -L "${g}/packed-refs" ]; then
-        cp "${g}/packed-refs" "${TMP_DIR}/nested-check/packed-refs"
-      fi
-      if [ -d "${g}/refs/heads" ] && [ ! -L "${g}/refs/heads" ]; then
-        cp -P -R "${g}/refs/heads" "${TMP_DIR}/nested-check/refs/heads"
-      fi
-      NESTED_HEAD="$(git --git-dir="${TMP_DIR}/nested-check" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
-    fi
-    if [ -z "$NESTED_HEAD" ]; then
-      set -- "$@" ":(top,exclude,literal)${rel}"
-      if ! git check-ignore -q -- "$rel" 2>/dev/null; then
-        SKIPPED_LINES="${SKIPPED_LINES}work-skipped-nested: ${rel}
+    set -- "$@" ":(top,exclude,literal)${rel}"
+  done < "${TMP_DIR}/nested-excludes"
+  if [ -s "${TMP_DIR}/nested-skipped" ]; then
+    SKIPPED_LINES="$(cat "${TMP_DIR}/nested-skipped")
 "
-      fi
-    fi
-  done < "${TMP_DIR}/nested-list"
+  fi
+  if [ -s "${TMP_DIR}/nested-dirty" ]; then
+    WORK_DIRTY=1
+  fi
 
   git "$@"
   WT_TREE="$(git write-tree)"

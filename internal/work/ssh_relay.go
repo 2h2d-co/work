@@ -32,9 +32,12 @@ func maxSSHRelaySocketPathLen() int {
 	return len(unix.RawSockaddrUnix{}.Path) - 1
 }
 
-func sessionSSHRelayShortID(sessionName string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionName)))
-	return hex.EncodeToString(sum[:4])
+func sessionSSHRelayShortID(session SessionSpec) string {
+	if id := strings.TrimSpace(session.SessionID); len(id) >= 16 {
+		return id[:16]
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(session.Name) + "\x00" + strings.TrimSpace(session.SessionID)))
+	return hex.EncodeToString(sum[:8])
 }
 
 func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
@@ -94,9 +97,9 @@ func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
 }
 
 // sessionSSHRelayDir returns the per-session SSH relay directory strictly
-// inside <state.root>/r/<8hex>. It never falls back outside state.root; if the
-// resulting Unix domain socket path would exceed the OS sun_path limit, it
-// fails closed with an actionable error.
+// inside <state.root>/r/<16hex> (derived from the persisted 128-bit SessionID).
+// It never falls back outside state.root; if the resulting Unix domain socket
+// path would exceed the OS sun_path limit, it fails closed with an actionable error.
 func sessionSSHRelayDir(stateRoot string, session SessionSpec) (string, error) {
 	trimmedRoot := strings.TrimSpace(stateRoot)
 	if trimmedRoot == "" {
@@ -106,7 +109,7 @@ func sessionSSHRelayDir(stateRoot string, session SessionSpec) (string, error) {
 		return "", wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 	}
 	cleanRoot := filepath.Clean(trimmedRoot)
-	shortID := sessionSSHRelayShortID(session.Name)
+	shortID := sessionSSHRelayShortID(session)
 	dir := filepath.Join(cleanRoot, "r", shortID)
 	samplePath := filepath.Join(dir, sampleSSHRelaySocketName)
 	maxLen := maxSSHRelaySocketPathLen()

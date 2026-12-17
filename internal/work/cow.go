@@ -349,6 +349,15 @@ func cloneTreeWalk(srcDir string, dstDir string) error {
 // acquireFileLock acquires an exclusive advisory flock on lockPath and returns
 // an unlock function.
 func acquireFileLock(lockPath string) (func(), error) {
+	return acquireFileLockContext(context.Background(), lockPath)
+}
+
+// acquireFileLockContext acquires an exclusive advisory flock on lockPath while
+// respecting context cancellation so blocked destructive commands abort cleanly.
+func acquireFileLockContext(ctx context.Context, lockPath string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cleaned := filepath.Clean(lockPath)
 	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
 		return nil, fmt.Errorf("create lock directory for %s: %w", cleaned, err)
@@ -357,12 +366,28 @@ func acquireFileLock(lockPath string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", cleaned, err)
 	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("lock %s: %w", cleaned, err)
+	for {
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+				_ = file.Close()
+				return nil, ctxErr
+			}
+			return func() {
+				_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+				_ = file.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			_ = file.Close()
+			return nil, fmt.Errorf("lock %s: %w", cleaned, err)
+		}
+		select {
+		case <-ctx.Done():
+			_ = file.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	return func() {
-		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
-		_ = file.Close()
-	}, nil
 }

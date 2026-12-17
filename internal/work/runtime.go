@@ -420,7 +420,12 @@ func (d *dockerRuntime) StartContainer(ctx context.Context, spec containerStartS
 	if err := validateDockerStartSpec(spec, d.sshAuthSock); err != nil {
 		return err
 	}
-	args, extraEnv := dockerRunArgs(spec, d.goos)
+	envFile, cleanup, err := writeDockerEnvFile(dockerStartEnvEntries(spec, d.goos))
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	args, extraEnv := dockerRunArgsWithEnvFile(spec, d.goos, envFile)
 	_, stderr, err := runProcessCaptureWithEnv(ctx, "docker", mergeChildProcessEnv(os.Environ(), extraEnv), args...)
 	if err != nil {
 		return runtimeCmdErr("docker run", spec.Name, err, stderr)
@@ -485,7 +490,12 @@ func (d *dockerRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin 
 	if err := validateContainerName(spec.ContainerName); err != nil {
 		return err
 	}
-	args, extraEnv := commonExecArgs(spec)
+	envFile, cleanup, err := writeDockerEnvFile(spec.Env)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	args, extraEnv := commonExecArgsWithEnvFile(spec, envFile)
 	return runProcess(ctx, "docker", args, processOptions{
 		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdin:  stdin,
@@ -501,7 +511,12 @@ func (d *dockerRuntime) RunEphemeral(ctx context.Context, spec containerEphemera
 	if err := validateMountSpecs(spec.Mounts); err != nil {
 		return err
 	}
-	args, extraEnv := dockerEphemeralRunArgs(spec)
+	envFile, cleanup, err := writeDockerEnvFile(spec.Env)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	args, extraEnv := dockerEphemeralRunArgsWithEnvFile(spec, envFile)
 	return runProcess(ctx, "docker", args, processOptions{
 		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdout: stdout,
@@ -545,8 +560,63 @@ func appendCommonRunFlags(args []string, network string, readOnlyRoot bool, tmpf
 	return args
 }
 
-func appendRunTail(args []string, envEntries []string, image string, command []string, defaultSleep bool) ([]string, []string) {
-	envFlags, extraEnv := splitEnvForCLI(envEntries)
+// writeDockerEnvFile writes single-line KEY=VALUE entries to a private 0600
+// temporary file for `docker --env-file`, preventing container env vars such as
+// HOME and PATH from clobbering the host docker CLI's own environment (e.g.
+// docker context config) while keeping secret values off CLI argv.
+func writeDockerEnvFile(envEntries []string) (string, func(), error) {
+	var buf strings.Builder
+	for _, entry := range envEntries {
+		if entry == "" || strings.ContainsAny(entry, "\r\n\x00") {
+			continue
+		}
+		buf.WriteString(entry)
+		buf.WriteByte('\n')
+	}
+	if buf.Len() == 0 {
+		return "", func() {}, nil
+	}
+	f, err := os.CreateTemp("", "work-docker-env-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create docker env file: %w", err)
+	}
+	name := f.Name()
+	cleanup := func() { _ = os.Remove(name) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("chmod docker env file: %w", err)
+	}
+	if _, err := f.WriteString(buf.String()); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("write docker env file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close docker env file: %w", err)
+	}
+	return name, cleanup, nil
+}
+
+func splitEnvForDockerEnvFile(envEntries []string, envFile string) ([]string, []string) {
+	if envFile == "" {
+		return splitEnvForCLI(envEntries)
+	}
+	var multiline []string
+	for _, entry := range envEntries {
+		if entry != "" && strings.ContainsAny(entry, "\r\n") && !strings.ContainsRune(entry, '\x00') {
+			multiline = append(multiline, entry)
+		}
+	}
+	flags := []string{"--env-file", envFile}
+	extraFlags, extraEnv := splitEnvForCLI(multiline)
+	flags = append(flags, extraFlags...)
+	return flags, extraEnv
+}
+
+func appendRunTail(args []string, envEntries []string, envFile string, image string, command []string, defaultSleep bool) ([]string, []string) {
+	envFlags, extraEnv := splitEnvForDockerEnvFile(envEntries, envFile)
 	args = append(args, envFlags...)
 	args = append(args, image)
 	if len(command) > 0 {
@@ -557,7 +627,19 @@ func appendRunTail(args []string, envEntries []string, image string, command []s
 	return args, extraEnv
 }
 
+func dockerStartEnvEntries(spec containerStartSpec, goos string) []string {
+	envEntries := append([]string(nil), spec.Env...)
+	if spec.SSH && goos == "darwin" {
+		envEntries = append(envEntries, "SSH_AUTH_SOCK="+dockerHostSSHAuthSock)
+	}
+	return envEntries
+}
+
 func dockerRunArgs(spec containerStartSpec, goos string) ([]string, []string) {
+	return dockerRunArgsWithEnvFile(spec, goos, "")
+}
+
+func dockerRunArgsWithEnvFile(spec containerStartSpec, goos string, envFile string) ([]string, []string) {
 	pidsLimit := spec.PidsLimit
 	if pidsLimit <= 0 {
 		pidsLimit = defaultPidsLimit
@@ -580,22 +662,21 @@ func dockerRunArgs(spec containerStartSpec, goos string) ([]string, []string) {
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", port.ContainerPort))
 	}
 
-	envEntries := append([]string(nil), spec.Env...)
+	envEntries := dockerStartEnvEntries(spec, goos)
 	if spec.SSH {
 		switch goos {
 		case "darwin":
 			args = append(args, "-v", dockerHostSSHAuthSock+":"+dockerHostSSHAuthSock)
-			envEntries = append(envEntries, "SSH_AUTH_SOCK="+dockerHostSSHAuthSock)
 		default:
 			if strings.TrimSpace(spec.SSHRelayDir) != "" {
 				args = append(args, "-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir)
 			}
 		}
 	}
-	return appendRunTail(args, envEntries, spec.Image, spec.Command, true)
+	return appendRunTail(args, envEntries, envFile, spec.Image, spec.Command, true)
 }
 
-func dockerEphemeralRunArgs(spec containerEphemeralSpec) ([]string, []string) {
+func dockerEphemeralRunArgsWithEnvFile(spec containerEphemeralSpec, envFile string) ([]string, []string) {
 	pidsLimit := spec.PidsLimit
 	if pidsLimit <= 0 {
 		pidsLimit = defaultPidsLimit
@@ -610,10 +691,14 @@ func dockerEphemeralRunArgs(spec containerEphemeralSpec) ([]string, []string) {
 		args = append(args, "--user", strings.TrimSpace(spec.User))
 	}
 	args = appendCommonRunFlags(args, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, 0, "", spec.Workdir, spec.Mounts)
-	return appendRunTail(args, spec.Env, spec.Image, spec.Command, false)
+	return appendRunTail(args, spec.Env, envFile, spec.Image, spec.Command, false)
 }
 
 func commonExecArgs(spec containerExecSpec) ([]string, []string) {
+	return commonExecArgsWithEnvFile(spec, "")
+}
+
+func commonExecArgsWithEnvFile(spec containerExecSpec, envFile string) ([]string, []string) {
 	args := []string{"exec"}
 	if spec.Interactive {
 		args = append(args, "-i")
@@ -624,7 +709,7 @@ func commonExecArgs(spec containerExecSpec) ([]string, []string) {
 	if spec.Workdir != "" {
 		args = append(args, "-w", spec.Workdir)
 	}
-	envFlags, extraEnv := splitEnvForCLI(spec.Env)
+	envFlags, extraEnv := splitEnvForDockerEnvFile(spec.Env, envFile)
 	args = append(args, envFlags...)
 	args = append(args, spec.ContainerName)
 	args = append(args, spec.Command...)
@@ -852,12 +937,12 @@ func appleRunArgs(spec containerStartSpec) ([]string, []string) {
 		}
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", port.HostPort, port.ContainerPort))
 	}
-	return appendRunTail(args, spec.Env, spec.Image, spec.Command, true)
+	return appendRunTail(args, spec.Env, "", spec.Image, spec.Command, true)
 }
 
 func appleEphemeralRunArgs(spec containerEphemeralSpec) ([]string, []string) {
 	args := appendCommonRunFlags([]string{"run", "--rm", "--init"}, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, 0, "", spec.Workdir, spec.Mounts)
-	return appendRunTail(args, spec.Env, spec.Image, spec.Command, false)
+	return appendRunTail(args, spec.Env, "", spec.Image, spec.Command, false)
 }
 
 func formatBindMount(mount mountSpec) string {

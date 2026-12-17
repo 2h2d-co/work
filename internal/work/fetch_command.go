@@ -49,6 +49,9 @@ func (a *App) newFetchCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("branch") && strings.TrimSpace(targetBranch) == "" {
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--branch value must not be empty", nil)
+			}
 			if len(selected) > 1 && strings.TrimSpace(targetBranch) != "" {
 				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--branch requires selecting a single repository (use --repo)", nil)
 			}

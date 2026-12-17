@@ -611,3 +611,35 @@ func isPathWithin(child string, root string) bool {
 	rel, err := filepath.Rel(canonRoot, canonChild)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
+
+// removePathInRootNoFollow removes relPath (slash-separated) beneath root
+// without traversing symlinks in parent directories. Missing entries are a no-op.
+func removePathInRootNoFollow(root *os.Root, relPath string) error {
+	cleaned := path.Clean(strings.TrimSpace(relPath))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return fmt.Errorf("invalid relative removal path %q", relPath)
+	}
+	parent := path.Dir(cleaned)
+	leaf := path.Base(cleaned)
+	if err := validateRootEntryName(leaf); err != nil {
+		return err
+	}
+	parentRoot := root
+	if parent != "." {
+		sub, err := openRealSubpathRoot(root, parent, "session home parent")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		defer func() { _ = sub.Close() }()
+		parentRoot = sub
+	}
+	if _, err := parentRoot.Lstat(leaf); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return parentRoot.RemoveAll(leaf)
+}

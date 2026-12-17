@@ -404,6 +404,9 @@ func prepareSessionHomeAndMounts(
 
 	for _, spec := range codingAgentCopySpecs {
 		if !spec.enabled(tools) {
+			if err := pruneAgentConfigCopies(spec, homeRoot); err != nil {
+				return nil, nil, err
+			}
 			continue
 		}
 		if err := seedAgentConfigCopies(spec, homeRoot, hostHome); err != nil {
@@ -429,6 +432,20 @@ func prepareSessionHomeAndMounts(
 	return mounts, gitOverrides, nil
 }
 
+func pruneAgentConfigCopies(spec agentCopySpec, homeRoot *os.Root) error {
+	for _, name := range spec.copyAllowlist {
+		if err := removePathInRootNoFollow(homeRoot, path.Join(spec.hostBaseRel, name)); err != nil {
+			return fmt.Errorf("prune %s %s: %w", spec.name, name, err)
+		}
+	}
+	for _, extra := range spec.extraCopies {
+		if err := removePathInRootNoFollow(homeRoot, extra.dstRel); err != nil {
+			return fmt.Errorf("prune %s %s: %w", spec.name, extra.dstRel, err)
+		}
+	}
+	return nil
+}
+
 func seedAgentConfigCopies(spec agentCopySpec, homeRoot *os.Root, hostHome string) error {
 	hostBase := filepath.Join(hostHome, filepath.FromSlash(spec.hostBaseRel))
 	if info, err := os.Stat(hostBase); err == nil && info.IsDir() {
@@ -446,11 +463,30 @@ func seedAgentConfigCopies(spec agentCopySpec, homeRoot *os.Root, hostHome strin
 		if copyErr != nil {
 			return fmt.Errorf("copy %s config: %w", spec.name, copyErr)
 		}
+		for _, name := range spec.copyAllowlist {
+			if _, statErr := os.Stat(filepath.Join(hostBase, name)); errors.Is(statErr, os.ErrNotExist) {
+				if rmErr := removePathInRootNoFollow(homeRoot, path.Join(spec.hostBaseRel, name)); rmErr != nil {
+					return fmt.Errorf("prune deleted %s %s: %w", spec.name, name, rmErr)
+				}
+			}
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		for _, name := range spec.copyAllowlist {
+			if rmErr := removePathInRootNoFollow(homeRoot, path.Join(spec.hostBaseRel, name)); rmErr != nil {
+				return fmt.Errorf("prune deleted %s %s: %w", spec.name, name, rmErr)
+			}
+		}
 	}
 
 	for _, extra := range spec.extraCopies {
 		src := filepath.Join(hostHome, filepath.FromSlash(extra.hostRel))
 		eInfo, eErr := os.Stat(src)
+		if errors.Is(eErr, os.ErrNotExist) {
+			if rmErr := removePathInRootNoFollow(homeRoot, extra.dstRel); rmErr != nil {
+				return fmt.Errorf("prune deleted %s %s: %w", spec.name, extra.hostRel, rmErr)
+			}
+			continue
+		}
 		if eErr != nil || !eInfo.Mode().IsRegular() {
 			continue
 		}
@@ -490,6 +526,49 @@ var sharedCacheRootEntries = []struct {
 	{sub: filepath.Join("go", "build"), target: path.Join(containerCacheMountPoint, "go", "build"), envKey: "GOCACHE"},
 }
 
+// resolveContainerCacheRelPath validates that cacheRoot is a strict descendant
+// of stateRoot and does not overlap host-private store directories (sessions,
+// archive, locks, r, .store.lock, .stage-*). When cacheRoot points directly at
+// <state.root>/cache, it resolves to "cache/shared" beneath the host-private
+// 0700 cache parent so container chmod on /cache cannot brick host commands.
+func resolveContainerCacheRelPath(stateRoot string, cacheRoot string) (string, error) {
+	canonState, err := resolveCanonicalPathWithAncestor(filepath.Clean(strings.TrimSpace(stateRoot)))
+	if err != nil {
+		return "", fmt.Errorf("resolve state.root %s: %w", stateRoot, err)
+	}
+	canonCache, err := resolveCanonicalPathWithAncestor(filepath.Clean(strings.TrimSpace(cacheRoot)))
+	if err != nil {
+		return "", fmt.Errorf("resolve state.cache_root %s: %w", cacheRoot, err)
+	}
+	rel, err := filepath.Rel(canonState, canonCache)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", newCLIError(
+			ExitPolicyRefused,
+			ErrCodePolicyRefused,
+			fmt.Sprintf("state.cache_root %q must be a subdirectory inside state.root %q", cacheRoot, canonState),
+			nil,
+		)
+	}
+	slashRel := filepath.ToSlash(rel)
+	top := slashRel
+	if idx := strings.IndexByte(top, '/'); idx >= 0 {
+		top = top[:idx]
+	}
+	switch {
+	case top == "sessions", top == "archive", top == "locks", top == "r", top == ".store.lock", strings.HasPrefix(top, ".stage-"):
+		return "", newCLIError(
+			ExitPolicyRefused,
+			ErrCodePolicyRefused,
+			fmt.Sprintf("state.cache_root %q must not overlap host-private state subdirectory %q", cacheRoot, top),
+			nil,
+		)
+	}
+	if slashRel == "cache" {
+		return "cache/shared", nil
+	}
+	return slashRel, nil
+}
+
 // buildContainerCacheMounts mounts strictly container-owned cache directories
 // beneath <state.root> (never host $HOME package caches), creating every cache
 // subdirectory strictly through *os.Root so container-planted symlinks cannot
@@ -526,21 +605,11 @@ func buildContainerCacheMounts(
 	case profile.IsolateCache && !readOnlyCache:
 		relCacheDir = "cache-isolated"
 	case strings.TrimSpace(cacheRootOverride) != "":
-		overrideClean := filepath.Clean(strings.TrimSpace(cacheRootOverride))
-		canonOverride, err := resolveCanonicalPathWithAncestor(overrideClean)
-		if err != nil {
-			return nil, nil, fmt.Errorf("resolve container cache root %s: %w", overrideClean, err)
+		rel, relErr := resolveContainerCacheRelPath(canonicalStateRoot, cacheRootOverride)
+		if relErr != nil {
+			return nil, nil, relErr
 		}
-		rel, err := filepath.Rel(canonicalStateRoot, canonOverride)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return nil, nil, newCLIError(
-				ExitPolicyRefused,
-				ErrCodePolicyRefused,
-				fmt.Sprintf("state.cache_root %q must reside within state.root %q", overrideClean, canonicalStateRoot),
-				nil,
-			)
-		}
-		relCacheDir = filepath.ToSlash(rel)
+		relCacheDir = rel
 	default:
 		relCacheDir = "cache/shared"
 	}
@@ -882,7 +951,7 @@ func buildContainerStartSpec(
 
 	var tmpfs []string
 	if readOnlyRoot {
-		tmpfs = []string{"/tmp", "/var/tmp"}
+		tmpfs = []string{"/tmp:rw,exec,nosuid,nodev", "/var/tmp:rw,exec,nosuid,nodev"}
 	}
 
 	labels := map[string]string{

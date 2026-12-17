@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -146,15 +147,18 @@ func gitNeutralizeConfigEntries(ctx context.Context, dir string) ([]gitConfigKV,
 	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	if runProcess(ctx, "git", hardenedGitArgs("config", "--includes", "--list", "--name-only", "-z"), processOptions{
+	if err := runProcess(ctx, "git", hardenedGitArgs("config", "--includes", "--list", "--name-only", "-z"), processOptions{
 		Dir:    dir,
 		Env:    safeGitEnv(),
 		Stdout: &stdout,
 		Stderr: &stderr,
-	}) == nil && stdout.Len() > 0 {
-		return buildGitNeutralizeConfigEntries(strings.Split(stdout.String(), "\x00"))
+	}); err != nil {
+		return nil, fmt.Errorf("inspect git config in %s: %w: %s", dir, err, strings.TrimSpace(stderr.String()))
 	}
-	return nil, nil
+	if stdout.Len() == 0 {
+		return nil, nil
+	}
+	return buildGitNeutralizeConfigEntries(strings.Split(stdout.String(), "\x00"))
 }
 
 func buildGitNeutralizeConfigEntries(keys []string) ([]gitConfigKV, error) {
@@ -188,9 +192,6 @@ func buildGitNeutralizeConfigEntries(keys []string) ([]gitConfigKV, error) {
 		lastDot := strings.LastIndexByte(key, '.')
 		if lastDot > firstDot {
 			sub := key[firstDot+1 : lastDot]
-			if sub == "" {
-				continue
-			}
 			switch section {
 			case "hook":
 				add(&out, "hook."+sub+".command", "")
@@ -635,6 +636,18 @@ func isSafeGitRemoteURL(raw string) bool {
 	}
 	for _, prefix := range []string{"https://", "http://", "ssh://", "git://"} {
 		if strings.HasPrefix(lower, prefix) {
+			parsed, err := url.Parse(trimmed)
+			if err != nil || parsed.Host == "" {
+				return false
+			}
+			if parsed.User != nil {
+				if prefix != "ssh://" {
+					return false
+				}
+				if _, hasPass := parsed.User.Password(); hasPass {
+					return false
+				}
+			}
 			return true
 		}
 	}
@@ -835,12 +848,31 @@ func copyEnvFilesSafely(srcDir string, dstDir string) error {
 	return nil
 }
 
+func validateBaseRef(ref string) error {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid --base ref %q: must not start with '-'", ref), nil)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid --base ref %q: must not contain whitespace or control characters", ref), nil)
+		}
+	}
+	return nil
+}
+
 func gitResolveCommit(ctx context.Context, repoPath string, ref string) (string, error) {
+	if err := validateBaseRef(ref); err != nil {
+		return "", err
+	}
 	target := strings.TrimSpace(ref)
 	if target == "" {
 		target = "HEAD"
 	}
-	out, err := runGit(ctx, repoPath, "rev-parse", "--verify", target+"^{commit}")
+	out, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", target+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve git ref %q in %s: %w", target, repoPath, err)
 	}

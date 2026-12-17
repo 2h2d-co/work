@@ -1271,7 +1271,20 @@ root = "`+stateRoot+`"
 		t.Fatalf("stopped foreign container was removed %d times, want 0", rt.removeCount[spec.ContainerName])
 	}
 
-	// Legacy session (empty SessionID) remains operable without labels.
+	// Foreign state.root label mismatch must also fail closed.
+	rt.mu.Lock()
+	rt.states[spec.ContainerName] = containerStateRunning
+	rt.labels[spec.ContainerName] = map[string]string{
+		labelWorkSessionID:   spec.SessionID,
+		labelWorkSessionName: spec.Name,
+		labelWorkStateRoot:   hashStateRoot(filepath.Join(tmp, "other-state-root")),
+	}
+	rt.mu.Unlock()
+	if code, _, _ := runTestApp(t, cfgPath, rt, "stop", "owned"); code != ExitConflict {
+		t.Fatalf("stop with mismatched state.root label exit = %d, want %d", code, ExitConflict)
+	}
+
+	// Legacy session (empty SessionID) MUST fail closed when a live container exists.
 	store, err := openSessionStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -1285,11 +1298,18 @@ root = "`+stateRoot+`"
 	rt.states[spec.ContainerName] = containerStateRunning
 	rt.labels[spec.ContainerName] = nil
 	rt.mu.Unlock()
-	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "owned"); code != ExitSuccess {
-		t.Fatalf("stop legacy pre-label session failed (%d): %s", code, stderr)
+	if code, _, _ := runTestApp(t, cfgPath, rt, "stop", "owned"); code != ExitConflict {
+		t.Fatalf("stop legacy pre-label session exit = %d, want %d", code, ExitConflict)
 	}
+	if rt.removeCount[spec.ContainerName] != 0 {
+		t.Fatalf("legacy session removed container %d times, want 0", rt.removeCount[spec.ContainerName])
+	}
+	// Once no live container exists, rm --purge succeeds cleanly.
+	rt.mu.Lock()
+	rt.states[spec.ContainerName] = containerStateMissing
+	rt.mu.Unlock()
 	if code, _, stderr := runTestApp(t, cfgPath, rt, "rm", "--purge", "owned"); code != ExitSuccess {
-		t.Fatalf("rm --purge legacy pre-label session failed (%d): %s", code, stderr)
+		t.Fatalf("rm --purge legacy session without container failed (%d): %s", code, stderr)
 	}
 }
 
