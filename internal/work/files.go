@@ -14,42 +14,22 @@ import (
 	"time"
 )
 
-func atomicWritePrivateFile(path string, data []byte) (err error) {
-	dir := filepath.Dir(path)
+func atomicWritePrivateFile(targetPath string, data []byte) error {
+	clean := filepath.Clean(targetPath)
+	dir := filepath.Dir(clean)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, ".work-tmp-*")
+	root, err := openRealDirRoot(dir, "target directory")
 	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, removeErr)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		return errors.Join(err, tmp.Close())
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return errors.Join(err, tmp.Close())
-	}
-	if err := tmp.Sync(); err != nil {
-		return errors.Join(err, tmp.Close())
-	}
-	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
-	}
-	return nil
+	defer func() { _ = root.Close() }()
+	return atomicWritePrivateFileInRoot(root, filepath.Base(clean), data)
 }
 
-func fileExists(path string) (bool, error) {
-	_, err := os.Stat(path)
+func fileExists(p string) (bool, error) {
+	_, err := os.Stat(p)
 	if err == nil {
 		return true, nil
 	}
@@ -59,99 +39,68 @@ func fileExists(path string) (bool, error) {
 	return false, err
 }
 
-func ensurePrivateDir(path string, label string) error {
-	info, err := os.Lstat(filepath.Clean(path))
+func ensurePrivateDir(p string, label string) error {
+	info, err := os.Lstat(filepath.Clean(p))
 	if err != nil {
-		return fmt.Errorf("stat %s %s: %w", label, path, err)
+		return fmt.Errorf("stat %s %s: %w", label, p, err)
 	}
-	return ensurePrivateInfo(path, label, info, true, 0o700)
+	return ensurePrivateInfo(p, label, info, true, 0o700)
 }
 
-func ensurePrivateDirIfExists(path string, label string) error {
-	info, err := os.Lstat(filepath.Clean(path))
+func ensurePrivateDirIfExists(p string, label string) error {
+	info, err := os.Lstat(filepath.Clean(p))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat %s %s: %w", label, path, err)
+		return fmt.Errorf("stat %s %s: %w", label, p, err)
 	}
-	return ensurePrivateInfo(path, label, info, true, 0o700)
+	return ensurePrivateInfo(p, label, info, true, 0o700)
 }
 
-func ensurePrivateFile(path string, label string) error {
-	info, err := os.Lstat(filepath.Clean(path))
-	if err != nil {
-		return fmt.Errorf("stat %s %s: %w", label, path, err)
-	}
-	return ensurePrivateInfo(path, label, info, false, 0o600)
-}
-
-func createPrivateFileIfMissing(path string, label string) error {
-	cleaned := filepath.Clean(path)
-	info, err := os.Lstat(cleaned)
-	if err == nil {
-		return ensurePrivateInfo(path, label, info, false, 0o600)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := file.Chmod(0o600); err != nil {
-		return errors.Join(err, file.Close())
-	}
-	return file.Close()
-}
-
-func ensurePrivateInfo(path string, label string, info os.FileInfo, wantDir bool, privateMode os.FileMode) error {
+func ensurePrivateInfo(p string, label string, info os.FileInfo, wantDir bool, privateMode os.FileMode) error {
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s %s must not be a symlink", label, path)
+		return fmt.Errorf("%s %s must not be a symlink", label, p)
 	}
 	if wantDir {
 		if !info.IsDir() {
-			return fmt.Errorf("%s %s is not a directory", label, path)
+			return fmt.Errorf("%s %s is not a directory", label, p)
 		}
 	} else {
 		if info.IsDir() {
-			return fmt.Errorf("%s %s is a directory", label, path)
+			return fmt.Errorf("%s %s is a directory", label, p)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s %s is not a regular file", label, path)
+			return fmt.Errorf("%s %s is not a regular file", label, p)
 		}
 	}
 	if mode := info.Mode().Perm(); mode&0o077 != 0 {
-		return fmt.Errorf("%s %s is accessible by group or others; set mode %04o", label, path, privateMode)
+		return fmt.Errorf("%s %s is accessible by group or others; set mode %04o", label, p, privateMode)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("%s %s owner could not be determined", label, path)
+		return fmt.Errorf("%s %s owner could not be determined", label, p)
 	}
 	if ownerUID, currentUID := int(stat.Uid), os.Getuid(); ownerUID != currentUID {
-		return fmt.Errorf("%s %s is owned by uid %d, want uid %d", label, path, ownerUID, currentUID)
+		return fmt.Errorf("%s %s is owned by uid %d, want uid %d", label, p, ownerUID, currentUID)
 	}
 	return nil
 }
 
-// makeDirsWritable walks path without following symlinks and ensures every
-// directory has owner rwx (0700) bits so read-only trees (such as Go module
-// caches with 0555 directories) can be removed cleanly.
-func makeDirsWritable(path string) {
-	info, err := os.Lstat(path)
+func makeDirsWritable(p string) {
+	info, err := os.Lstat(p)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
 	}
 	if info.Mode().Perm()&0o700 != 0o700 {
-		_ = os.Chmod(path, info.Mode().Perm()|0o700)
+		_ = os.Chmod(p, info.Mode().Perm()|0o700)
 	}
-	entries, err := os.ReadDir(path)
+	entries, err := os.ReadDir(p)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		makeDirsWritable(filepath.Join(path, entry.Name()))
+		makeDirsWritable(filepath.Join(p, entry.Name()))
 	}
 }
 
@@ -168,49 +117,27 @@ func makeDirsWritableInRoot(rootFS *os.Root, relPath string) {
 		return
 	}
 	defer func() { _ = subRoot.Close() }()
-	makeOpenRootDirsWritable(subRoot)
-}
-
-func makeOpenRootDirsWritable(dirRoot *os.Root) {
-	entries, err := readDirInRoot(dirRoot)
+	entries, err := readDirInRoot(subRoot)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		name := entry.Name()
-		info, lstatErr := dirRoot.Lstat(name)
-		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
-		}
-		if info.Mode().Perm()&0o700 != 0o700 {
-			_ = dirRoot.Chmod(name, info.Mode().Perm()|0o700)
-		}
-		child, openErr := dirRoot.OpenRoot(name)
-		if openErr != nil {
-			continue
-		}
-		makeOpenRootDirsWritable(child)
-		_ = child.Close()
+		makeDirsWritableInRoot(subRoot, entry.Name())
 	}
 }
 
-// removeAllWithRetry removes path and retries briefly on transient permission/busy
-// errors caused by macOS Docker/VirtioFS releasing nested bind-mount points
-// asynchronously after container removal, making read-only subdirectories
-// user-writable when permission errors occur.
-func removeAllWithRetry(path string) error {
+func retryRemove(removeFn func() error, chmodFn func()) error {
 	backoffs := []time.Duration{
 		50 * time.Millisecond,
 		100 * time.Millisecond,
 		200 * time.Millisecond,
 		400 * time.Millisecond,
 		600 * time.Millisecond,
-		800 * time.Millisecond,
 	}
-	err := os.RemoveAll(path)
+	err := removeFn()
 	if err != nil && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES)) {
-		makeDirsWritable(path)
-		err = os.RemoveAll(path)
+		chmodFn()
+		err = removeFn()
 	}
 	for _, wait := range backoffs {
 		if err == nil {
@@ -224,11 +151,49 @@ func removeAllWithRetry(path string) error {
 		}
 		time.Sleep(wait)
 		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
-			makeDirsWritable(path)
+			chmodFn()
 		}
-		err = os.RemoveAll(path)
+		err = removeFn()
 	}
 	return err
+}
+
+func removeAllWithRetry(p string) error {
+	return retryRemove(
+		func() error { return os.RemoveAll(p) },
+		func() { makeDirsWritable(p) },
+	)
+}
+
+func removeAllInRootWithRetry(rootDir string, relPath string) error {
+	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
+	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("invalid relative path %q for root removal", relPath)
+	}
+	canonicalRoot, err := validateRealDirRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	rootFS, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return fmt.Errorf("open root %s: %w", canonicalRoot, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	if parentRel := filepath.Dir(cleanedRel); parentRel != "." {
+		sub, subErr := openRealSubpathRoot(rootFS, filepath.ToSlash(parentRel), "removal parent")
+		if subErr != nil {
+			if errors.Is(subErr, os.ErrNotExist) {
+				return nil
+			}
+			return subErr
+		}
+		_ = sub.Close()
+	}
+	return retryRemove(
+		func() error { return rootFS.RemoveAll(cleanedRel) },
+		func() { makeDirsWritableInRoot(rootFS, cleanedRel) },
+	)
 }
 
 func validateRealDirRoot(root string) (string, error) {
@@ -247,156 +212,6 @@ func validateRealDirRoot(root string) (string, error) {
 		return "", fmt.Errorf("root path %s is not a directory", root)
 	}
 	return filepath.EvalSymlinks(cleaned)
-}
-
-// validateSubpathNoSymlinks checks every existing path component of relPath
-// beneath root using an FD-pinned os.Root and Lstat, rejecting any symlink
-// component (intermediate or leaf) and any non-directory intermediate component.
-//
-// When requireLeafDir is true, the final component must exist and be a real
-// directory (missing paths return a wrapped os.ErrNotExist). When false, missing
-// intermediate or leaf components are allowed.
-func validateSubpathNoSymlinks(root string, relPath string, requireLeafDir bool) (string, error) {
-	trimmed := strings.TrimSpace(relPath)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return "", fmt.Errorf("invalid relative path %q", relPath)
-	}
-	cleanedRel := filepath.Clean(filepath.FromSlash(trimmed))
-	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("invalid relative path %q", relPath)
-	}
-
-	canonicalRoot, err := validateRealDirRoot(root)
-	if err != nil {
-		return "", err
-	}
-	rootFS, err := os.OpenRoot(canonicalRoot)
-	if err != nil {
-		return "", fmt.Errorf("open root %s: %w", canonicalRoot, err)
-	}
-	defer func() { _ = rootFS.Close() }()
-
-	parts := strings.Split(cleanedRel, string(filepath.Separator))
-	curRel := ""
-	for i, part := range parts {
-		if i == 0 {
-			curRel = part
-		} else {
-			curRel = filepath.Join(curRel, part)
-		}
-		info, lstatErr := rootFS.Lstat(curRel)
-		isLeaf := i == len(parts)-1
-		if errors.Is(lstatErr, os.ErrNotExist) {
-			if requireLeafDir {
-				return "", fmt.Errorf("path %q under %s: %w", relPath, root, lstatErr)
-			}
-			break
-		}
-		if lstatErr != nil {
-			return "", fmt.Errorf("stat %q under %s: %w", curRel, root, lstatErr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("path %q under %s traverses symlink component %q", relPath, root, part)
-		}
-		if !isLeaf && !info.IsDir() {
-			return "", fmt.Errorf("path %q under %s has non-directory component %q", relPath, root, part)
-		}
-		if isLeaf && requireLeafDir && !info.IsDir() {
-			return "", fmt.Errorf("path %q under %s is not a directory", relPath, root)
-		}
-	}
-	return filepath.Join(canonicalRoot, cleanedRel), nil
-}
-
-func removeAllInRootWithRetry(rootDir string, relPath string) error {
-	cleanedRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
-	if cleanedRel == "" || cleanedRel == "." || filepath.IsAbs(cleanedRel) || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("invalid relative path %q for root removal", relPath)
-	}
-	canonicalRoot, err := validateRealDirRoot(rootDir)
-	if err != nil {
-		return err
-	}
-	rootFS, err := os.OpenRoot(canonicalRoot)
-	if err != nil {
-		return fmt.Errorf("open root %s: %w", canonicalRoot, err)
-	}
-	defer func() { _ = rootFS.Close() }()
-
-	backoffs := []time.Duration{
-		50 * time.Millisecond,
-		100 * time.Millisecond,
-		200 * time.Millisecond,
-		400 * time.Millisecond,
-		600 * time.Millisecond,
-		800 * time.Millisecond,
-	}
-	err = rootFS.RemoveAll(cleanedRel)
-	if err != nil && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES)) {
-		makeDirsWritableInRoot(rootFS, cleanedRel)
-		err = rootFS.RemoveAll(cleanedRel)
-	}
-	for _, wait := range backoffs {
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, os.ErrPermission) &&
-			!errors.Is(err, syscall.EACCES) &&
-			!errors.Is(err, syscall.EBUSY) &&
-			!errors.Is(err, syscall.ENOTEMPTY) {
-			return err
-		}
-		time.Sleep(wait)
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
-			makeDirsWritableInRoot(rootFS, cleanedRel)
-		}
-		err = rootFS.RemoveAll(cleanedRel)
-	}
-	return err
-}
-
-// resolveSessionWorktreeRel verifies that worktreePath is lexically inside
-// sessionRoot and has no symlink components anywhere between sessionRoot and
-// worktreePath (inclusive). Returns canonicalSessionRoot and the relative path
-// ("." when worktreePath is sessionRoot itself).
-func resolveSessionWorktreeRel(sessionRoot string, worktreePath string) (string, string, error) {
-	canonicalRoot, err := validateRealDirRoot(sessionRoot)
-	if err != nil {
-		return "", "", err
-	}
-	cleanSession := filepath.Clean(strings.TrimSpace(sessionRoot))
-	cleanWT := filepath.Clean(strings.TrimSpace(worktreePath))
-
-	rel, relErr := filepath.Rel(cleanSession, cleanWT)
-	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		rel, relErr = filepath.Rel(canonicalRoot, cleanWT)
-	}
-	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", "", fmt.Errorf("worktree path %s is outside session workspace %s", worktreePath, sessionRoot)
-	}
-	if rel == "." {
-		return canonicalRoot, ".", nil
-	}
-	if _, err := validateSubpathNoSymlinks(canonicalRoot, rel, false); err != nil {
-		return "", "", err
-	}
-	return canonicalRoot, rel, nil
-}
-
-func rejectSymlinkPathOrParent(targetPath string) error {
-	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
-	if cleaned == "" {
-		return errors.New("path must not be empty")
-	}
-	if parent := filepath.Dir(cleaned); parent != cleaned {
-		if info, err := os.Lstat(parent); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("parent path %s must not be a symlink", parent)
-		}
-	}
-	if info, err := os.Lstat(cleaned); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("path %s must not be a symlink", cleaned)
-	}
-	return nil
 }
 
 func randomTempSuffix() (string, error) {
@@ -451,28 +266,22 @@ func openRealSubdirRoot(parent *os.Root, name string, label string) (*os.Root, e
 	return sub, nil
 }
 
-// ensureDirInRoot creates (if missing) and opens a nested subdirectory under root
-// with mode 0700, verifying every component is a real directory and never
-// following a symlink. The caller must close the returned *os.Root.
 func ensureDirInRoot(root *os.Root, relDir string) (*os.Root, error) {
-	return ensureDirInRootMode(root, relDir, 0o700)
+	return walkSubpathInRoot(root, relDir, "directory", true)
 }
 
-// ensureDirInRootMode creates (if missing) and opens a nested subdirectory under
-// root with perm, verifying every component is a real directory and never
-// following a symlink. The caller must close the returned *os.Root.
-func ensureDirInRootMode(root *os.Root, relDir string, perm os.FileMode) (*os.Root, error) {
+func openRealSubpathRoot(root *os.Root, relDir string, label string) (*os.Root, error) {
+	return walkSubpathInRoot(root, relDir, label, false)
+}
+
+func walkSubpathInRoot(root *os.Root, relDir string, label string, create bool) (*os.Root, error) {
 	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
 	if cleaned == "" || cleaned == "." {
 		return root.OpenRoot(".")
 	}
 	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, fmt.Errorf("invalid relative directory %q", relDir)
+		return nil, fmt.Errorf("invalid %s relative path %q", label, relDir)
 	}
-	if perm == 0 {
-		perm = 0o700
-	}
-
 	cur := root
 	ownsCur := false
 	closeCur := func() {
@@ -485,57 +294,35 @@ func ensureDirInRootMode(root *os.Root, relDir string, perm os.FileMode) (*os.Ro
 			closeCur()
 			return nil, err
 		}
-		info, err := cur.Lstat(comp)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			if mkErr := cur.Mkdir(comp, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		if create {
+			info, err := cur.Lstat(comp)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				if mkErr := cur.Mkdir(comp, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+					closeCur()
+					return nil, fmt.Errorf("create %s %q: %w", label, comp, mkErr)
+				}
+			case err != nil:
 				closeCur()
-				return nil, fmt.Errorf("create directory %q: %w", comp, mkErr)
+				return nil, fmt.Errorf("stat %s %q: %w", label, comp, err)
+			case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
+				closeCur()
+				return nil, fmt.Errorf("%s component %q must be a real directory, not a symlink", label, comp)
 			}
-		case err != nil:
+			next, err := cur.OpenRoot(comp)
 			closeCur()
-			return nil, fmt.Errorf("stat directory %q: %w", comp, err)
-		case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
+			if err != nil {
+				return nil, fmt.Errorf("open %s %q: %w", label, comp, err)
+			}
+			cur = next
+		} else {
+			next, err := openRealSubdirRoot(cur, comp, label)
 			closeCur()
-			return nil, fmt.Errorf("directory component %q must be a real directory, not a symlink", comp)
+			if err != nil {
+				return nil, err
+			}
+			cur = next
 		}
-		next, err := cur.OpenRoot(comp)
-		closeCur()
-		if err != nil {
-			return nil, fmt.Errorf("open directory %q: %w", comp, err)
-		}
-		cur = next
-		ownsCur = true
-	}
-	return cur, nil
-}
-
-// openRealSubpathRoot opens an existing nested subdirectory under root
-// component-by-component, rejecting any symlink or non-directory component.
-// The caller must close the returned *os.Root.
-func openRealSubpathRoot(root *os.Root, relDir string, label string) (*os.Root, error) {
-	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
-	if cleaned == "" || cleaned == "." {
-		return root.OpenRoot(".")
-	}
-	if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, fmt.Errorf("invalid %s relative path %q", label, relDir)
-	}
-
-	cur := root
-	ownsCur := false
-	closeCur := func() {
-		if ownsCur && cur != nil {
-			_ = cur.Close()
-		}
-	}
-	for _, comp := range strings.Split(cleaned, "/") {
-		next, err := openRealSubdirRoot(cur, comp, label)
-		closeCur()
-		if err != nil {
-			return nil, err
-		}
-		cur = next
 		ownsCur = true
 	}
 	return cur, nil
@@ -550,49 +337,36 @@ func readDirInRoot(root *os.Root) ([]os.DirEntry, error) {
 	return dir.ReadDir(-1)
 }
 
-func readRegularFileInRoot(root *os.Root, name string) ([]byte, error) {
-	if err := validateRootEntryName(name); err != nil {
-		return nil, err
-	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular file", name)
-	}
-	return io.ReadAll(f)
-}
-
-func atomicWriteFileInRoot(root *os.Root, name string, data []byte, mode os.FileMode) (err error) {
+func checkDestRegularInRoot(root *os.Root, name string) error {
 	if err := validateRootEntryName(name); err != nil {
 		return err
 	}
-	if info, lstatErr := root.Lstat(name); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("destination %q must not be a symlink", name)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("destination %q is a directory", name)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return lstatErr
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("destination %q must not be a symlink", name)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("destination %q is a directory", name)
+	}
+	return nil
+}
 
+func atomicWritePrivateFileInRoot(root *os.Root, name string, data []byte) (err error) {
+	if err := checkDestRegularInRoot(root, name); err != nil {
+		return err
+	}
 	suffix, err := randomTempSuffix()
 	if err != nil {
 		return err
 	}
-	if mode == 0 {
-		mode = 0o600
-	}
 	tmpName := ".work-tmp-" + suffix
-	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("create temp file %q: %w", tmpName, err)
 	}
@@ -601,8 +375,7 @@ func atomicWriteFileInRoot(root *os.Root, name string, data []byte, mode os.File
 			err = errors.Join(err, removeErr)
 		}
 	}()
-
-	if err := tmp.Chmod(mode); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		return errors.Join(err, tmp.Close())
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -620,25 +393,10 @@ func atomicWriteFileInRoot(root *os.Root, name string, data []byte, mode os.File
 	return nil
 }
 
-func atomicWritePrivateFileInRoot(root *os.Root, name string, data []byte) error {
-	return atomicWriteFileInRoot(root, name, data, 0o600)
-}
-
 func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
-	if err := validateRootEntryName(dstName); err != nil {
+	if err := checkDestRegularInRoot(dstRoot, dstName); err != nil {
 		return err
 	}
-	if info, lstatErr := dstRoot.Lstat(dstName); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("destination %q must not be a symlink", dstName)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("destination %q is a directory", dstName)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return lstatErr
-	}
-
 	in, err := os.Open(filepath.Clean(srcPath))
 	if err != nil {
 		return err
@@ -655,17 +413,15 @@ func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.Fi
 	if !inInfo.Mode().IsRegular() {
 		return fmt.Errorf("source %s is not a regular file", srcPath)
 	}
-
-	mode := perm
-	if mode == 0 {
-		mode = 0o600
+	if perm == 0 {
+		perm = 0o600
 	}
 	suffix, err := randomTempSuffix()
 	if err != nil {
 		return err
 	}
 	tmpName := ".work-tmp-" + suffix
-	out, err := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	out, err := dstRoot.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, perm)
 	if err != nil {
 		return err
 	}
@@ -674,8 +430,7 @@ func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.Fi
 			err = errors.Join(err, removeErr)
 		}
 	}()
-
-	if err := out.Chmod(mode); err != nil {
+	if err := out.Chmod(perm); err != nil {
 		return errors.Join(err, out.Close())
 	}
 	if _, copyErr := io.Copy(out, in); copyErr != nil {
@@ -688,4 +443,132 @@ func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.Fi
 		return fmt.Errorf("replace %q: %w", dstName, err)
 	}
 	return nil
+}
+
+func copyFile(srcPath string, dstPath string, perm os.FileMode) error {
+	cleanDst := filepath.Clean(dstPath)
+	parentRoot, err := openRealDirRoot(filepath.Dir(cleanDst), "destination directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return copyFileToRoot(srcPath, parentRoot, filepath.Base(cleanDst), perm)
+}
+
+func copyDirNoSymlinks(srcDir string, dstDir string) error {
+	cleanDst := filepath.Clean(dstDir)
+	if _, err := os.Lstat(cleanDst); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(cleanDst, 0o700); mkErr != nil {
+			return mkErr
+		}
+	}
+	dstRoot, err := openRealDirRoot(cleanDst, "destination directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstRoot.Close() }()
+	return copyDirNoSymlinksInRoot(srcDir, dstRoot)
+}
+
+func copyDirNoSymlinksInRoot(srcDir string, dstRoot *os.Root) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		srcPath := filepath.Join(srcDir, name)
+		info, err := os.Lstat(srcPath)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			childRoot, mkErr := ensureDirInRoot(dstRoot, name)
+			if mkErr != nil {
+				return mkErr
+			}
+			copyErr := copyDirNoSymlinksInRoot(srcPath, childRoot)
+			_ = childRoot.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			continue
+		}
+		if info.Mode().IsRegular() {
+			if err := copyFileToRoot(srcPath, dstRoot, name, info.Mode().Perm()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func resolveCanonicalPathWithAncestor(p string) (string, error) {
+	absPath, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil {
+		return resolved, nil
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+	}
+}
+
+func hostPathsOverlap(a string, b string) (bool, error) {
+	cleanA, cleanB := strings.TrimSpace(a), strings.TrimSpace(b)
+	if cleanA == "" || cleanB == "" {
+		return false, nil
+	}
+	canonA, err := resolveCanonicalPathWithAncestor(cleanA)
+	if err != nil {
+		return false, err
+	}
+	canonB, err := resolveCanonicalPathWithAncestor(cleanB)
+	if err != nil {
+		return false, err
+	}
+	if canonA == canonB {
+		return true, nil
+	}
+	if rel, relErr := filepath.Rel(canonA, canonB); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return true, nil
+	}
+	if rel, relErr := filepath.Rel(canonB, canonA); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func isPathWithin(child string, root string) bool {
+	canonChild, err := resolveCanonicalPathWithAncestor(child)
+	if err != nil {
+		return false
+	}
+	canonRoot, err := resolveCanonicalPathWithAncestor(root)
+	if err != nil {
+		return false
+	}
+	if canonChild == canonRoot {
+		return true
+	}
+	rel, err := filepath.Rel(canonRoot, canonChild)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }

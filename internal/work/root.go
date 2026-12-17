@@ -15,24 +15,27 @@ type remoteRunnerFunc func(ctx context.Context, host string, allocateTTY bool, a
 
 // App holds process-wide CLI settings shared by work commands.
 type App struct {
-	configPath      string
-	host            string
-	verbose         bool
-	debug           bool
-	clientProtocol  int
-	version         string
-	stdin           io.Reader
-	out             io.Writer
-	errOut          io.Writer
-	runtimeFactory  func(name string) (containerRuntime, error)
-	remoteRunner    remoteRunnerFunc
-	sshControlCheck sshControlCheckFunc
-	hookTrustCheck  hookTrustFunc
+	configPath     string
+	host           string
+	verbose        bool
+	debug          bool
+	version        string
+	stdin          io.Reader
+	out            io.Writer
+	errOut         io.Writer
+	runtimeFactory func(name string) (containerRuntime, error)
+	remoteRunner   remoteRunnerFunc
 }
 
 // NewRootCommand builds the root work command tree.
 func NewRootCommand(version string) *cobra.Command {
-	return newRootCommand(version, os.Stdout, os.Stderr)
+	app := &App{
+		version: version,
+		stdin:   os.Stdin,
+		out:     os.Stdout,
+		errOut:  os.Stderr,
+	}
+	return app.buildRootCommand()
 }
 
 // CommandRequestedJSON reports whether --json was requested on the executed
@@ -74,33 +77,43 @@ func Execute(version string, args []string, stdin io.Reader, out io.Writer, errO
 }
 
 func (a *App) execute(args []string) int {
-	cmd := a.buildRootCommand()
-	if args == nil {
-		args = []string{}
+	if a.stdin == nil {
+		a.stdin = os.Stdin
 	}
-	cmd.SetArgs(args)
+	decoded, err := decodeArgv64IfPresent(args)
+	if err != nil {
+		return WriteCLIError(a.errOut, err, CommandRequestedJSON(nil, args))
+	}
+	host, forwarded, err := extractHostFlag(decoded)
+	if err != nil {
+		return WriteCLIError(a.errOut, err, CommandRequestedJSON(nil, decoded))
+	}
+	if strings.TrimSpace(host) != "" {
+		if runErr := a.runRemoteArgv(context.Background(), host, forwarded); runErr != nil {
+			if IsAlreadyReportedError(runErr) {
+				return ExitCodeForError(runErr)
+			}
+			return WriteCLIError(a.errOut, runErr, CommandRequestedJSON(nil, forwarded))
+		}
+		return ExitSuccess
+	}
+
+	cmd := a.buildRootCommand()
+	if decoded == nil {
+		decoded = []string{}
+	}
+	cmd.SetArgs(decoded)
 	executed, err := cmd.ExecuteC()
 	if err == nil {
 		return ExitSuccess
 	}
-	jsonMode := CommandRequestedJSON(executed, args)
+	jsonMode := CommandRequestedJSON(executed, decoded)
 	return WriteCLIError(a.errOut, err, jsonMode)
-}
-
-func newRootCommand(version string, out io.Writer, errOut io.Writer) *cobra.Command {
-	app := &App{
-		version: version,
-		stdin:   os.Stdin,
-		out:     out,
-		errOut:  errOut,
-	}
-	return app.buildRootCommand()
 }
 
 const (
 	commandGroupSessions  = "sessions"
 	commandGroupWorkspace = "workspace"
-	commandGroupSecurity  = "security"
 	commandGroupSetup     = "setup"
 )
 
@@ -117,13 +130,10 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "work",
 		Short:         "Run coding-agent work inside isolated containers",
-		Long:          "work creates isolated container sessions with CoW-cloned private Git repositories, canonical container paths, copy-on-write dependency caching and snapshots, permission profiles, loopback port publishing, dual Docker and Apple container runtime support, and remote SSH host dispatch.",
+		Long:          "work creates isolated container sessions with objects-only private Git repositories, canonical container paths, airgapped bundle review and extraction, permission profiles, loopback port publishing, dual Docker and Apple container runtime support, and verbatim remote SSH forwarding.",
 		Version:       a.version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-			return validateClientProtocol(a.clientProtocol)
-		},
 	}
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
@@ -131,13 +141,10 @@ func (a *App) buildRootCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.host, "host", "", "run command on a remote SSH host or configured host alias")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "print diagnostics to stderr")
 	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "print diagnostics plus extra debug details to stderr")
-	root.PersistentFlags().IntVar(&a.clientProtocol, "client-protocol", 0, "remote client protocol version")
-	_ = root.PersistentFlags().MarkHidden("client-protocol")
 
 	root.AddGroup(
 		&cobra.Group{ID: commandGroupSessions, Title: "Session Lifecycle:"},
 		&cobra.Group{ID: commandGroupWorkspace, Title: "Workspace & Git:"},
-		&cobra.Group{ID: commandGroupSecurity, Title: "Security & Trust:"},
 		&cobra.Group{ID: commandGroupSetup, Title: "Setup & Diagnostics:"},
 	)
 
@@ -146,12 +153,10 @@ func (a *App) buildRootCommand() *cobra.Command {
 	addGroupedCommand(root, commandGroupSessions, a.newForkCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newResumeCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newExecCommand())
-	addGroupedCommand(root, commandGroupSessions, a.newKillCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newStopCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newListCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newStatusCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newPathCommand())
-	addGroupedCommand(root, commandGroupSessions, a.newEventsCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newRemoveCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newRestoreCommand())
 	addGroupedCommand(root, commandGroupSessions, a.newPurgeCommand())
@@ -161,22 +166,14 @@ func (a *App) buildRootCommand() *cobra.Command {
 	addGroupedCommand(root, commandGroupWorkspace, a.newAttachCommand())
 	addGroupedCommand(root, commandGroupWorkspace, a.newDiffCommand())
 	addGroupedCommand(root, commandGroupWorkspace, a.newFetchCommand())
-	addGroupedCommand(root, commandGroupWorkspace, a.newSnapshotCommand())
-
-	// Security & Trust
-	addGroupedCommand(root, commandGroupSecurity, a.newTrustCommand())
-	addGroupedCommand(root, commandGroupSecurity, a.newUntrustCommand())
 
 	// Setup & Diagnostics
 	addGroupedCommand(root, commandGroupSetup, a.newInitCommand())
 	addGroupedCommand(root, commandGroupSetup, a.newImageCommand())
 	addGroupedCommand(root, commandGroupSetup, a.newDoctorCommand())
 
-	// Additional commands
 	root.AddCommand(newCompletionCommand(root))
 	root.AddCommand(a.newManCommand(root))
-
-	a.wrapRemoteForwarding(root)
 	return root
 }
 
@@ -190,6 +187,26 @@ func (a *App) loadConfig() (*Config, error) {
 	}
 	a.verbosef("config: %s", cfg.Path)
 	return cfg, nil
+}
+
+func (a *App) loadConfigAndStore() (*Config, *sessionStore, error) {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := a.openConfiguredStore(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, store, nil
+}
+
+func (a *App) openConfiguredStore(cfg *Config) (*sessionStore, error) {
+	stateRoot, err := cfg.StateRootPath()
+	if err != nil {
+		return nil, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	return openSessionStore(stateRoot)
 }
 
 func (a *App) verbosef(format string, args ...any) {

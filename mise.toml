@@ -28,14 +28,14 @@ run = "hk check --all --check"
 
 [tasks.build]
 description = "Build work"
-run = "go build -o ./dist/work ."
+run = "CGO_ENABLED=0 go build -o ./dist/work ."
 
 [tasks.completions]
 description = "Generate shell completions"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-go build -o ./dist/work .
+CGO_ENABLED=0 go build -o ./dist/work .
 mkdir -p ./dist/completions
 ./dist/work completion bash > ./dist/completions/work.bash
 ./dist/work completion zsh > ./dist/completions/_work
@@ -47,7 +47,7 @@ description = "Generate man pages"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-go build -o ./dist/work .
+CGO_ENABLED=0 go build -o ./dist/work .
 mkdir -p ./dist/man
 ./dist/work man ./dist/man
 '''
@@ -61,7 +61,7 @@ description = "Run all non-writing project checks"
 run = [
   "go mod verify",
   "go test -race -mod=readonly ./...",
-  "go build ./...",
+  "CGO_ENABLED=0 go build ./...",
   "hk check --all --check",
   "goreleaser check",
 ]

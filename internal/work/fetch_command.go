@@ -1,7 +1,6 @@
 package work
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -10,20 +9,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type fetchRepoResult struct {
-	Name           string `json:"name"`
-	SourcePath     string `json:"source_path"`
-	SourceBranch   string `json:"source_branch"`
-	TargetBranch   string `json:"target_branch"`
-	PreviousCommit string `json:"previous_commit,omitempty"`
-	Commit         string `json:"commit"`
-	Updated        bool   `json:"updated"`
-}
-
 type fetchSessionOutput struct {
-	SessionID   string            `json:"session_id"`
 	SessionName string            `json:"session_name"`
-	Host        string            `json:"host"`
 	Message     string            `json:"message,omitempty"`
 	Repos       []fetchRepoResult `json:"repos"`
 }
@@ -41,34 +28,28 @@ func (a *App) newFetchCommand() *cobra.Command {
 		Example: "  work fetch fix-auth\n  work fetch fix-auth --repo api --branch review/fix-auth\n  work fetch fix-auth --json",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sessionRef := args[0]
+			sessionName := args[0]
 
-			cfg, err := a.loadConfig()
+			cfg, store, err := a.loadConfigAndStore()
 			if err != nil {
 				return err
 			}
-			store, err := a.openConfiguredStateStore(cfg)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = store.close() }()
-
-			session, err := store.resolveSession(cmd.Context(), sessionRef)
-			if err != nil {
-				return formatSessionLookupError(sessionRef, err)
-			}
-
-			selected, err := selectReposForDiff(session.AttachedRepos, repoFilter)
+			session, sessionDir, err := store.Get(sessionName)
 			if err != nil {
 				return err
 			}
 
-			rt, err := a.resolveSessionRuntime(cmd.Context(), cfg, session, "")
+			selected, err := selectReposByFilter(session.Repos, repoFilter)
 			if err != nil {
-				return classifyRuntimeResolveError(err)
+				return err
 			}
-			if err := rt.Available(cmd.Context()); err != nil {
-				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			if len(selected) > 1 && strings.TrimSpace(targetBranch) != "" {
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--branch requires selecting a single repository (use --repo)", nil)
+			}
+
+			rt, err := a.resolveAvailableRuntime(cmd.Context(), cfg, session)
+			if err != nil {
+				return err
 			}
 			image := strings.TrimSpace(session.Image)
 			if image == "" {
@@ -77,7 +58,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 
 			results := make([]fetchRepoResult, 0, len(selected))
 			for _, repo := range selected {
-				res, fetchErr := fetchPrivateRepoViaBundle(cmd.Context(), rt, image, session, repo, targetBranch, force)
+				res, fetchErr := fetchRepoViaExporter(cmd.Context(), rt, image, sessionDir, repo, targetBranch, force)
 				if fetchErr != nil {
 					return fetchErr
 				}
@@ -88,9 +69,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 			})
 
 			out := fetchSessionOutput{
-				SessionID:   session.ID,
 				SessionName: session.Name,
-				Host:        "local",
 				Repos:       results,
 			}
 			if len(results) == 0 {
@@ -104,7 +83,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 				return nil
 			}
 			for _, r := range results {
-				_, _ = fmt.Fprintf(a.out, "Fetched %s: %s -> %s (%s)\n", r.Name, r.SourceBranch, r.TargetBranch, r.Commit)
+				_, _ = fmt.Fprintf(a.out, "Fetched %s: %s -> %s (%s)\n", r.Name, r.SourceBranch, r.TargetBranch, shortCommitSHA(r.Commit))
 			}
 			return nil
 		},
@@ -115,18 +94,4 @@ func (a *App) newFetchCommand() *cobra.Command {
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "force-update destination branch even if not a fast-forward")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	return cmd
-}
-
-func validateFetchBranchName(ctx context.Context, repoDir string, branch string) error {
-	trimmed := strings.TrimSpace(branch)
-	if trimmed == "" {
-		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "branch name must not be empty", nil)
-	}
-	if trimmed == "@" || trimmed == "HEAD" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, ": \t\r\n\x00") {
-		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid branch name %q", branch), nil)
-	}
-	if _, err := runGit(ctx, repoDir, "check-ref-format", "refs/heads/"+trimmed); err != nil {
-		return newCLIError(ExitUsage, ErrCodeInvalidArgument, fmt.Sprintf("invalid branch name %q: %v", branch, err), err)
-	}
-	return nil
 }

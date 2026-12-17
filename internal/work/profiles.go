@@ -17,57 +17,37 @@ const (
 	networkNone    = "none"
 )
 
-var validProfileToolNames = []string{
-	"pi",
-	"agy",
-	"codex",
-	"claude",
-	"gh",
-	"azure",
-	"cloudflare",
-}
+var (
+	validProfileToolNames = []string{"pi", "claude", "codex", "agy", "gh"}
+	codingAgentToolNames  = []string{"pi", "claude", "codex", "agy"}
+)
 
-var codingAgentToolNames = []string{
-	"pi",
-	"agy",
-	"codex",
-	"claude",
-}
-
-// ProfileConfig defines a user-configurable permission profile under
-// [profiles.<name>] in global config.toml. Profiles are never allowed in repo work.toml.
+// ProfileConfig defines a host-only permission profile under [profiles.<name>] in config.toml.
 type ProfileConfig struct {
 	Extends           string   `toml:"extends,omitempty"`
 	SSH               *bool    `toml:"ssh,omitempty"`
 	Network           string   `toml:"network,omitempty"`
 	ReadOnlyRoot      *bool    `toml:"read_only_root,omitempty"`
 	ReadOnlyWorkspace *bool    `toml:"read_only_workspace,omitempty"`
-	IsolateAgentState *bool    `toml:"isolate_agent_state,omitempty"`
+	IsolateCache      *bool    `toml:"isolate_cache,omitempty"`
 	Tools             []string `toml:"tools,omitempty"`
 	EnvPassthrough    []string `toml:"env_passthrough,omitempty"`
 	PidsLimit         int      `toml:"pids_limit,omitempty"`
 }
 
 type resolvedProfile struct {
-	Name                  string
-	SSH                   bool
-	SSHExplicit           bool
-	Network               string
-	ReadOnlyRoot          *bool
-	ReadOnlyWorkspace     bool
-	IsolateHostAgentState bool
-	Tools                 ToolsConfig
-	ToolsAllowlist        []string
-	ToolsExplicit         bool
-	EnvPassthrough        []string
-	PidsLimit             int
-}
-
-func profileIsolatesHostAgentState(profile resolvedProfile) bool {
-	return profile.IsolateHostAgentState ||
-		profile.ReadOnlyWorkspace ||
-		profile.Name == profileRestricted ||
-		profile.Name == profileReview
+	Name              string
+	SSH               bool
+	SSHExplicit       bool
+	Network           string
+	ReadOnlyRoot      *bool
+	ReadOnlyWorkspace bool
+	IsolateCache      bool
+	Tools             ToolsConfig
+	ToolsAllowlist    []string
+	ToolsExplicit     bool
+	EnvPassthrough    []string // nil means inherit global; non-nil empty slice means pass nothing
+	PidsLimit         int
 }
 
 func builtinProfileBase(name string) (resolvedProfile, bool) {
@@ -79,28 +59,31 @@ func builtinProfileBase(name string) (resolvedProfile, bool) {
 			SSHExplicit:       false,
 			Network:           networkDefault,
 			ReadOnlyWorkspace: false,
+			IsolateCache:      false,
 		}, true
 	case profileRestricted:
 		return resolvedProfile{
-			Name:                  profileRestricted,
-			SSH:                   false,
-			SSHExplicit:           true,
-			Network:               networkDefault,
-			ReadOnlyWorkspace:     false,
-			IsolateHostAgentState: true,
-			ToolsAllowlist:        slices.Clone(codingAgentToolNames),
-			ToolsExplicit:         false,
+			Name:              profileRestricted,
+			SSH:               false,
+			SSHExplicit:       true,
+			Network:           networkDefault,
+			ReadOnlyWorkspace: false,
+			IsolateCache:      true,
+			ToolsAllowlist:    slices.Clone(codingAgentToolNames),
+			ToolsExplicit:     false,
+			EnvPassthrough:    []string{},
 		}, true
 	case profileReview:
 		return resolvedProfile{
-			Name:                  profileReview,
-			SSH:                   false,
-			SSHExplicit:           true,
-			Network:               networkNone,
-			ReadOnlyWorkspace:     true,
-			IsolateHostAgentState: true,
-			ToolsAllowlist:        slices.Clone(codingAgentToolNames),
-			ToolsExplicit:         false,
+			Name:              profileReview,
+			SSH:               false,
+			SSHExplicit:       true,
+			Network:           networkNone,
+			ReadOnlyWorkspace: true,
+			IsolateCache:      true,
+			ToolsAllowlist:    slices.Clone(codingAgentToolNames),
+			ToolsExplicit:     false,
+			EnvPassthrough:    []string{},
 		}, true
 	default:
 		return resolvedProfile{}, false
@@ -139,6 +122,9 @@ func validateProfiles(profiles map[string]ProfileConfig) error {
 		}
 		if p.PidsLimit < 0 {
 			return fmt.Errorf("profiles.%s.pids_limit must be >= 0", name)
+		}
+		if err := validateContainerEnvKeys("profiles."+name+".env_passthrough", p.EnvPassthrough); err != nil {
+			return err
 		}
 		for _, rawTool := range p.Tools {
 			tool := strings.TrimSpace(rawTool)
@@ -232,8 +218,8 @@ func resolveProfileRecursive(
 		if userCfg.ReadOnlyWorkspace != nil {
 			base.ReadOnlyWorkspace = *userCfg.ReadOnlyWorkspace
 		}
-		if userCfg.IsolateAgentState != nil {
-			base.IsolateHostAgentState = *userCfg.IsolateAgentState
+		if userCfg.IsolateCache != nil {
+			base.IsolateCache = *userCfg.IsolateCache
 		}
 		if userCfg.Tools != nil {
 			cleaned := make([]string, 0, len(userCfg.Tools))
@@ -283,12 +269,10 @@ func applyProfileTools(global ToolsConfig, allowlist []string, explicit bool) To
 		return &enabled
 	}
 	return ToolsConfig{
-		Pi:         resolveTool("pi", global.PiEnabled()),
-		Agy:        resolveTool("agy", global.AgyEnabled()),
-		Codex:      resolveTool("codex", global.CodexEnabled()),
-		Claude:     resolveTool("claude", global.ClaudeEnabled()),
-		GH:         resolveTool("gh", global.GHEnabled()),
-		Azure:      resolveTool("azure", global.AzureEnabled()),
-		Cloudflare: resolveTool("cloudflare", global.CloudflareEnabled()),
+		Pi:     resolveTool("pi", global.PiEnabled()),
+		Claude: resolveTool("claude", global.ClaudeEnabled()),
+		Codex:  resolveTool("codex", global.CodexEnabled()),
+		Agy:    resolveTool("agy", global.AgyEnabled()),
+		GH:     resolveTool("gh", global.GHEnabled()),
 	}
 }

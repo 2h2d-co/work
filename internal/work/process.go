@@ -12,9 +12,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const cancelledProcessDrainTimeout = 250 * time.Millisecond
+
+var processKillGracePeriod = 500 * time.Millisecond
 
 type processOptions struct {
 	Dir    string
@@ -24,15 +28,48 @@ type processOptions struct {
 	Stderr io.Writer
 }
 
-func runProcessCapture(ctx context.Context, binary string, dir string, args ...string) (string, string, error) {
+func runProcessCapture(ctx context.Context, binary string, args ...string) (string, string, error) {
+	return runProcessCaptureWithEnv(ctx, binary, nil, args...)
+}
+
+func runProcessCaptureWithEnv(ctx context.Context, binary string, env []string, args ...string) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	err := runProcess(ctx, binary, args, processOptions{
-		Dir:    dir,
+		Env:    env,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
 	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), err
+}
+
+// mergeChildProcessEnv overlays KEY=VALUE overrides on top of base,
+// preserving existing order while replacing duplicate keys.
+func mergeChildProcessEnv(base []string, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	indexByKey := make(map[string]int, len(base)+len(extra))
+	addEntry := func(entry string) {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq || key == "" {
+			return
+		}
+		if idx, exists := indexByKey[key]; exists {
+			out[idx] = entry
+			return
+		}
+		indexByKey[key] = len(out)
+		out = append(out, entry)
+	}
+	for _, entry := range base {
+		addEntry(entry)
+	}
+	for _, entry := range extra {
+		addEntry(entry)
+	}
+	return out
 }
 
 func runProcess(ctx context.Context, binary string, args []string, opts processOptions) error {
@@ -48,20 +85,27 @@ func runProcess(ctx context.Context, binary string, args []string, opts processO
 		return err
 	}
 
-	stdinFile, stdinWriter, closeStdin, err := setupProcessStdin(opts.Stdin)
+	stdinFile, stdinWriter, closeStdinChild, err := setupProcessStdin(opts.Stdin)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = closeStdin() }()
 
 	stdoutFile, stdoutReader, closeStdoutChild, closeStdoutParent, err := setupProcessOutput(opts.Stdout)
 	if err != nil {
+		_ = closeStdinChild()
+		if stdinWriter != nil {
+			_ = stdinWriter.Close()
+		}
 		return err
 	}
 	defer func() { _ = closeStdoutParent() }()
 
 	stderrFile, stderrReader, closeStderrChild, closeStderrParent, err := setupProcessOutput(opts.Stderr)
 	if err != nil {
+		_ = closeStdinChild()
+		if stdinWriter != nil {
+			_ = stdinWriter.Close()
+		}
 		_ = closeStdoutChild()
 		return err
 	}
@@ -80,7 +124,9 @@ func runProcess(ctx context.Context, binary string, args []string, opts processO
 		Env:   env,
 		Files: []*os.File{stdinFile, stdoutFile, stderrFile},
 	})
-	childCloseErr := errors.Join(closeStdoutChild(), closeStderrChild())
+	// Immediately close all child-side pipe ends in the parent so EOF and EPIPE
+	// propagate cleanly when the child exits without draining stdin.
+	childCloseErr := errors.Join(closeStdinChild(), closeStdoutChild(), closeStderrChild())
 	if err != nil {
 		if stdinWriter != nil {
 			_ = stdinWriter.Close()
@@ -114,7 +160,7 @@ func runProcess(ctx context.Context, binary string, args []string, opts processO
 			defer wg.Done()
 			_, copyErr := io.Copy(stdinWriter, opts.Stdin)
 			closeErr := stdinWriter.Close()
-			if copyErr != nil && !errors.Is(copyErr, syscall.EPIPE) {
+			if copyErr != nil && !errors.Is(copyErr, syscall.EPIPE) && !errors.Is(copyErr, os.ErrClosed) {
 				recordIOErr(copyErr)
 			}
 			if closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
@@ -141,22 +187,33 @@ func runProcess(ctx context.Context, binary string, args []string, opts processO
 		}()
 	}
 
+	grace := processKillGracePeriod
+	if grace <= 0 {
+		grace = 500 * time.Millisecond
+	}
 	done := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			_ = proc.Signal(syscall.SIGTERM)
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-done:
+			case <-timer.C:
+				_ = proc.Signal(syscall.SIGKILL)
+			}
 		case <-done:
 		}
 	}()
 
 	state, waitErr := proc.Wait()
 	close(done)
+	<-cancelDone
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		// On cancellation, bound I/O drain so inherited FDs held by background
-		// helpers (such as OpenSSH ControlMaster mux processes) cannot block
-		// client exit indefinitely.
 		drained := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -242,9 +299,6 @@ func isTerminalReader(r io.Reader) bool {
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	_, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	return err == nil
 }

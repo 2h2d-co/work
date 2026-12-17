@@ -30,12 +30,9 @@ const (
 	ErrCodeConflict           = "conflict"
 	ErrCodeRuntimeUnavailable = "runtime_unavailable"
 	ErrCodeTransportError     = "transport_error"
-	ErrCodeProtocolMismatch   = "protocol_mismatch"
 	ErrCodePrepFailed         = "prep_failed"
 	ErrCodePolicyRefused      = "policy_refused"
-	ErrCodeUntrustedConfig    = "untrusted_config"
 	ErrCodeDirtyWorktree      = "dirty_worktree"
-	ErrCodeRestartRequired    = "restart_required"
 )
 
 // ExitError wraps an error with the process exit code work should use.
@@ -44,6 +41,7 @@ type ExitError struct {
 	Err  error
 }
 
+// Error returns the wrapped error message.
 func (e ExitError) Error() string {
 	if e.Err == nil {
 		return ""
@@ -51,6 +49,7 @@ func (e ExitError) Error() string {
 	return e.Err.Error()
 }
 
+// Unwrap returns the underlying error.
 func (e ExitError) Unwrap() error {
 	return e.Err
 }
@@ -80,9 +79,7 @@ func (e CLIError) Unwrap() error {
 	return e.Err
 }
 
-// ReportedError wraps an error whose user-facing output (such as a remote
-// --json ErrorEnvelope already streamed to stderr) has already been written, so
-// top-level CLI error reporting preserves its exit code without duplicating it.
+// ReportedError wraps an error whose user-facing output has already been written.
 type ReportedError struct {
 	Err error
 }
@@ -137,8 +134,6 @@ func newCLIError(exitCode int, code string, message string, err error) error {
 	}
 }
 
-// wrapCLIError wraps err in a CLIError with exitCode and code unless err is nil
-// or already carries a CLIError classification.
 func wrapCLIError(exitCode int, code string, err error) error {
 	if err == nil {
 		return nil
@@ -187,18 +182,15 @@ func classifyFallbackError(err error) (int, string) {
 	if err == nil {
 		return ExitSuccess, ""
 	}
-	if errors.Is(err, errSessionNotFound) || errors.Is(err, errSnapshotNotFound) {
+	if errors.Is(err, errSessionNotFound) {
 		return ExitNotFound, ErrCodeNotFound
 	}
-	if errors.Is(err, errSessionAmbiguous) || errors.Is(err, errSnapshotAmbiguous) {
+	if errors.Is(err, errSessionConflict) {
 		return ExitConflict, ErrCodeConflict
 	}
 
 	msg := err.Error()
 	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "untrusted work.toml") {
-		return ExitPolicyRefused, ErrCodeUntrustedConfig
-	}
 	if isCobraUsageError(msg) {
 		return ExitUsage, ErrCodeInvalidArgument
 	}
@@ -217,18 +209,11 @@ func classifyFallbackError(err error) (int, string) {
 }
 
 func isCobraUsageError(msg string) bool {
-	prefixes := []string{
-		"unknown flag:",
-		"unknown shorthand flag:",
-		"unknown command ",
-		"flag needs an argument:",
-		"invalid argument ",
-		"accepts ",
-		"requires at least ",
-		"requires at most ",
-		"expected exactly ",
-	}
-	for _, prefix := range prefixes {
+	for _, prefix := range []string{
+		"unknown flag:", "unknown shorthand flag:", "unknown command ",
+		"flag needs an argument:", "invalid argument ", "accepts ",
+		"requires at least ", "requires at most ", "expected exactly ",
+	} {
 		if strings.HasPrefix(msg, prefix) {
 			return true
 		}
@@ -236,12 +221,7 @@ func isCobraUsageError(msg string) bool {
 	return false
 }
 
-// ExitCodeForError returns the process exit code for err:
-//   - 0 when err is nil
-//   - CLIError.ExitCode when err wraps a CLIError (1–7)
-//   - ExitError.Code when err wraps a child-process ExitError
-//   - a classified typed exit code for known sentinel or usage errors
-//   - 1 otherwise
+// ExitCodeForError returns the process exit code for err.
 func ExitCodeForError(err error) int {
 	if err == nil {
 		return ExitSuccess
@@ -305,4 +285,15 @@ func WriteCLIError(w io.Writer, err error, jsonMode bool) int {
 	}
 	_, _ = fmt.Fprintln(w, "Error:", err.Error())
 	return exitCode
+}
+
+func classifyRuntimeResolveError(err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "unsupported container.runtime") || strings.Contains(lower, "unsupported container runtime") {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
 }

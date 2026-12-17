@@ -2,17 +2,14 @@ package work
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -20,57 +17,26 @@ import (
 )
 
 const (
-	configEnv             = "WORK_CONFIG"
-	defaultCanonicalRoot  = "/dev"
-	defaultContainerHome  = "/home/work"
-	defaultBuiltImage     = "work-base:debian13-mise"
-	defaultDepsPruneAfter = "14d"
+	configEnv            = "WORK_CONFIG"
+	defaultCanonicalRoot = "/dev"
+	defaultContainerHome = "/home/work"
+	defaultBuiltImage    = "work-base:debian13-mise"
 )
 
-// Config is the global work configuration loaded from config.toml.
+// Config is the host-only global work configuration loaded from ~/.config/work/config.toml.
 type Config struct {
 	Path       string
 	Dir        string
 	Exists     bool
 	Container  ContainerConfig
-	Deps       DepsConfig
 	State      StateConfig
 	Tools      ToolsConfig
-	Trust      TrustConfig
 	Profiles   map[string]ProfileConfig
 	Hosts      map[string]HostConfig
-	Workspaces map[string]WorkspaceAliasConfig
+	Workspaces map[string]WorkspaceConfig
 }
 
-// DepsConfig controls host-side copy-on-write dependency caching and retention.
-type DepsConfig struct {
-	Auto       *bool  `toml:"auto,omitempty"`
-	PruneAfter string `toml:"prune_after,omitempty"`
-}
-
-// AutoEnabled reports whether copy-on-write dependency caching is enabled.
-func (d DepsConfig) AutoEnabled() bool {
-	return boolOrDefault(d.Auto, true)
-}
-
-// EffectivePruneAfter returns the parsed dependency cache TTL duration (default 14d).
-func (d DepsConfig) EffectivePruneAfter() (time.Duration, error) {
-	raw := strings.TrimSpace(d.PruneAfter)
-	if raw == "" {
-		raw = defaultDepsPruneAfter
-	}
-	return parseHumanDuration(raw)
-}
-
-// DepsAutoEnabled reports whether copy-on-write dependency caching is enabled globally.
-func (c *Config) DepsAutoEnabled() bool {
-	if c == nil {
-		return true
-	}
-	return c.Deps.AutoEnabled()
-}
-
-// ContainerConfig contains defaults used when a project does not override them.
+// ContainerConfig contains default container settings.
 type ContainerConfig struct {
 	Runtime        string   `toml:"runtime,omitempty"`
 	BaseImage      string   `toml:"base_image"`
@@ -100,7 +66,7 @@ func (c ContainerConfig) EffectiveCanonicalRoot() string {
 	if strings.TrimSpace(c.CanonicalRoot) == "" {
 		return defaultCanonicalRoot
 	}
-	return filepath.Clean(strings.TrimSpace(c.CanonicalRoot))
+	return path.Clean(strings.TrimSpace(c.CanonicalRoot))
 }
 
 // EffectiveHome returns the configured container home directory or "/home/work".
@@ -108,7 +74,7 @@ func (c ContainerConfig) EffectiveHome() string {
 	if strings.TrimSpace(c.Home) == "" {
 		return defaultContainerHome
 	}
-	return filepath.Clean(strings.TrimSpace(c.Home))
+	return path.Clean(strings.TrimSpace(c.Home))
 }
 
 // StateConfig contains local state and cache paths.
@@ -117,191 +83,70 @@ type StateConfig struct {
 	CacheRoot string `toml:"cache_root,omitempty"`
 }
 
-// ToolsConfig controls host agent and CLI state integration inside containers.
+// ToolsConfig controls allowlisted coding-agent and CLI seeding into session homes.
 type ToolsConfig struct {
-	Pi         *bool `toml:"pi,omitempty"`
-	Agy        *bool `toml:"agy,omitempty"`
-	Codex      *bool `toml:"codex,omitempty"`
-	Claude     *bool `toml:"claude,omitempty"`
-	GH         *bool `toml:"gh,omitempty"`
-	Azure      *bool `toml:"azure,omitempty"`
-	Cloudflare *bool `toml:"cloudflare,omitempty"`
+	Pi     *bool `toml:"pi,omitempty"`
+	Claude *bool `toml:"claude,omitempty"`
+	Codex  *bool `toml:"codex,omitempty"`
+	Agy    *bool `toml:"agy,omitempty"`
+	GH     *bool `toml:"gh,omitempty"`
 }
 
-func boolOrDefault(v *bool, fallback bool) bool {
+func boolOrTrue(v *bool) bool {
 	if v == nil {
-		return fallback
+		return true
 	}
 	return *v
 }
 
-// PiEnabled reports whether host Pi config and project-scoped session mounts are enabled.
-func (t ToolsConfig) PiEnabled() bool { return boolOrDefault(t.Pi, true) }
+// PiEnabled reports whether Pi config seeding is enabled.
+func (t ToolsConfig) PiEnabled() bool { return boolOrTrue(t.Pi) }
 
-// AgyEnabled reports whether host Antigravity CLI state mounting is enabled.
-func (t ToolsConfig) AgyEnabled() bool { return boolOrDefault(t.Agy, true) }
+// ClaudeEnabled reports whether Claude Code config seeding is enabled.
+func (t ToolsConfig) ClaudeEnabled() bool { return boolOrTrue(t.Claude) }
 
-// CodexEnabled reports whether host Codex CLI state mounting is enabled.
-func (t ToolsConfig) CodexEnabled() bool { return boolOrDefault(t.Codex, true) }
+// CodexEnabled reports whether Codex CLI config seeding is enabled.
+func (t ToolsConfig) CodexEnabled() bool { return boolOrTrue(t.Codex) }
 
-// ClaudeEnabled reports whether host Claude Code state mounting is enabled.
-func (t ToolsConfig) ClaudeEnabled() bool { return boolOrDefault(t.Claude, true) }
+// AgyEnabled reports whether Antigravity CLI config seeding is enabled.
+func (t ToolsConfig) AgyEnabled() bool { return boolOrTrue(t.Agy) }
 
 // GHEnabled reports whether read-only host gh config mounting is enabled.
-func (t ToolsConfig) GHEnabled() bool { return boolOrDefault(t.GH, true) }
-
-// AzureEnabled reports whether host Azure CLI config mounting is enabled.
-func (t ToolsConfig) AzureEnabled() bool { return boolOrDefault(t.Azure, false) }
-
-// CloudflareEnabled reports whether host Wrangler/Cloudflare config mounting is enabled.
-func (t ToolsConfig) CloudflareEnabled() bool { return boolOrDefault(t.Cloudflare, false) }
+func (t ToolsConfig) GHEnabled() bool { return boolOrTrue(t.GH) }
 
 // HostConfig defines a named remote SSH host alias in config.toml.
 type HostConfig struct {
-	SSH          string `toml:"ssh,omitempty"`
+	Target       string `toml:"target,omitempty"`
 	ForwardAgent bool   `toml:"forward_agent,omitempty"`
-	Runtime      string `toml:"runtime,omitempty"`
 }
 
-// WorkspaceAliasConfig defines a named workspace alias in config.toml.
-type WorkspaceAliasConfig struct {
-	Path          string   `toml:"path"`
-	Host          string   `toml:"host,omitempty"`
-	Repos         []string `toml:"repos,omitempty"`
-	Runtime       string   `toml:"runtime,omitempty"`
-	WorkspaceRoot bool     `toml:"workspace_root,omitempty"`
+// WorkspaceConfig defines a host-owned workspace configuration under [workspaces.<alias>].
+type WorkspaceConfig struct {
+	Path           string   `toml:"path"`
+	Host           string   `toml:"host,omitempty"`
+	Image          string   `toml:"image,omitempty"`
+	Ports          []any    `toml:"ports,omitempty"`
+	Repos          []string `toml:"repos,omitempty"`
+	EnvPassthrough []string `toml:"env_passthrough,omitempty"`
+	CPUs           int      `toml:"cpus,omitempty"`
+	Memory         string   `toml:"memory,omitempty"`
+	Profile        string   `toml:"profile,omitempty"`
+	Shell          string   `toml:"shell,omitempty"`
+	Runtime        string   `toml:"runtime,omitempty"`
+	TrustMise      bool     `toml:"trust_mise,omitempty"`
+}
+
+func (w WorkspaceConfig) parsedPorts(alias string) ([]portSpec, error) {
+	return parseConfigPortSpecs("workspaces."+alias+".ports", w.Ports)
 }
 
 type configFile struct {
-	Container  ContainerConfig                 `toml:"container"`
-	Deps       DepsConfig                      `toml:"deps,omitempty"`
-	State      StateConfig                     `toml:"state"`
-	Tools      ToolsConfig                     `toml:"tools,omitempty"`
-	Trust      TrustConfig                     `toml:"trust,omitempty"`
-	Profiles   map[string]ProfileConfig        `toml:"profiles,omitempty"`
-	Hosts      map[string]HostConfig           `toml:"hosts,omitempty"`
-	Workspaces map[string]WorkspaceAliasConfig `toml:"workspaces,omitempty"`
-}
-
-// ProjectConfig holds optional per-project or per-workspace settings from work.toml.
-type ProjectConfig struct {
-	Container           ProjectContainerConfig `toml:"container"`
-	Deps                ProjectDepsConfig      `toml:"deps,omitempty"`
-	Hooks               ProjectHooksConfig     `toml:"hooks,omitempty"`
-	Ports               []any                  `toml:"ports,omitempty"`
-	CopyIgnored         []string               `toml:"copy_ignored"`
-	Init                []string               `toml:"init"`
-	EnvPassthrough      []string               `toml:"env_passthrough"`
-	sourceRoot          string
-	containerfileHash   string
-	containerfileCommit string
-}
-
-// ProjectHooksConfig defines lifecycle shell hooks executed inside the session container.
-type ProjectHooksConfig struct {
-	OnCreate []string `toml:"on_create,omitempty"`
-	OnAttach []string `toml:"on_attach,omitempty"`
-	OnStart  []string `toml:"on_start,omitempty"`
-}
-
-// ProjectDepsConfig defines optional per-repository dependency caching settings in work.toml.
-type ProjectDepsConfig struct {
-	Enabled *bool                       `toml:"enabled,omitempty"`
-	Auto    map[string]DepManagerConfig `toml:"auto,omitempty"`
-	Targets map[string]DepTargetConfig  `toml:"targets,omitempty"`
-}
-
-// DepManagerConfig toggles an auto-detected root dependency manager (pnpm, npm, or uv).
-type DepManagerConfig struct {
-	Enabled *bool `toml:"enabled,omitempty"`
-}
-
-// DepTargetConfig defines a named subproject dependency caching directory.
-type DepTargetConfig struct {
-	Dir     string `toml:"dir,omitempty"`
-	Enabled *bool  `toml:"enabled,omitempty"`
-}
-
-// ProjectContainerConfig holds optional container overrides in work.toml.
-type ProjectContainerConfig struct {
-	Runtime        string   `toml:"runtime"`
-	Image          string   `toml:"image"`
-	Containerfile  string   `toml:"containerfile"`
-	Shell          string   `toml:"shell"`
-	CanonicalRoot  string   `toml:"canonical_root"`
-	Home           string   `toml:"home"`
-	SSH            *bool    `toml:"ssh"`
-	ReadOnlyRoot   *bool    `toml:"read_only_root"`
-	CPUs           int      `toml:"cpus"`
-	Memory         string   `toml:"memory"`
-	Ports          []any    `toml:"ports,omitempty"`
-	CopyIgnored    []string `toml:"copy_ignored"`
-	Init           []string `toml:"init"`
-	EnvPassthrough []string `toml:"env_passthrough"`
-}
-
-func (p ProjectConfig) effectivePorts() ([]portSpec, error) {
-	top, err := parseConfigPortSpecs("ports", p.Ports)
-	if err != nil {
-		return nil, err
-	}
-	nested, err := parseConfigPortSpecs("container.ports", p.Container.Ports)
-	if err != nil {
-		return nil, err
-	}
-	return mergePortSpecs(top, nested), nil
-}
-
-func (p ProjectConfig) effectiveCopyIgnored() []string {
-	result := make([]string, 0, len(p.CopyIgnored)+len(p.Container.CopyIgnored))
-	result = append(result, p.CopyIgnored...)
-	result = append(result, p.Container.CopyIgnored...)
-	return result
-}
-
-func (p ProjectConfig) effectiveInit() []string {
-	result := make([]string, 0, len(p.Init)+len(p.Container.Init))
-	result = append(result, p.Init...)
-	result = append(result, p.Container.Init...)
-	return result
-}
-
-// effectiveEnvPassthrough returns host env variable names allowed to enter the
-// container, plus any variable names requested by work.toml that were blocked
-// because they are not allowlisted in global config.toml container.env_passthrough.
-func (p ProjectConfig) effectiveEnvPassthrough(global []string) (allowed []string, blocked []string) {
-	allowedSet := make(map[string]struct{}, len(global))
-	allowed = make([]string, 0, len(global))
-	for _, raw := range global {
-		name := strings.TrimSpace(raw)
-		if name == "" {
-			continue
-		}
-		if _, dup := allowedSet[name]; dup {
-			continue
-		}
-		allowedSet[name] = struct{}{}
-		allowed = append(allowed, name)
-	}
-
-	blockedSeen := make(map[string]struct{})
-	for _, list := range [][]string{p.EnvPassthrough, p.Container.EnvPassthrough} {
-		for _, raw := range list {
-			name := strings.TrimSpace(raw)
-			if name == "" {
-				continue
-			}
-			if _, ok := allowedSet[name]; ok {
-				continue
-			}
-			if _, dup := blockedSeen[name]; dup {
-				continue
-			}
-			blockedSeen[name] = struct{}{}
-			blocked = append(blocked, name)
-		}
-	}
-	return allowed, blocked
+	Container  ContainerConfig            `toml:"container"`
+	State      StateConfig                `toml:"state"`
+	Tools      ToolsConfig                `toml:"tools,omitempty"`
+	Profiles   map[string]ProfileConfig   `toml:"profiles,omitempty"`
+	Hosts      map[string]HostConfig      `toml:"hosts,omitempty"`
+	Workspaces map[string]WorkspaceConfig `toml:"workspaces,omitempty"`
 }
 
 // DefaultConfigDir returns the global work config directory.
@@ -325,9 +170,9 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(dir, "config.toml"), nil
 }
 
-// LoadConfig loads and validates a work config file.
-func LoadConfig(path string) (*Config, error) {
-	expanded, err := resolveConfigPath(path)
+// LoadConfig loads and validates the host-only work configuration file.
+func LoadConfig(cfgPath string) (*Config, error) {
+	expanded, err := resolveConfigPath(cfgPath)
 	if err != nil {
 		return nil, err
 	}
@@ -363,383 +208,36 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func loadProjectConfig(root string) (ProjectConfig, bool, error) {
-	cfg, _, found, err := loadProjectConfigWithRaw(root)
-	return cfg, found, err
-}
-
-func loadProjectConfigWithRaw(root string) (ProjectConfig, []byte, bool, error) {
-	p := filepath.Clean(filepath.Join(root, "work.toml"))
-	info, err := os.Lstat(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, nil
-	}
+// loadOptionalConfig loads config.toml if present, returning (nil, false, nil)
+// only when the config file does not exist. Permission errors (e.g. 0644) and
+// TOML syntax/validation errors are never swallowed.
+func loadOptionalConfig(cfgPath string) (*Config, bool, error) {
+	cfg, err := LoadConfig(cfgPath)
 	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("stat project config %s: %w", p, err)
+		return nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", p)
+	if !cfg.Exists {
+		return nil, false, nil
 	}
-	if !info.Mode().IsRegular() {
-		return ProjectConfig{}, nil, false, fmt.Errorf("project config %s must be a regular file", p)
-	}
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, nil
-	}
-	if errors.Is(err, syscall.ELOOP) {
-		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config %s", p)
-	}
-	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", p, err)
-	}
-	defer func() { _ = f.Close() }()
-	fInfo, statErr := f.Stat()
-	if statErr != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("stat project config %s: %w", p, statErr)
-	}
-	if !fInfo.Mode().IsRegular() {
-		return ProjectConfig{}, nil, false, fmt.Errorf("project config %s must be a regular file", p)
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("read project config %s: %w", p, err)
-	}
-	cfg, err := parseProjectConfigBytes(root, p, data)
-	if err != nil {
-		return ProjectConfig{}, nil, false, err
-	}
-	if cfRel := strings.TrimSpace(cfg.Container.Containerfile); cfRel != "" {
-		if resolved, vErr := validatePathInsideRoot(root, cfRel, "container.containerfile"); vErr == nil {
-			if cfInfo, sErr := os.Lstat(resolved); sErr == nil && cfInfo.Mode()&os.ModeSymlink == 0 && cfInfo.Mode().IsRegular() {
-				if cfFile, oErr := os.OpenFile(filepath.Clean(resolved), os.O_RDONLY|syscall.O_NOFOLLOW, 0); oErr == nil {
-					if cfBytes, rErr := io.ReadAll(cfFile); rErr == nil {
-						cfg.containerfileHash = "sha256:" + sha256Hex(cfBytes)
-					}
-					_ = cfFile.Close()
-				}
-			}
-		}
-	}
-	return cfg, data, true, nil
+	return cfg, true, nil
 }
 
-// loadProjectConfigFromGitCommitWithRaw reads work.toml directly from commitSHA
-// in repoRoot via `git ls-tree` + `git show` so `--base <ref>` sessions evaluate
-// and verify trust against the exact checked-out commit's work.toml rather than
-// the host branch's working tree.
-func loadProjectConfigFromGitCommitWithRaw(ctx context.Context, repoRoot string, commitSHA string) (ProjectConfig, []byte, bool, error) {
-	lsOut, _, err := runGitCapture(ctx, repoRoot, "ls-tree", commitSHA, "--", "work.toml")
-	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("inspect work.toml at commit %s: %w", shortCommitSHA(commitSHA), err)
+func resolveConfigPath(cfgPath string) (string, error) {
+	if cfgPath == "" {
+		cfgPath = os.Getenv(configEnv)
 	}
-	trimmed := strings.TrimSpace(lsOut)
-	if trimmed == "" {
-		return ProjectConfig{}, nil, false, nil
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 {
-		return ProjectConfig{}, nil, false, fmt.Errorf("unexpected ls-tree output for work.toml at commit %s", shortCommitSHA(commitSHA))
-	}
-	mode, objType := fields[0], fields[1]
-	if mode == "120000" {
-		return ProjectConfig{}, nil, false, fmt.Errorf("refuse symlinked project config work.toml at commit %s", shortCommitSHA(commitSHA))
-	}
-	if objType != "blob" || (mode != "100644" && mode != "100755") {
-		return ProjectConfig{}, nil, false, fmt.Errorf("project config work.toml at commit %s must be a regular file", shortCommitSHA(commitSHA))
-	}
-	raw, err := runGitRaw(ctx, repoRoot, "show", commitSHA+":work.toml")
-	if err != nil {
-		return ProjectConfig{}, nil, false, fmt.Errorf("read work.toml at commit %s: %w", shortCommitSHA(commitSHA), err)
-	}
-	data := []byte(raw)
-	cfg, err := parseProjectConfigBytes(repoRoot, fmt.Sprintf("%s:work.toml", shortCommitSHA(commitSHA)), data)
-	if err != nil {
-		return ProjectConfig{}, nil, false, err
-	}
-	if cfRel := strings.TrimSpace(cfg.Container.Containerfile); cfRel != "" {
-		cfg.containerfileCommit = commitSHA
-		cleanCF := filepath.ToSlash(filepath.Clean(filepath.FromSlash(cfRel)))
-		if cfOut, _, cfErr := runGitCapture(ctx, repoRoot, "ls-tree", commitSHA, "--", cleanCF); cfErr == nil {
-			cfFields := strings.Fields(strings.TrimSpace(cfOut))
-			if len(cfFields) >= 3 && cfFields[1] == "blob" && (cfFields[0] == "100644" || cfFields[0] == "100755") {
-				cfg.containerfileHash = "blob:" + cfFields[2]
-			}
-		}
-	}
-	return cfg, data, true, nil
-}
-
-const sessionProjectConfigFileName = "project-work.json"
-
-type persistedSessionProjectConfig struct {
-	Found             bool   `json:"found"`
-	Raw               []byte `json:"raw,omitempty"`
-	Commit            string `json:"commit,omitempty"`
-	ContainerfileHash string `json:"containerfile_hash,omitempty"`
-}
-
-// sessionVerifiedProjectConfigPath returns the host-private path inside
-// sessionDir (outside the container-mounted manifest/ directory) where the
-// session's verified work.toml bytes are persisted for restarts and forks.
-func sessionVerifiedProjectConfigPath(sessionDir string) string {
-	return filepath.Join(filepath.Clean(sessionDir), sessionProjectConfigFileName)
-}
-
-func saveSessionVerifiedProjectConfig(sessionDir string, raw []byte, found bool) error {
-	return saveSessionVerifiedProjectConfigWithMeta(sessionDir, ProjectConfig{}, raw, found)
-}
-
-func saveSessionVerifiedProjectConfigWithMeta(sessionDir string, projectCfg ProjectConfig, raw []byte, found bool) error {
-	if strings.TrimSpace(sessionDir) == "" {
-		return errors.New("session directory is required to save project config")
-	}
-	env := persistedSessionProjectConfig{
-		Found: found,
-	}
-	if found {
-		env.Raw = raw
-		env.Commit = strings.TrimSpace(projectCfg.containerfileCommit)
-		env.ContainerfileHash = strings.TrimSpace(projectCfg.containerfileHash)
-	}
-	data, err := json.Marshal(env)
-	if err != nil {
-		return fmt.Errorf("encode verified session project config: %w", err)
-	}
-	return atomicWritePrivateFile(sessionVerifiedProjectConfigPath(sessionDir), append(data, '\n'))
-}
-
-func loadSessionVerifiedProjectConfig(sessionDir string, sourceRoot string) (ProjectConfig, []byte, bool, bool, error) {
-	if strings.TrimSpace(sessionDir) == "" {
-		return ProjectConfig{}, nil, false, false, nil
-	}
-	dirRoot, err := os.OpenRoot(filepath.Clean(sessionDir))
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, false, nil
-	}
-	if err != nil {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("open session directory %s: %w", sessionDir, err)
-	}
-	defer func() { _ = dirRoot.Close() }()
-
-	p := sessionVerifiedProjectConfigPath(sessionDir)
-	info, err := dirRoot.Lstat(sessionProjectConfigFileName)
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, false, nil
-	}
-	if err != nil {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("stat persisted project config %s: %w", p, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("refuse symlinked persisted project config %s", p)
-	}
-	if !info.Mode().IsRegular() {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("persisted project config %s must be a regular file", p)
-	}
-	data, err := readRegularFileInRoot(dirRoot, sessionProjectConfigFileName)
-	if errors.Is(err, os.ErrNotExist) {
-		return ProjectConfig{}, nil, false, false, nil
-	}
-	if errors.Is(err, syscall.ELOOP) {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("refuse symlinked persisted project config %s", p)
-	}
-	if err != nil {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("read persisted project config %s: %w", p, err)
-	}
-	var env persistedSessionProjectConfig
-	if err := json.Unmarshal(data, &env); err != nil {
-		return ProjectConfig{}, nil, false, false, fmt.Errorf("decode persisted project config %s: %w", p, err)
-	}
-	if !env.Found {
-		return ProjectConfig{}, nil, false, true, nil
-	}
-	cfg, err := parseProjectConfigBytes(sourceRoot, p, env.Raw)
-	if err != nil {
-		return ProjectConfig{}, nil, false, false, err
-	}
-	cfg.containerfileCommit = strings.TrimSpace(env.Commit)
-	cfg.containerfileHash = strings.TrimSpace(env.ContainerfileHash)
-	return cfg, env.Raw, true, true, nil
-}
-
-func sessionDirFromRecord(session sessionRecord) string {
-	if p := strings.TrimSpace(session.RepoPath); p != "" {
-		return filepath.Dir(filepath.Clean(p))
-	}
-	if p := strings.TrimSpace(session.HomePath); p != "" {
-		return filepath.Dir(filepath.Clean(p))
-	}
-	return ""
-}
-
-// loadAttachedRepoProjectConfigWithRaw loads work.toml strictly from the host
-// source repository (at repo.BaseCommit via git when recorded, falling back to
-// an untracked local work.toml in repo.SourcePath only when BaseCommit is unset
-// or matches source HEAD with no tracked work.toml). It never reads work.toml
-// from container-writable repo.WorktreePath so a running container or forked
-// workspace cannot smuggle unverified hooks under [trust] paths.
-func loadAttachedRepoProjectConfigWithRaw(ctx context.Context, repo attachedRepo) (ProjectConfig, []byte, bool, error) {
-	sourceRoot := strings.TrimSpace(repo.SourcePath)
-	if sourceRoot == "" {
-		return ProjectConfig{}, nil, false, nil
-	}
-	baseCommit := strings.TrimSpace(repo.BaseCommit)
-	if baseCommit != "" {
-		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, sourceRoot, baseCommit)
-		if err != nil {
-			return ProjectConfig{}, nil, false, err
-		}
-		if found {
-			return cfg, raw, true, nil
-		}
-		if headSHA, headErr := gitResolveCommit(ctx, sourceRoot, "HEAD"); headErr == nil && headSHA == baseCommit {
-			if out, _, lsErr := runGitCapture(ctx, sourceRoot, "ls-tree", headSHA, "--", "work.toml"); lsErr == nil && strings.TrimSpace(out) == "" {
-				return loadProjectConfigWithRaw(sourceRoot)
-			}
-		}
-		return ProjectConfig{}, nil, false, nil
-	}
-	return loadProjectConfigWithRaw(sourceRoot)
-}
-
-func loadProjectConfigForTargetWithRaw(target workspaceTarget) (ProjectConfig, []byte, bool, error) {
-	cfg, raw, found, err := loadProjectConfigWithRaw(target.SourcePath)
-	if err != nil {
-		return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
-	}
-	return cfg, raw, found, nil
-}
-
-func loadProjectConfigForTargetAndBaseWithRaw(ctx context.Context, target workspaceTarget, baseRef string) (ProjectConfig, []byte, bool, error) {
-	trimmedBase := strings.TrimSpace(baseRef)
-	if target.Mode == workspaceModeWorktree {
-		var baseCommit string
-		var headSHA string
-		if trimmedBase != "" {
-			var err error
-			baseCommit, err = gitResolveCommit(ctx, target.SourcePath, trimmedBase)
-			if err != nil {
-				return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
-			}
-			if h, headErr := gitResolveCommit(ctx, target.SourcePath, "HEAD"); headErr == nil {
-				headSHA = h
-			}
-		} else if h, headErr := gitResolveCommit(ctx, target.SourcePath, "HEAD"); headErr == nil {
-			baseCommit = h
-			headSHA = h
-		}
-		if baseCommit != "" {
-			cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, target.SourcePath, baseCommit)
-			if err != nil {
-				return ProjectConfig{}, nil, false, wrapCLIError(ExitUsage, ErrCodeConfigError, err)
-			}
-			if found {
-				return cfg, raw, true, nil
-			}
-			if headSHA != "" && headSHA == baseCommit {
-				return loadProjectConfigForTargetWithRaw(target)
-			}
-			return ProjectConfig{}, nil, false, nil
-		}
-	}
-	return loadProjectConfigForTargetWithRaw(target)
-}
-
-func loadProjectConfigForSessionWithRaw(ctx context.Context, session sessionRecord) (ProjectConfig, []byte, bool, error) {
-	sourcePath := strings.TrimSpace(session.SourcePath)
-	if sourcePath == "" {
-		return ProjectConfig{}, nil, false, nil
-	}
-	if sessionDir := sessionDirFromRecord(session); sessionDir != "" {
-		cfg, raw, found, persisted, err := loadSessionVerifiedProjectConfig(sessionDir, sourcePath)
-		if err != nil {
-			return ProjectConfig{}, nil, false, err
-		}
-		if persisted {
-			return cfg, raw, found, nil
-		}
-	}
-	if session.WorkspaceMode == workspaceModeWorktree && strings.TrimSpace(session.BaseCommit) != "" {
-		baseCommit := strings.TrimSpace(session.BaseCommit)
-		cfg, raw, found, err := loadProjectConfigFromGitCommitWithRaw(ctx, sourcePath, baseCommit)
-		if err != nil {
-			return ProjectConfig{}, nil, false, err
-		}
-		if found {
-			return cfg, raw, true, nil
-		}
-		// Fallback for untracked personal work.toml when work.toml is untracked at
-		// both BaseCommit (already verified above) and host HEAD.
-		if lsOut, _, lsErr := runGitCapture(ctx, sourcePath, "ls-tree", "HEAD", "--", "work.toml"); lsErr == nil && strings.TrimSpace(lsOut) == "" {
-			return loadProjectConfigWithRaw(sourcePath)
-		}
-		return ProjectConfig{}, nil, false, nil
-	}
-	return loadProjectConfigWithRaw(sourcePath)
-}
-
-func parseProjectConfigBytes(root string, label string, data []byte) (ProjectConfig, error) {
-	var cfg ProjectConfig
-	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
-		return ProjectConfig{}, fmt.Errorf("parse project config %s: %w", label, err)
-	}
-	if err := validateRuntimeName(cfg.Container.Runtime, true); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if err := validateContainerShell("container.shell", cfg.Container.Shell, true); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if err := validateContainerAbsPath("container.canonical_root", cfg.Container.CanonicalRoot); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if err := validateContainerHomePath("container.home", cfg.Container.Home); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if strings.TrimSpace(cfg.Container.CanonicalRoot) != "" && strings.TrimSpace(cfg.Container.Home) != "" {
-		if err := validateContainerPathSeparation("container.canonical_root", cfg.Container.CanonicalRoot, "container.home", cfg.Container.Home); err != nil {
-			return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-		}
-	}
-	if cfg.Container.CPUs < 0 {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: container.cpus must be >= 0", label)
-	}
-	if strings.TrimSpace(cfg.Container.Containerfile) != "" {
-		if _, err := validatePathInsideRoot(root, cfg.Container.Containerfile, "container.containerfile"); err != nil {
-			return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-		}
-	}
-	if err := validateProjectDepsConfig(root, cfg.Deps); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if _, err := cfg.effectivePorts(); err != nil {
-		return ProjectConfig{}, fmt.Errorf("validate project config %s: %w", label, err)
-	}
-	if trimmedRoot := strings.TrimSpace(root); trimmedRoot != "" {
-		if canonicalRoot, evalErr := evalSymlinksOrAbs(trimmedRoot); evalErr == nil {
-			cfg.sourceRoot = canonicalRoot
-		} else {
-			cfg.sourceRoot = filepath.Clean(trimmedRoot)
-		}
-	}
-	return cfg, nil
-}
-
-func resolveConfigPath(path string) (string, error) {
-	if path == "" {
-		path = os.Getenv(configEnv)
-	}
-	if path == "" {
+	if cfgPath == "" {
 		defaultPath, err := DefaultConfigPath()
 		if err != nil {
 			return "", err
 		}
-		path = defaultPath
+		cfgPath = defaultPath
 	}
-	return expandPath(path)
+	return expandPath(cfgPath)
 }
 
-func emptyConfig(path string) *Config {
-	return &Config{Path: path, Dir: filepath.Dir(path)}
+func emptyConfig(cfgPath string) *Config {
+	return &Config{Path: cfgPath, Dir: filepath.Dir(cfgPath)}
 }
 
 func (c *Config) load(data []byte) error {
@@ -748,10 +246,8 @@ func (c *Config) load(data []byte) error {
 		return err
 	}
 	c.Container = file.Container
-	c.Deps = file.Deps
 	c.State = file.State
 	c.Tools = file.Tools
-	c.Trust = file.Trust
 	c.Profiles = file.Profiles
 	c.Hosts = file.Hosts
 	c.Workspaces = file.Workspaces
@@ -762,10 +258,10 @@ func (c *Config) validate() error {
 	if err := validateRuntimeName(c.Container.Runtime, true); err != nil {
 		return err
 	}
-	if strings.TrimSpace(c.Container.BaseImage) == "" {
-		return errors.New("container.base_image is required")
+	if err := validateContainerImageRef("container.base_image", c.Container.BaseImage); err != nil {
+		return err
 	}
-	if err := validateContainerShell("container.shell", c.Container.Shell, false); err != nil {
+	if err := validateContainerShell("container.shell", c.Container.Shell); err != nil {
 		return err
 	}
 	if err := validateContainerAbsPath("container.canonical_root", c.Container.CanonicalRoot); err != nil {
@@ -783,10 +279,8 @@ func (c *Config) validate() error {
 	if c.Container.PidsLimit < 0 {
 		return errors.New("container.pids_limit must be >= 0")
 	}
-	if strings.TrimSpace(c.Deps.PruneAfter) != "" {
-		if _, err := parseHumanDuration(c.Deps.PruneAfter); err != nil {
-			return fmt.Errorf("deps.prune_after: %w", err)
-		}
+	if err := validateContainerEnvKeys("container.env_passthrough", c.Container.EnvPassthrough); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.Container.MiseConfig) != "" {
 		if _, err := expandPath(c.Container.MiseConfig); err != nil {
@@ -796,28 +290,33 @@ func (c *Config) validate() error {
 	if strings.TrimSpace(c.State.Root) == "" {
 		return errors.New("state.root is required")
 	}
-	if _, err := expandPath(c.State.Root); err != nil {
+	stateRoot, err := expandPath(c.State.Root)
+	if err != nil {
 		return fmt.Errorf("state.root: %w", err)
 	}
 	if strings.TrimSpace(c.State.CacheRoot) != "" {
-		if _, err := expandPath(c.State.CacheRoot); err != nil {
+		cacheRoot, err := expandPath(c.State.CacheRoot)
+		if err != nil {
 			return fmt.Errorf("state.cache_root: %w", err)
+		}
+		if !isPathWithin(cacheRoot, stateRoot) {
+			return fmt.Errorf("state.cache_root %q must reside within state.root %q", c.State.CacheRoot, c.State.Root)
 		}
 	}
 	for alias, hostCfg := range c.Hosts {
 		if strings.TrimSpace(alias) == "" {
 			return errors.New("hosts alias name must not be empty")
 		}
-		target := strings.TrimSpace(hostCfg.SSH)
+		target := strings.TrimSpace(hostCfg.Target)
 		if target == "" {
 			target = alias
 		}
 		if _, err := validateRemoteHost(target); err != nil {
 			return fmt.Errorf("hosts.%s: %w", alias, err)
 		}
-		if err := validateRuntimeName(hostCfg.Runtime, true); err != nil {
-			return fmt.Errorf("hosts.%s: %w", alias, err)
-		}
+	}
+	if err := validateProfiles(c.Profiles); err != nil {
+		return err
 	}
 	for alias, wsCfg := range c.Workspaces {
 		if strings.TrimSpace(alias) == "" {
@@ -826,47 +325,100 @@ func (c *Config) validate() error {
 		if strings.TrimSpace(wsCfg.Path) == "" {
 			return fmt.Errorf("workspaces.%s.path is required", alias)
 		}
+		if _, err := expandPath(wsCfg.Path); err != nil {
+			return fmt.Errorf("workspaces.%s.path: %w", alias, err)
+		}
+		if strings.TrimSpace(wsCfg.Image) != "" {
+			if err := validateContainerImageRef("workspaces."+alias+".image", wsCfg.Image); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(wsCfg.Shell) != "" {
+			if err := validateContainerShell("workspaces."+alias+".shell", wsCfg.Shell); err != nil {
+				return err
+			}
+		}
 		if err := validateRuntimeName(wsCfg.Runtime, true); err != nil {
 			return fmt.Errorf("workspaces.%s: %w", alias, err)
 		}
-	}
-	for _, rawPath := range c.Trust.Paths {
-		if strings.TrimSpace(rawPath) == "" {
-			continue
+		if wsCfg.CPUs < 0 {
+			return fmt.Errorf("workspaces.%s.cpus must be >= 0", alias)
 		}
-		if _, err := expandPath(strings.TrimSpace(rawPath)); err != nil {
-			return fmt.Errorf("trust.paths: %w", err)
+		if _, err := wsCfg.parsedPorts(alias); err != nil {
+			return err
 		}
-	}
-	if err := validateProfiles(c.Profiles); err != nil {
-		return err
+		if err := validateContainerEnvKeys("workspaces."+alias+".env_passthrough", wsCfg.EnvPassthrough); err != nil {
+			return err
+		}
+		if strings.TrimSpace(wsCfg.Profile) != "" {
+			if _, err := resolveProfile(c, wsCfg.Profile); err != nil {
+				return fmt.Errorf("workspaces.%s.profile: %w", alias, err)
+			}
+		}
 	}
 	return nil
 }
 
-// ResolveHostAlias resolves a configured host alias to its SSH target, ForwardAgent, and default runtime.
-func (c *Config) ResolveHostAlias(host string) (sshTarget string, forwardAgent bool, defaultRuntime string) {
+// ResolveHostAlias resolves a configured host alias to its SSH target and ForwardAgent flag.
+func (c *Config) ResolveHostAlias(host string) (sshTarget string, forwardAgent bool) {
 	trimmed := strings.TrimSpace(host)
 	if c == nil || trimmed == "" {
-		return trimmed, false, ""
+		return trimmed, false
 	}
 	if hc, ok := c.Hosts[trimmed]; ok {
-		target := strings.TrimSpace(hc.SSH)
+		target := strings.TrimSpace(hc.Target)
 		if target == "" {
 			target = trimmed
 		}
-		return target, hc.ForwardAgent, strings.TrimSpace(hc.Runtime)
+		return target, hc.ForwardAgent
 	}
-	return trimmed, false, ""
+	return trimmed, false
 }
 
 // ResolveWorkspaceAlias looks up a named workspace alias in config.toml.
-func (c *Config) ResolveWorkspaceAlias(alias string) (WorkspaceAliasConfig, bool) {
+func (c *Config) ResolveWorkspaceAlias(alias string) (WorkspaceConfig, bool) {
 	if c == nil || len(c.Workspaces) == 0 {
-		return WorkspaceAliasConfig{}, false
+		return WorkspaceConfig{}, false
 	}
 	ws, ok := c.Workspaces[strings.TrimSpace(alias)]
 	return ws, ok
+}
+
+// ResolveWorkspaceByPath finds a configured [workspaces.<alias>] whose canonical
+// path matches targetPath.
+func (c *Config) ResolveWorkspaceByPath(targetPath string) (string, WorkspaceConfig, bool) {
+	if c == nil || len(c.Workspaces) == 0 || strings.TrimSpace(targetPath) == "" {
+		return "", WorkspaceConfig{}, false
+	}
+	canonTarget, err := resolveCanonicalPathWithAncestor(targetPath)
+	if err != nil {
+		return "", WorkspaceConfig{}, false
+	}
+	aliases := make([]string, 0, len(c.Workspaces))
+	for alias := range c.Workspaces {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		ws := c.Workspaces[alias]
+		expanded, expErr := expandPath(ws.Path)
+		if expErr != nil {
+			continue
+		}
+		canonWS, wsErr := resolveCanonicalPathWithAncestor(expanded)
+		if wsErr != nil {
+			continue
+		}
+		if canonWS == canonTarget {
+			return alias, ws, true
+		}
+	}
+	return "", WorkspaceConfig{}, false
+}
+
+// StateRootPath returns the expanded state root path.
+func (c *Config) StateRootPath() (string, error) {
+	return expandPath(c.State.Root)
 }
 
 // CacheRootPath returns the expanded optional cache root path, or "" if unset.
@@ -902,20 +454,11 @@ func validateRuntimeName(name string, allowEmpty bool) error {
 }
 
 var reservedContainerRoots = []string{
-	"/bin",
-	"/sbin",
-	"/usr",
-	"/lib",
-	"/lib64",
-	"/etc",
-	"/proc",
-	"/sys",
-	"/run",
-	"/var",
-	"/tmp",
-	"/mise",
-	"/cache",
-	"/root",
+	"/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc", "/sys",
+	"/run", "/var", "/tmp", "/mise", "/cache", "/root",
+	"/dev/shm", "/dev/pts", "/dev/null", "/dev/zero", "/dev/full",
+	"/dev/random", "/dev/urandom", "/dev/tty", "/dev/console", "/dev/ptmx",
+	"/dev/mqueue", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr",
 }
 
 func validateContainerAbsPath(field string, value string) error {
@@ -967,11 +510,8 @@ func validateContainerHomePath(field string, value string) error {
 	return nil
 }
 
-func validateContainerShell(field string, value string, allowEmpty bool) error {
+func validateContainerShell(field string, value string) error {
 	if value == "" {
-		if allowEmpty {
-			return nil
-		}
 		return fmt.Errorf("%s is required", field)
 	}
 	for _, r := range value {
@@ -987,6 +527,73 @@ func validateContainerShell(field string, value string, allowEmpty bool) error {
 	}
 	if !strings.HasPrefix(value, "/") {
 		return fmt.Errorf("%s must be an absolute path starting with /", field)
+	}
+	return nil
+}
+
+func validateContainerToken(field string, val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || trimmed != val {
+		return fmt.Errorf("%s %q must not be empty or have surrounding whitespace", field, val)
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("%s %q must not start with '-'", field, val)
+	}
+	for _, r := range trimmed {
+		if r == '\x00' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("%s %q must not contain whitespace or control characters", field, val)
+		}
+	}
+	return nil
+}
+
+func validateContainerImageRef(field string, ref string) error {
+	return validateContainerToken(field, ref)
+}
+
+func validateContainerName(name string) error {
+	return validateContainerToken("container name", name)
+}
+
+var reservedContainerEnvExact = map[string]struct{}{
+	"HOME": {}, "PATH": {}, "USER": {}, "LOGNAME": {}, "SSH_AUTH_SOCK": {},
+}
+
+var reservedContainerEnvPrefixes = []string{"XDG_", "MISE_", "GIT_", "WORK_SESSION_"}
+
+// validateContainerEnvKey rejects invalid or reserved environment variable names.
+func validateContainerEnvKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed != key {
+		return fmt.Errorf("environment variable name %q must not be empty or have surrounding whitespace", key)
+	}
+	for i, r := range trimmed {
+		isLetter := (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_'
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 && !isLetter {
+			return fmt.Errorf("invalid environment variable name %q", key)
+		}
+		if !isLetter && !isDigit {
+			return fmt.Errorf("invalid environment variable name %q", key)
+		}
+	}
+	upper := strings.ToUpper(trimmed)
+	if _, reserved := reservedContainerEnvExact[upper]; reserved {
+		return fmt.Errorf("environment variable %q is reserved by work", key)
+	}
+	for _, prefix := range reservedContainerEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return fmt.Errorf("environment variable %q is reserved by work (%s*)", key, prefix)
+		}
+	}
+	return nil
+}
+
+func validateContainerEnvKeys(field string, keys []string) error {
+	for _, k := range keys {
+		if err := validateContainerEnvKey(k); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
 	}
 	return nil
 }
@@ -1015,30 +622,23 @@ func validateContainerPathSeparation(aField string, aPath string, bField string,
 	return nil
 }
 
-// StateRootPath returns the expanded state root path.
-func (c *Config) StateRootPath() (string, error) {
-	return expandPath(c.State.Root)
-}
-
-func expandPath(path string) (string, error) {
-	if strings.ContainsRune(path, '\x00') {
+func expandPath(p string) (string, error) {
+	if strings.ContainsRune(p, '\x00') {
 		return "", errors.New("path must not contain NUL")
 	}
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", fmt.Errorf("expand %q: %w", path, err)
+			return "", fmt.Errorf("expand %q: %w", p, err)
 		}
-		if path == "~" {
+		if p == "~" {
 			return home, nil
 		}
-		return filepath.Join(home, path[2:]), nil
+		return filepath.Join(home, p[2:]), nil
 	}
-	return path, nil
+	return p, nil
 }
 
-// parseHumanDuration parses Go durations plus day ("d") and week ("w") units
-// such as "14d", "72h", "30m", or "1d12h".
 func parseHumanDuration(raw string) (time.Duration, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1091,102 +691,4 @@ func parseHumanDuration(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("duration %q must be greater than zero", raw)
 	}
 	return total, nil
-}
-
-func validateProjectDepsConfig(root string, deps ProjectDepsConfig) error {
-	for mgr := range deps.Auto {
-		switch mgr {
-		case "pnpm", "npm", "uv":
-		default:
-			return fmt.Errorf("deps.auto.%s is not supported; allowed keys are pnpm, npm, uv", mgr)
-		}
-	}
-
-	for name, target := range deps.Targets {
-		if err := validateDepTargetName(name); err != nil {
-			return fmt.Errorf("deps.targets.%s: %w", name, err)
-		}
-		if trimmedDir := strings.TrimSpace(target.Dir); trimmedDir != "" && trimmedDir != "." {
-			if hasGitPathSegment(trimmedDir) {
-				return fmt.Errorf("deps.targets.%s.dir %q must not reference .git", name, target.Dir)
-			}
-			if _, err := validatePathInsideRoot(root, trimmedDir, "deps.targets."+name+".dir"); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func validateDepTargetName(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" || trimmed != name || trimmed == "." || trimmed == ".." {
-		return fmt.Errorf("invalid target name %q", name)
-	}
-	for _, r := range trimmed {
-		valid := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
-		if !valid {
-			return fmt.Errorf("invalid character %q in target name %q", r, name)
-		}
-	}
-	return nil
-}
-
-func hasGitPathSegment(relPath string) bool {
-	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath))))
-	for _, seg := range strings.Split(cleaned, "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
-		}
-	}
-	return false
-}
-
-// validatePathInsideRoot verifies that relPath is a relative path that resolves
-// strictly inside root (rejecting absolute paths, `..` traversal, and symlink
-// escapes outside root).
-func validatePathInsideRoot(root string, relPath string, field string) (string, error) {
-	trimmed := strings.TrimSpace(relPath)
-	if trimmed == "" {
-		return "", fmt.Errorf("%s must not be empty", field)
-	}
-	if strings.ContainsRune(trimmed, '\x00') {
-		return "", fmt.Errorf("%s must not contain NUL", field)
-	}
-	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return "", fmt.Errorf("%s %q must be relative to the project root", field, relPath)
-	}
-	cleanedRel := filepath.Clean(filepath.FromSlash(trimmed))
-	if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%s %q must not escape the project root", field, relPath)
-	}
-
-	realRoot, err := evalSymlinksOrAbs(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve project root %s: %w", root, err)
-	}
-	joined := filepath.Join(realRoot, cleanedRel)
-
-	// Walk up to the nearest existing ancestor to catch symlink escapes even if
-	// the final leaf does not exist yet.
-	probe := joined
-	for {
-		if _, statErr := os.Lstat(probe); statErr == nil {
-			realProbe, evalErr := filepath.EvalSymlinks(probe)
-			if evalErr != nil {
-				return "", fmt.Errorf("resolve %s %q: %w", field, relPath, evalErr)
-			}
-			rel, relErr := filepath.Rel(realRoot, realProbe)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || (probe == joined && rel == ".") {
-				return "", fmt.Errorf("%s %q resolves outside the project root", field, relPath)
-			}
-			break
-		}
-		parent := filepath.Dir(probe)
-		if parent == probe {
-			break
-		}
-		probe = parent
-	}
-	return joined, nil
 }

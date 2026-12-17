@@ -57,8 +57,12 @@ func (a *App) newDoctorCommand() *cobra.Command {
 			} else {
 				a.printDoctorReport(report)
 			}
-			if report.Failures > 0 || strict && report.Warnings > 0 {
-				return ExitError{Code: 1, Err: doctorExitError(report, strict)}
+			if report.Failures > 0 || (strict && report.Warnings > 0) {
+				err := ExitError{Code: 1, Err: doctorExitError(report, strict)}
+				if jsonOutput {
+					return ReportedError{Err: err}
+				}
+				return err
 			}
 			return nil
 		},
@@ -113,21 +117,13 @@ func (a *App) runDoctor(ctx context.Context, runtimeOverride string) doctorRepor
 		if rootErr != nil {
 			report.add(doctorStatusFail, "state", "state.root", loadedCfg.State.Root, rootErr.Error())
 		} else if report.checkPrivatePath("state", "state.root", stateRoot, "state root", true, 0o700, "state root does not exist; run `work init`") {
-			dbPath := stateDBPath(stateRoot)
-			if report.checkPrivatePath("state", "state.db", dbPath, "state database", false, 0o600, "state database does not exist; run `work init`") {
-				store, version, openErr := openStateStoreReadOnly(stateRoot)
-				if openErr != nil {
-					report.add(doctorStatusFail, "state", "state.db.version", dbPath, openErr.Error())
-				} else {
-					if version < stateDBVersion {
-						report.add(doctorStatusWarn, "state", "state.db.version", dbPath, fmt.Sprintf("state database schema version %d (will migrate to %d on next write)", version, stateDBVersion))
-					} else {
-						report.add(doctorStatusOK, "state", "state.db.version", dbPath, fmt.Sprintf("state database schema version %d", version))
-					}
-					if closeErr := store.close(); closeErr != nil {
-						report.add(doctorStatusFail, "state", "state.db.close", dbPath, closeErr.Error())
-					}
-				}
+			report.checkPrivatePath("state", "state.sessions", filepath.Join(stateRoot, "sessions"), "sessions directory", true, 0o700, "sessions directory does not exist; run `work init`")
+			report.checkPrivatePath("state", "state.archive", filepath.Join(stateRoot, "archive"), "archive directory", true, 0o700, "archive directory does not exist; run `work init`")
+			report.checkPrivatePath("state", "state.cache", filepath.Join(stateRoot, "cache"), "cache directory", true, 0o700, "cache directory does not exist; run `work init`")
+			if supportsCoW(stateRoot) {
+				report.add(doctorStatusOK, "state", "state.cow", stateRoot, "filesystem supports copy-on-write cloning")
+			} else {
+				report.add(doctorStatusWarn, "state", "state.cow", stateRoot, "filesystem does not support copy-on-write cloning (using byte copy fallback)")
 			}
 		}
 	}
@@ -146,33 +142,28 @@ func (a *App) checkRuntimes(ctx context.Context, report *doctorReport, requested
 		makeRuntime = defaultRuntimeFactory
 	}
 
-	switch mode {
-	case runtimeDocker:
-		rt, err := makeRuntime(runtimeDocker)
+	checkSingle := func(name, bin, label string) {
+		rt, err := makeRuntime(name)
 		if err != nil {
-			report.add(doctorStatusFail, "runtime", "runtime.docker", "docker", err.Error())
+			report.add(doctorStatusFail, "runtime", "runtime."+name, bin, err.Error())
 			return
 		}
 		if err := rt.Available(ctx); err != nil {
-			report.add(doctorStatusFail, "runtime", "runtime.docker", "docker", err.Error())
+			report.add(doctorStatusFail, "runtime", "runtime."+name, bin, err.Error())
 			return
 		}
-		report.add(doctorStatusOK, "runtime", "runtime.docker", "docker", "Docker runtime is available")
+		report.add(doctorStatusOK, "runtime", "runtime."+name, bin, label+" runtime is available")
+	}
+
+	switch mode {
+	case runtimeDocker:
+		checkSingle(runtimeDocker, "docker", "Docker")
 	case runtimeApple:
 		if runtime.GOOS != "darwin" && a.runtimeFactory == nil {
 			report.add(doctorStatusFail, "runtime", "runtime.apple", "container", "Apple container runtime is only supported on macOS")
 			return
 		}
-		rt, err := makeRuntime(runtimeApple)
-		if err != nil {
-			report.add(doctorStatusFail, "runtime", "runtime.apple", "container", err.Error())
-			return
-		}
-		if err := rt.Available(ctx); err != nil {
-			report.add(doctorStatusFail, "runtime", "runtime.apple", "container", err.Error())
-			return
-		}
-		report.add(doctorStatusOK, "runtime", "runtime.apple", "container", "Apple container runtime is available")
+		checkSingle(runtimeApple, "container", "Apple container")
 	default:
 		candidates := autoRuntimeOrder(runtime.GOOS)
 		healthyCount := 0
@@ -230,29 +221,29 @@ func (r *doctorReport) checkPlatform() {
 }
 
 func (r *doctorReport) checkTool(area, id, tool string) {
-	path, err := exec.LookPath(tool)
+	p, err := exec.LookPath(tool)
 	if err != nil {
 		r.add(doctorStatusFail, area, id, tool, fmt.Sprintf("%s not found on PATH", tool))
 		return
 	}
-	r.add(doctorStatusOK, area, id, path, "required tool is available")
+	r.add(doctorStatusOK, area, id, p, "required tool is available")
 }
 
-func (r *doctorReport) checkPrivatePath(area, id, path, label string, wantDir bool, mode os.FileMode, missingMessage string) bool {
-	info, err := os.Lstat(filepath.Clean(path))
+func (r *doctorReport) checkPrivatePath(area, id, p, label string, wantDir bool, mode os.FileMode, missingMessage string) bool {
+	info, err := os.Lstat(filepath.Clean(p))
 	if errors.Is(err, os.ErrNotExist) {
-		r.add(doctorStatusFail, area, id, path, missingMessage)
+		r.add(doctorStatusFail, area, id, p, missingMessage)
 		return false
 	}
 	if err != nil {
-		r.add(doctorStatusFail, area, id, path, fmt.Sprintf("stat %s: %s", label, err))
+		r.add(doctorStatusFail, area, id, p, fmt.Sprintf("stat %s: %s", label, err))
 		return false
 	}
-	if err := ensurePrivateInfo(path, label, info, wantDir, mode); err != nil {
-		r.add(doctorStatusFail, area, id, path, err.Error())
+	if err := ensurePrivateInfo(p, label, info, wantDir, mode); err != nil {
+		r.add(doctorStatusFail, area, id, p, err.Error())
 		return false
 	}
-	r.add(doctorStatusOK, area, id, path, fmt.Sprintf("%s is private", label))
+	r.add(doctorStatusOK, area, id, p, fmt.Sprintf("%s is private", label))
 	return true
 }
 

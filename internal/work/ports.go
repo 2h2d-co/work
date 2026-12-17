@@ -5,17 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const (
-	sessionPortsFileName = "ports.json"
-	minTCPPort           = 1
-	maxTCPPort           = 65535
+	minTCPPort = 1
+	maxTCPPort = 65535
 )
 
 // portSpec is a declared container port to publish on host loopback (127.0.0.1).
@@ -60,8 +57,6 @@ func validatePortName(name string) error {
 }
 
 // parsePortFlag parses a CLI or string port specification in "PORT" or "NAME:PORT" form.
-// Explicit host-IP or host-port bindings are rejected so container ports are always
-// published exclusively on ephemeral host loopback (127.0.0.1).
 func parsePortFlag(raw string) (portSpec, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -143,9 +138,6 @@ func parseConfigPortSpecs(field string, raw []any) ([]portSpec, error) {
 	return specs, nil
 }
 
-// mergePortSpecs merges port declarations in priority order and deduplicates by ContainerPort.
-// Earlier sources win for ordering and explicit names; if an earlier declaration is unnamed
-// and a later source provides a name for the same container port, the name is adopted.
 func mergePortSpecs(sources ...[]portSpec) []portSpec {
 	var merged []portSpec
 	indexByPort := make(map[int]int)
@@ -171,52 +163,6 @@ func mergePortSpecs(sources ...[]portSpec) []portSpec {
 	return merged
 }
 
-func sessionPortsPath(sessionDir string) string {
-	return filepath.Join(sessionDir, sessionPortsFileName)
-}
-
-func saveSessionPorts(sessionDir string, ports []portSpec) error {
-	p := sessionPortsPath(sessionDir)
-	if len(ports) == 0 {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove %s: %w", p, err)
-		}
-		return nil
-	}
-	// Persist only configured port declarations (never ephemeral HostPort values).
-	persisted := make([]portSpec, 0, len(ports))
-	for _, spec := range ports {
-		if err := validatePortNumber(spec.ContainerPort); err != nil {
-			continue
-		}
-		persisted = append(persisted, portSpec{
-			Name:          strings.TrimSpace(spec.Name),
-			ContainerPort: spec.ContainerPort,
-		})
-	}
-	data, err := json.Marshal(persisted)
-	if err != nil {
-		return fmt.Errorf("encode session ports: %w", err)
-	}
-	return atomicWritePrivateFile(p, append(data, '\n'))
-}
-
-func loadSessionPorts(sessionDir string) ([]portSpec, error) {
-	p := filepath.Clean(sessionPortsPath(sessionDir))
-	data, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read session ports %s: %w", p, err)
-	}
-	var ports []portSpec
-	if err := json.Unmarshal(data, &ports); err != nil {
-		return nil, fmt.Errorf("decode session ports %s: %w", p, err)
-	}
-	return mergePortSpecs(ports), nil
-}
-
 func formatLoopbackURL(hostIP string, hostPort int) string {
 	ip := strings.TrimSpace(hostIP)
 	if ip == "" {
@@ -225,10 +171,6 @@ func formatLoopbackURL(hostIP string, hostPort int) string {
 	return "http://" + net.JoinHostPort(ip, strconv.Itoa(hostPort))
 }
 
-// parseDockerPortOutput parses lines emitted by `docker port <container>`, such as:
-//
-//	3000/tcp -> 127.0.0.1:49153
-//	5173/tcp -> [::1]:49154
 func parseDockerPortOutput(raw string) []publishedPort {
 	var result []publishedPort
 	for _, line := range strings.Split(raw, "\n") {
@@ -240,16 +182,12 @@ func parseDockerPortOutput(raw string) []publishedPort {
 		if !ok {
 			continue
 		}
-		left = strings.TrimSpace(left)
-		right = strings.TrimSpace(right)
-
-		portStr, _, _ := strings.Cut(left, "/")
+		portStr, _, _ := strings.Cut(strings.TrimSpace(left), "/")
 		containerPort, err := strconv.Atoi(strings.TrimSpace(portStr))
 		if err != nil || validatePortNumber(containerPort) != nil {
 			continue
 		}
-
-		hostIP, hostPortStr, err := net.SplitHostPort(right)
+		hostIP, hostPortStr, err := net.SplitHostPort(strings.TrimSpace(right))
 		if err != nil {
 			continue
 		}
@@ -332,8 +270,6 @@ func allocateEphemeralLoopbackPort() (int, error) {
 	return addr.Port, nil
 }
 
-// enrichPublishedPorts attaches configured port names to live inspected ports and orders
-// them by declared spec order (with any remaining live ports sorted by ContainerPort).
 func enrichPublishedPorts(live []publishedPort, specs []portSpec) []publishedPort {
 	if len(live) == 0 {
 		return nil

@@ -1,16 +1,16 @@
 # work CLI Project Instructions
 
-`work` is a Go-based, cross-platform (macOS and Linux) CLI for launching isolated container sessions for coding-agent development using Docker or Apple `container`.
+`work` is a pure-Go (`CGO_ENABLED=0`), cross-platform (macOS and Linux) CLI for launching isolated container sessions for coding-agent development using Docker or Apple `container`.
 
 ## Conventions
 
 - Format commit messages according to [Conventional Commits](https://www.conventionalcommits.org/).
 - Maintain `CHANGELOG.md` using the [Keep a Changelog](https://keepachangelog.com/) style.
 - Add changelog entries for changes whose commit would be `feat:` or `fix:`; keep entries under `Unreleased` until a release is made.
-- Release commits should do the following:
+- Release commits must:
   - be created with `scripts/release.sh VERSION` from clean `main` synchronized with `origin/main`;
-  - package CGO artifacts in the read-only `prepare-release.yml` workflow;
-  - locally download and validate the exact immutable preparation artifact;
+  - package pure-Go (`CGO_ENABLED=0`) artifacts in the read-only `prepare-release.yml` workflow via `scripts/package-release.sh`;
+  - locally download and validate the exact immutable preparation artifact with `scripts/validate-release.sh` (verifying exact member count, regular executable `work` binary, regular non-executable docs, and rejecting symlinks/hardlinks/duplicates/special files);
   - include the release-manifest digest, source commit, preparation run, and artifact ID in an SSH-signed commit;
   - move `Unreleased` changelog entries into a dated section for stable releases;
   - keep prerelease changes under `Unreleased`;
@@ -18,45 +18,51 @@
   - leave the release commit's tree identical to its prepared, signed parent;
   - create a lightweight `vVERSION` tag and push the commit and tag atomically.
 
+## Threat Model & Five Unbreakable Isolation Rules
+
+Treat every session container and every untrusted source repository as potentially adversarial. Every change and audit must uphold all five invariants:
+
+1. **Zero Host `$HOME` RW Mounts (`validateWritableMountRule`):**
+   - Every container mount across `trusted`, `restricted`, `review`, and custom profiles MUST be read-only OR strictly beneath canonical `state.root`. `buildContainerStartSpec` enforces `validateWritableMountRule` before invoking the runtime (`ExitPolicyRefused = 7`).
+   - All four coding agents (`pi`, `claude`, `codex`, `agy`) are seeded into `<session>/home` strictly via allowlisted file copies (refreshed on `work resume`) — zero host `$HOME` RW mounts, zero `:ro` overlay denylists, zero placeholder files created in host `$HOME`.
+   - `gh` CLI config (`~/.config/gh`) is mounted strictly read-only when enabled.
+   - Package caches (`MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, `GOMODCACHE`, `GOCACHE`) live exclusively under container-owned `<state.root>/cache` (or `<state.root>/cache-isolated` in `restricted`, or read-only `/cache` with session-local `GOCACHE`/`MISE_CACHE_DIR` in `review`). `state.cache_root` must reside within `state.root`.
+   - Baked Mise tools stay read-only (`a+rX`) in the image layer under `MISE_SYSTEM_DATA_DIR=/mise` with `--read-only`, while per-session `MISE_DATA_DIR` (`$HOME/.local/share/mise`) and `MISE_STATE_DIR` remain writable.
+   - Copy only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys); forward SSH agent via `--ssh` on Apple `container` and host socket / per-exec Linux Unix relay (`/run/work-ssh/agent-<8hex>.sock`) on Docker.
+2. **Host-Only Configuration & Env Boundaries:**
+   - All policy lives in the host-owned private (`0600`) config at `$XDG_CONFIG_HOME/work/config.toml` (fallback `~/.config/work/config.toml`, overridable via `WORK_CONFIG` / `--config`). Never read or trust repo-local `work.toml` files.
+   - `loadOptionalConfig` (used by `--host` and `work image build`) returns `(nil, false, nil)` only when `config.toml` does not exist; it never swallows `0644` permission errors or TOML syntax/validation errors.
+   - Workspace `mise.toml` is ignored inside containers by default (`MISE_IGNORED_CONFIG_PATHS=<container_project_path>`) unless explicitly opted in via host-owned `[workspaces.<alias>] trust_mise = true`.
+   - `env_passthrough` passes ONLY variables requested in `[workspaces.<alias>].env_passthrough` intersected with global `[container].env_passthrough` (always empty in `restricted`/`review`). Reserved keys (`HOME`, `PATH`, `USER`, `LOGNAME`, `SSH_AUTH_SOCK`, `XDG_*`, `MISE_*`, `GIT_*`, `WORK_SESSION_*`) are rejected everywhere, including `work exec -e`.
+   - Container runtimes pass `-e KEY` name-only flags on CLI argv and supply `KEY=VALUE` via child process environment (`splitEnvForCLI`), never exposing secret values in process argv.
+   - Docker containers always enforce `--security-opt no-new-privileges`, `--cap-drop=ALL`, `--pids-limit` (default `4096`), and loopback-only (`127.0.0.1`) port publishing. Never forward `GITHUB_TOKEN` BuildKit secrets to custom Containerfiles.
+3. **Objects-Only Private Git Ingestion & Hardened Host Git:**
+   - Source repositories MUST pass `validateSourceGitRepo` (`Lstat(.git)` is a real directory — rejecting `gitdir:` pointer files, symlinked `.git`, bare repos, and `.git` subdirectories).
+   - `ingestPrivateRepo` initializes a fresh `.git`, CoW-copies ONLY regular files under `objects/pack/*` and `objects/[0-9a-f][0-9a-f]/*` (falling back to `git fetch --no-tags --no-recurse-submodules` when `objects/info/alternates` exists), transfers `refs/heads`, `refs/tags`, and `refs/remotes` via `for-each-ref | update-ref --stdin`, and synthesizes a clean static `.git/config` preserving only validated identity and non-`ext::`/non-`file:` remotes.
+   - Every host Git invocation enforces `GIT_NO_LAZY_FETCH=1`, `GIT_PROTOCOL_FROM_USER=0`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c core.sshCommand=false`, `-c core.askPass=false`, `-c core.gitProxy=false`, `-c core.alternateRefsCommand=`, `-c diff.external=`, `-c protocol.allow=never`, `-c protocol.ext.allow=never`, and dynamic `GIT_CONFIG_COUNT`/`KEY`/`VALUE` neutralization of `hook.*` (including Git 2.56+ subsection names containing `=`), `filter.*`, `diff.*`, and `merge.*.driver`.
+   - Exclude `.env` / `.env.*` unless `--copy-env` is passed, and copy only top-level regular files via `*os.Root` without following symlinks.
+4. **Airgapped Bundle Review & Extraction:**
+   - Host Git never inspects container-writable `<session>/workspace` directly.
+   - `work status`, `work diff`, and `work fetch` run an ephemeral `--network none --read-only --cap-drop=ALL` exporter container with `/work` mounted `:ro` and `/tmp` on `noexec,nosuid,nodev` tmpfs, constructing an independent worktree snapshot immune to `assume-unchanged`, `filter.clean`, `refs/replace`, and `.git/info/exclude`, and streaming raw `git bundle` bytes to stdout.
+   - The host imports the bundle with `fetch.fsckObjects=true` into a host-private bare review repo under `<session>/review/`, pins `refs/work-export/head`, and performs status/diff/fetch exclusively against that verified review repo.
+   - `work fetch` targets the recorded pinned branch (`work/<session>`) by default or explicit `--branch` (rejecting `HEAD`, `@`, `@{-1}`, checked-out host branches, and detached HEAD unless `--branch` is passed; rejecting non-fast-forward without `--force` with `ExitConflict = 4`; enforcing `--no-recurse-submodules` and `fetch.fsckObjects=true`).
+5. **Pure-Go Filesystem-Native State & Atomic Lifecycle:**
+   - Pure Go (`CGO_ENABLED=0`) with zero SQLite or C dependencies. Each session lives under `<state.root>/sessions/<name>/` (`session.json`, `workspace/`, `home/`, `review/`), staged in host-private `.stage-*` directories and published atomically via rename under advisory `flock`.
+   - Stateless 2-state containers (`running` / `stopped`). `work stop`/`kill` removes the container; `work attach` quiesces a running container before staging + atomic publish and restarts it if it was running; `work fork` requires a stopped source (or `--stop`) with zero `.git/index.lock` files and CoW-clones into a new session.
+   - Reversible `work rm` archives sessions via atomic rename to `<state.root>/archive/<name>.<utc-ns>/` (releasing `<name>` immediately), paired with `work list --archived`, `work restore`, `work purge [ID|--all-archived]`, `work rm --purge`, and `work prune --archived-older-than DURATION` (never touching active sessions).
+   - Remote `--host` forwarding uses `ssh [-t] [-A] -- <target> work --argv64 <base64-json>` so argv survives every remote login shell (`sh`, `bash`, `zsh`, `fish`, `tcsh`) verbatim; `validateRemoteHost` rejects leading `-`, whitespace, and control characters with `ExitUsage = 2`.
+
 ## Core Constraints
 
-- Target macOS (`arm64` / `amd64`) and Linux (`arm64` / `amd64`).
+- Target macOS (`arm64`) and Linux (`amd64` / `arm64`).
 - Support both Docker (`docker`) and Apple `container` (`apple`) runtimes via `container.runtime = "auto" | "docker" | "apple"` and `--runtime`.
-- Global config is `$XDG_CONFIG_HOME/work/config.toml`, falling back to `~/.config/work/config.toml`.
-- `--config PATH` is supported for testing/development.
-- Runtime commands must not invent a base image if config is missing; tell the user to run `work init`.
-- `work init` writes user-editable defaults, including `container.runtime`, `container.base_image`, `container.shell`, `container.canonical_root`, and `container.home`.
-- Default generated runtime is `auto`, base image is `work-base:debian13-mise`, shell is `/bin/bash`, canonical root is `/dev`, and container home is `/home/work`.
-- Local state root defaults to `~/.local/state/work`; SQLite state (schema v6, WAL mode) lives at `~/.local/state/work/work.db`; optional `state.cache_root` configures a dedicated shared package cache root.
+- Organize root CLI commands into three Cobra groups: Session Lifecycle (`on`, `fork`, `resume`, `exec`, `stop`/`kill`, `list`/`ls`, `status`, `path`, `rm`/`remove`, `restore`, `purge`, `prune`), Workspace & Git (`attach`, `diff`, `fetch`), and Setup & Diagnostics (`init`, `image`, `doctor`).
+- Enforce typed CLI exit codes `0–7` (`0` ok, `1` internal, `2` usage/config, `3` not found, `4` conflict, `5` runtime/transport unavailable, `6` prep failed, `7` policy refused) with structured stderr JSON error envelopes when `--json` is requested (`work doctor --json` uses `ReportedError` to avoid duplicate stderr JSON).
+- Tests, live validations, and bug reproductions must use throwaway temporary Git repositories and isolated temporary `--config` / state roots / `HOME` / `XDG_CONFIG_HOME` only — never user workspaces (`~/dev/*`) or real user config (`~/.config/work/config.toml`).
 
-## Isolation and Workspace Rules
-
-- Tests, live validations, and bug reproductions must use throwaway temporary Git repositories and isolated temporary `--config` / state roots only — never user workspaces (`~/dev/*`) or real user config (`~/.config/work/config.toml`).
-- Treat every container mount, shared volume, host Git command, and repo-owned `work.toml` field as a container-to-host and cross-session security boundary: harden host Git execution (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, disabling hooks/`fsmonitor`/`sshCommand`/`diff.external` and repo-defined `filter.*`/`diff.*`/`merge.*.driver` commands), use universal private CoW-cloned `.git` sessions with zero host `.git` mounts and a fresh allowlisted `.git/config`, inspect and bundle-fetch untrusted session workspaces exclusively inside airgapped read-only containers (`fetch.fsckObjects=true` on host import in `work fetch [--force]`), narrow `safe.directory` to explicit project/repo paths, enforce global `container.env_passthrough` as the host allowlist, disallow `work.toml` from weakening `read_only_root = true` or escaping the project root with `container.containerfile`, require SHA-256 `work trust` (or global `[trust] paths`) before applying `work.toml` `[hooks]`, `init`, `copy_ignored`, `container.containerfile`, `container.image`, `container.shell`, `container.runtime`, `container.home`, `container.canonical_root`, or `container.ssh = true`, enforce Docker `--security-opt no-new-privileges`, `--cap-drop=ALL`, and `--pids-limit` (default `4096`), never forward `GITHUB_TOKEN` BuildKit secrets to custom Containerfiles, and exclude `.env` / `.env.*` from workspace control-file copies unless explicitly requested.
-- Organize root CLI commands into four Cobra groups: Session Lifecycle (`on`, `fork`, `resume`, `exec`, `kill`, `stop`, `list`, `status`, `path`, `events`, `rm`, `restore`, `purge`, `prune`), Workspace & Git (`attach`, `diff`, `fetch`, `snapshot`), Security & Trust (`trust`, `untrust`), and Setup & Diagnostics (`init`, `image`, `doctor`).
-- Mount `/run/work/session.json` read-only (schema v1 with `attached_repos`, `available_repos`, `profile`, and `offline`), refreshing atomically on `work attach`, `work resume`, and `work snapshot restore`.
-- Enforce typed CLI exit codes `0–7` (`0` ok, `1` internal, `2` usage/config, `3` not found, `4` conflict, `5` runtime/transport unavailable, `6` preparation failed, `7` policy/safety refused) with structured stderr JSON error envelopes when `--json` is requested, side-effect-free `--plan [--json]` (reading a throwaway SQLite snapshot with zero writes to the live state root) and `--progress=json` NDJSON stderr streaming on `work on` and `work attach`, and zero-restart `work attach` (quarantining failed live attaches instead of deleting published repos).
-- Support exclusive non-blocking `work exec --lease OWNER` and `--kill-on-exit` serialized via `exec.lock` + `exec.active` (tearing down the stateless container so the kernel destroys the entire PID namespace on explicit `--kill-on-exit`, cancellation, remote stdin-EOF disconnect, or unclean crash recovery), `--status-fd N` structured exit-status reporting (using an authoritative out-of-band private status file over `--host`), `work kill SESSION [--json]`, whole-tree CoW `work fork SRC NEW`, reversible `work rm` archiving (`work list --archived`, `work restore [--name]`, `work purge [--all-archived]`, `work prune --archived-older-than`), resumable SQLite lifecycle events (`work events [SESSION] [--after ID] [--limit N] [--follow]`), `--all-hosts` parallel fan-out on `work list [--archived]` and `work status`, and hidden `--client-protocol 2` remote SSH handshake validation over `ControlMaster=auto` multiplexed connections (rejecting protocol `< 2` or `> 2` with exit `5` / `protocol_mismatch`).
-- Publish declared ports (`--port`/`-p`, `work.toml`) strictly on host `127.0.0.1`.
-- Support instant whole-tree CoW workspace checkpoints (`work snapshot save|restore|list|rm`) quiescing running containers (`docker pause`/`unpause`, or stateless remove/restart when pause is unsupported), swapping workspaces transactionally with `.workspace-old` rollback on failure, and refusing silent loss of later-attached repositories on `work snapshot restore` unless `--force` is passed.
-- Support permission profiles (`trusted`, `restricted`, `review`, and global `[profiles.<name>]` with `extends`) and `--offline` (`--network none`), persisting effective `offline = true` when the profile enforces `network = "none"`.
-- On Linux Docker, run containers as the host user's `uid:gid` (`--user <uid>:<gid>`), generate read-only `/etc/passwd` and `/etc/group` entries when host UID/GID differs from `1000`, and forward SSH signing via unique per-exec Unix socket relays (`/run/work-ssh/agent-<id>.sock`) active only during container `exec` calls.
-- Use a synthetic per-session home mounted at `container.home` (default `/home/work`).
-- Scope host `[tools]` agent mounts using a 2-tier table-driven model to protect host config/hooks while preserving SQLite WAL integrity:
-  - In `trusted`: `pi` copies allowlisted config into `<session>/home/.pi/agent` and mounts parent `~/.pi/agent/sessions` (and `notes-telemetry` when present) writable plus `~/.pi/agent/{npm,git}` read-only; `claude` copies allowlisted config and `~/.claude.json` and mounts parent `~/.claude/projects` writable; `codex` (`~/.codex`) and `agy` (`~/.gemini/antigravity-cli`, with copied `~/.gemini/oauth_creds.json`) mount their root directories writable while overlaying host-executed entries (`config.toml`, `hooks.json`, `AGENTS.md`, `skills`, `plugins`, `rules`, `automations`; `settings.json`, `statusline.sh`, `bin`, `builtin`, `updater`) read-only.
-  - In `restricted` and `review`: isolate all four coding agents (`pi`, `claude`, `codex`, `agy`) into `<session>/home` using allowlisted file copies with zero host RW mounts.
-  - Non-agent CLIs: `gh` (`~/.config/gh` read-only), opt-in `azure` (`~/.azure`), and opt-in `cloudflare` (`~/.config/.wrangler`, `~/.wrangler`).
-- Copy only SSH public keys (`~/.ssh/*.pub`) and `known_hosts` (never private keys), and copy a sanitized host Git config into the session home rewriting host-home paths to `container.home`, overriding macOS-only SSH signing programs with `ssh-keygen`, and disabling `commit.gpgsign`/`tag.gpgsign` when SSH forwarding is inactive.
-- Share only OS-safe host package caches (`MISE_CACHE_DIR`, `PNPM_STORE_DIR`, `UV_CACHE_DIR`, `NPM_CONFIG_CACHE`, `GOMODCACHE`, `GOCACHE`) under a writable `/cache` mount (`XDG_CACHE_HOME`) and set `UV_LINK_MODE=copy`. Never mount host `~/.local/share/mise` or a shared writable `/mise` Docker volume; baked Mise tools stay read-only (`a+rX`) in the image layer under `MISE_SYSTEM_DATA_DIR=/mise` with `--read-only`, while per-session `MISE_DATA_DIR` (`$HOME/.local/share/mise`), `MISE_STATE_DIR`, and `MISE_CACHE_DIR` remain writable.
-- When `state.root` supports copy-on-write (`clonefile` on macOS APFS, `FICLONE` on Linux XFS/Btrfs), lazily cache built-in multi-target lockfile-hashed Linux dependencies (`pnpm-lock.yaml`, `package-lock.json`, `uv.lock`, and `work.toml` `[deps.auto.<pnpm|npm|uv>]` / `[deps.targets.<name>]` `dir` overrides) into `<state.root>/deps/<platform>/<repo-key>/<target-id>/<hash>/` via a credential-free builder container on cache miss (bypassable via `--no-deps` or `[deps] auto = false`) and prune expired entries by host-level TTL (`deps.prune_after`, default `14d`) in `work prune`.
-- Forward SSH agent via `--ssh` on Apple `container` and via host SSH agent socket forwarding on Docker rather than mounting private SSH keys.
-- Support configured `[hosts.<alias>]` and `[workspaces.<alias>]` aliases and remote `--host <ssh-host|alias>` dispatch over SSH for session, image, and diagnostic commands.
-
-## Linting/security expectations
+## Linting & Security Expectations
 
 Do not lower thresholds, disable linters, or add suppressions just to get green builds.
-
-Expectations:
 
 - No `nolint`.
 - No `#nosec`.
@@ -70,24 +76,14 @@ Run the complete non-writing validation before committing:
 mise run check
 ```
 
-It runs `go mod verify`, race-enabled tests, `go build`, the shared hk checks (gofmt, go vet, golangci-lint, and govulncheck), and `goreleaser check`.
-
 If mise config is untrusted in a non-interactive harness, run commands with:
 
 ```sh
 export MISE_TRUSTED_CONFIG_PATHS=$PWD
 ```
 
-## Tooling files
-
-- `mise.toml` defines Go, jactionlint, zizmor, golangci-lint, and GoReleaser.
-- `mise.lock` is present and should be kept in sync after tool changes.
-- `.golangci.yml` intentionally enables established Go quality/security linters.
-- `.goreleaser.yaml` describes normalized archive builds; the canonical release archive is built by `scripts/package-release.sh`.
-- `Makefile` mirrors common tasks.
-
-## Documentation/metadata
+## Documentation & Metadata
 
 - License: MIT, copyright `Two Humans and Two Dogs LLC (2h2d.co)`.
 - Repo URL: `https://github.com/2h2d-co/work`.
-- Keep README, command help, shell completions, manpage support, `internal/work/assets/debian13-mise.Containerfile`, and `docs/images/debian13-mise.Containerfile` aligned with CLI behavior.
+- Keep `README.md`, command help, shell completions, manpage support, `internal/work/assets/debian13-mise.Containerfile`, and `docs/images/debian13-mise.Containerfile` aligned with CLI behavior (Containerfiles must stay byte-for-byte identical).

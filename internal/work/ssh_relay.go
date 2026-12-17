@@ -1,8 +1,8 @@
 package work
 
 import (
-	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -27,15 +27,9 @@ const (
 	defaultImageGID = 1000
 )
 
-func sessionSSHRelayShortID(sessionID string) string {
-	compact := strings.ReplaceAll(strings.TrimSpace(sessionID), "-", "")
-	if len(compact) > 12 {
-		compact = compact[:12]
-	}
-	if compact == "" {
-		return "session"
-	}
-	return compact
+func sessionSSHRelayShortID(sessionName string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionName)))
+	return hex.EncodeToString(sum[:6])
 }
 
 func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
@@ -94,12 +88,12 @@ func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
 	return runRoot, nil
 }
 
-func sessionSSHRelayDir(stateRoot string, session sessionRecord) string {
+func sessionSSHRelayDir(stateRoot string, session SessionSpec) string {
 	return sessionSSHRelayDirWithTemp(stateRoot, session, string(filepath.Separator)+"tmp", os.Getuid())
 }
 
-func sessionSSHRelayDirWithTemp(stateRoot string, session sessionRecord, tempDir string, uid int) string {
-	shortID := sessionSSHRelayShortID(session.ID)
+func sessionSSHRelayDirWithTemp(stateRoot string, session SessionSpec, tempDir string, uid int) string {
+	shortID := sessionSSHRelayShortID(session.Name)
 	if strings.TrimSpace(stateRoot) != "" {
 		dir := filepath.Join(stateRoot, "run", shortID)
 		if len(filepath.Join(dir, sampleSSHRelaySocketName)) < maxSSHRelaySocketPathLen {
@@ -114,8 +108,8 @@ func sessionSSHRelayDirWithTemp(stateRoot string, session sessionRecord, tempDir
 	return filepath.Join(string(filepath.Separator)+"tmp", uidDir, shortID)
 }
 
-func cleanupSessionSSHRelayDir(stateRoot string, session sessionRecord) {
-	if strings.TrimSpace(session.ID) == "" {
+func cleanupSessionSSHRelayDir(stateRoot string, session SessionSpec) {
+	if strings.TrimSpace(session.Name) == "" {
 		return
 	}
 	_ = os.RemoveAll(sessionSSHRelayDir(stateRoot, session))
@@ -125,12 +119,8 @@ func isLinuxDockerSSHRelay(goos string, rtName string, sshEnabled bool) bool {
 	return goos == "linux" && rtName == runtimeDocker && sshEnabled
 }
 
-// prepareLinuxSSHRelayDir creates a short private relay directory (0700) on
-// Linux Docker when SSH agent forwarding is enabled so containers mount a
-// stable directory at /run/work-ssh whose Unix socket paths stay well within
-// Linux's 107-byte sockaddr_un.sun_path limit.
-func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateRoot string, session sessionRecord) (string, error) {
-	if !isLinuxDockerSSHRelay(goos, rtName, sshEnabled) || strings.TrimSpace(session.ID) == "" {
+func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateRoot string, session SessionSpec) (string, error) {
+	if !isLinuxDockerSSHRelay(goos, rtName, sshEnabled) || strings.TrimSpace(session.Name) == "" {
 		return "", nil
 	}
 	runDir := sessionSSHRelayDir(stateRoot, session)
@@ -142,9 +132,6 @@ func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateR
 	return runDir, nil
 }
 
-// prepareLinuxIdentityMounts generates minimal <sessionDir>/etc/passwd and
-// <sessionDir>/etc/group files and returns read-only mounts to /etc/passwd and
-// /etc/group when running Linux Docker with a host UID or GID different from 1000.
 func prepareLinuxIdentityMounts(
 	goos string,
 	rtName string,
@@ -195,59 +182,51 @@ func prepareLinuxIdentityMounts(
 	}, nil
 }
 
+type linuxIDEntry struct {
+	id   int
+	line string
+}
+
+func renderLinuxIDTable(defaults []linuxIDEntry, skipID int, customLine string) string {
+	var b strings.Builder
+	for _, entry := range defaults {
+		if entry.id == skipID {
+			continue
+		}
+		b.WriteString(entry.line)
+		b.WriteByte('\n')
+	}
+	b.WriteString(customLine)
+	b.WriteByte('\n')
+	return b.String()
+}
+
 func renderLinuxPasswd(uid int, gid int, containerHome string, shell string) (string, error) {
 	if err := validateContainerHomePath("container.home", containerHome); err != nil {
 		return "", err
 	}
-	if err := validateContainerShell("container.shell", shell, false); err != nil {
+	if err := validateContainerShell("container.shell", shell); err != nil {
 		return "", err
 	}
-	cleanHome := path.Clean(strings.TrimSpace(containerHome))
-	type passwdEntry struct {
-		uid  int
-		line string
+	defaults := []linuxIDEntry{
+		{0, "root:x:0:0:root:/root:/bin/bash"},
+		{1, "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"},
+		{2, "bin:x:2:2:bin:/bin:/usr/sbin/nologin"},
+		{3, "sys:x:3:3:sys:/dev:/usr/sbin/nologin"},
+		{65534, "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin"},
 	}
-	defaults := []passwdEntry{
-		{uid: 0, line: "root:x:0:0:root:/root:/bin/bash"},
-		{uid: 1, line: "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"},
-		{uid: 2, line: "bin:x:2:2:bin:/bin:/usr/sbin/nologin"},
-		{uid: 3, line: "sys:x:3:3:sys:/dev:/usr/sbin/nologin"},
-		{uid: 65534, line: "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin"},
-	}
-	var b strings.Builder
-	for _, entry := range defaults {
-		if entry.uid == uid {
-			continue
-		}
-		b.WriteString(entry.line)
-		b.WriteByte('\n')
-	}
-	_, _ = fmt.Fprintf(&b, "work:x:%d:%d::%s:%s\n", uid, gid, cleanHome, shell)
-	return b.String(), nil
+	return renderLinuxIDTable(defaults, uid, fmt.Sprintf("work:x:%d:%d::%s:%s", uid, gid, path.Clean(strings.TrimSpace(containerHome)), shell)), nil
 }
 
 func renderLinuxGroup(gid int) string {
-	type groupEntry struct {
-		gid  int
-		line string
+	defaults := []linuxIDEntry{
+		{0, "root:x:0:"},
+		{1, "daemon:x:1:"},
+		{2, "bin:x:2:"},
+		{3, "sys:x:3:"},
+		{65534, "nogroup:x:65534:"},
 	}
-	defaults := []groupEntry{
-		{gid: 0, line: "root:x:0:"},
-		{gid: 1, line: "daemon:x:1:"},
-		{gid: 2, line: "bin:x:2:"},
-		{gid: 3, line: "sys:x:3:"},
-		{gid: 65534, line: "nogroup:x:65534:"},
-	}
-	var b strings.Builder
-	for _, entry := range defaults {
-		if entry.gid == gid {
-			continue
-		}
-		b.WriteString(entry.line)
-		b.WriteByte('\n')
-	}
-	_, _ = fmt.Fprintf(&b, "work:x:%d:\n", gid)
-	return b.String()
+	return renderLinuxIDTable(defaults, gid, fmt.Sprintf("work:x:%d:", gid))
 }
 
 type sshAgentRelay struct {
@@ -269,9 +248,6 @@ func newSSHRelaySocketName() (string, error) {
 	return "agent-" + hex.EncodeToString(b[:]) + ".sock", nil
 }
 
-// startSSHAgentRelay listens on a unique <sessionRunDir>/agent-<8hex>.sock
-// socket (0600) and bidirectionally relays each accepted connection to
-// hostAuthSock so overlapping exec calls cannot unlink each other's sockets.
 func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRelay, error) {
 	runDir := strings.TrimSpace(sessionRunDir)
 	upstream := strings.TrimSpace(hostAuthSock)
@@ -426,21 +402,20 @@ func (r *sshAgentRelay) Stop() error {
 	return stopErr
 }
 
-func sessionSSHEnabled(cfg *Config, session sessionRecord) bool {
-	if cfg == nil {
+// sessionSSHEnabled fails closed: SSH forwarding is enabled only when the
+// session specification explicitly enabled it and the current profile allows it.
+func sessionSSHEnabled(cfg *Config, session SessionSpec) bool {
+	if cfg == nil || !session.SSH {
 		return false
-	}
-	var projectCfg ProjectConfig
-	if strings.TrimSpace(session.SourcePath) != "" {
-		if loaded, _, ok, err := loadProjectConfigForSessionWithRaw(context.Background(), session); err == nil && ok {
-			projectCfg = loaded
-		}
 	}
 	profile, err := resolveProfile(cfg, session.Profile)
 	if err != nil {
-		profile, _ = builtinProfileBase(profileTrusted)
+		return false
 	}
-	return resolveEffectiveSSH(cfg, projectCfg, profile)
+	if profile.SSHExplicit && !profile.SSH {
+		return false
+	}
+	return true
 }
 
 func appendSSHAuthSockEnv(env []string, relaySock string) []string {
@@ -458,7 +433,7 @@ func appendSSHAuthSockEnv(env []string, relaySock string) []string {
 	return out
 }
 
-func appendExecSSHEnv(cfg *Config, rt containerRuntime, session sessionRecord, env []string, relaySock string) []string {
+func appendExecSSHEnv(cfg *Config, rt containerRuntime, session SessionSpec, env []string, relaySock string) []string {
 	rtName := ""
 	if rt != nil {
 		rtName = rt.Name()
@@ -486,7 +461,7 @@ func appendExecSSHEnvForOS(goos string, rtName string, sshEnabled bool, env []st
 	return res
 }
 
-func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session sessionRecord) (string, func()) {
+func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session SessionSpec) (string, func()) {
 	if runtime.GOOS != "linux" || rt == nil || rt.Name() != runtimeDocker {
 		return "", func() {}
 	}
@@ -504,7 +479,7 @@ func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session 
 	runDir := sessionSSHRelayDir(stateRoot, session)
 	relay, err := startSSHAgentRelay(runDir, hostAuthSock)
 	if err != nil {
-		a.verbosef("ssh agent relay unavailable for %s: %v", session.ID, err)
+		a.verbosef("ssh agent relay unavailable for %s: %v", session.Name, err)
 		return "", func() {}
 	}
 	return relay.containerSockPath, func() {

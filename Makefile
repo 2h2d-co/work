@@ -8,7 +8,7 @@ lint:
 	hk check --all --check
 
 build:
-	go build -o ./dist/work .
+	CGO_ENABLED=0 go build -o ./dist/work .
 
 completions: build
 	mkdir -p ./dist/completions

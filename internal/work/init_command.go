@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -33,7 +34,7 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize global work configuration",
-		Long:  "Initialize ~/.config/work/config.toml with user-editable defaults for the container runtime, base image, shell, canonical mount root, container home, baked Mise config, and state root.",
+		Long:  "Initialize ~/.config/work/config.toml with host-owned defaults for the container runtime, base image, shell, canonical mount root, container home, baked Mise config, and state root.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return a.runInit(runtimeName, baseImage, shell, canonicalRoot, containerHome, miseConfig, miseExclude, cacheRoot, force)
@@ -46,7 +47,7 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().StringVar(&containerHome, "home", initHome, "container $HOME mount path")
 	cmd.Flags().StringVar(&miseConfig, "mise-config", "", "host mise config.toml path to bake into work-base images")
 	cmd.Flags().StringSliceVar(&miseExclude, "mise-exclude", nil, "comma-separated mise tool names to exclude from baked images")
-	cmd.Flags().StringVar(&cacheRoot, "cache-root", "", "shared host cache root for package caches (e.g. /srv/user/cache)")
+	cmd.Flags().StringVar(&cacheRoot, "cache-root", "", "container cache root inside state.root")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing config.toml")
 	return cmd
 }
@@ -65,14 +66,20 @@ func (a *App) runInit(
 	if err := validateRuntimeName(runtimeName, false); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
-	if strings.TrimSpace(baseImage) == "" {
-		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--base-image is required", nil)
-	}
-	if err := validateContainerShell("--shell", shell, false); err != nil {
+	if err := validateContainerImageRef("--base-image", baseImage); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if err := validateContainerShell("--shell", shell); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if strings.TrimSpace(canonicalRoot) == "" {
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--canonical-root must not be empty", nil)
 	}
 	if err := validateContainerAbsPath("--canonical-root", canonicalRoot); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if strings.TrimSpace(containerHome) == "" {
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "--home must not be empty", nil)
 	}
 	if err := validateContainerHomePath("--home", containerHome); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
@@ -80,75 +87,70 @@ func (a *App) runInit(
 	if err := validateContainerPathSeparation("--canonical-root", canonicalRoot, "--home", containerHome); err != nil {
 		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
 	}
-	path, err := resolveConfigPath(a.configPath)
+	cfgPath, err := resolveConfigPath(a.configPath)
 	if err != nil {
 		return err
 	}
-	exists, err := fileExists(path)
+	exists, err := fileExists(cfgPath)
 	if err != nil {
-		return fmt.Errorf("stat config %s: %w", path, err)
+		return fmt.Errorf("stat config %s: %w", cfgPath, err)
 	}
 	if exists && !force {
-		return fmt.Errorf("config already exists at %s; use --force to overwrite", path)
+		return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("config already exists at %s; use --force to overwrite", cfgPath), nil)
 	}
 
-	autoDeps := true
 	cfg := configFile{
 		Container: ContainerConfig{
 			Runtime:       strings.TrimSpace(runtimeName),
 			BaseImage:     baseImage,
 			Shell:         shell,
-			CanonicalRoot: filepath.Clean(strings.TrimSpace(canonicalRoot)),
-			Home:          filepath.Clean(strings.TrimSpace(containerHome)),
+			CanonicalRoot: path.Clean(strings.TrimSpace(canonicalRoot)),
+			Home:          path.Clean(strings.TrimSpace(containerHome)),
 			SSH:           true,
 			ReadOnlyRoot:  true,
 			MiseConfig:    strings.TrimSpace(miseConfig),
-			MiseExclude:   parseRepoList(miseExclude),
-		},
-		Deps: DepsConfig{
-			Auto:       &autoDeps,
-			PruneAfter: defaultDepsPruneAfter,
+			MiseExclude:   parseCommaList(miseExclude),
 		},
 		State: StateConfig{
 			Root:      initStateRoot,
 			CacheRoot: strings.TrimSpace(cacheRoot),
 		},
 	}
+	probe := &Config{Container: cfg.Container, State: cfg.State}
+	if err := probe.validate(); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+
 	data, err := renderInitialConfig(cfg)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	if err := ensurePrivateDir(filepath.Dir(path), "config directory"); err != nil {
+	if err := ensurePrivateDir(filepath.Dir(cfgPath), "config directory"); err != nil {
 		return err
 	}
-	if err := atomicWritePrivateFile(path, data); err != nil {
+	if err := atomicWritePrivateFile(cfgPath, data); err != nil {
 		return err
 	}
 
-	stateRoot, err := (&Config{State: cfg.State}).StateRootPath()
+	stateRoot, err := probe.StateRootPath()
 	if err != nil {
 		return err
 	}
-	store, err := openStateStore(stateRoot)
-	if err != nil {
+	if _, err := openSessionStore(stateRoot); err != nil {
 		return err
 	}
-	if err := store.close(); err != nil {
-		return err
-	}
-	_ = supportsCoW(stateRoot)
-	_, _ = fmt.Fprintf(a.out, "Initialized %s\n", path)
+	_, _ = fmt.Fprintf(a.out, "Initialized %s\n", cfgPath)
 	_, _ = fmt.Fprintf(a.out, "State root: %s\n", stateRoot)
 	return nil
 }
 
 func renderInitialConfig(cfg configFile) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.WriteString("# work global configuration\n")
-	buf.WriteString("# Edit this file to change the default runtime, base image, shell, baked mise tooling, or workspace/host aliases.\n\n")
+	buf.WriteString("# work global configuration (host-only)\n")
+	buf.WriteString("# Edit this file to configure defaults, profiles, hosts, and workspace settings.\n\n")
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return nil, fmt.Errorf("render config: %w", err)
 	}

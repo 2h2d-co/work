@@ -4,38 +4,39 @@
 
 ### Added
 
-- Add reversible session archiving: `work rm` now archives sessions by default (releasing the session name immediately), paired with `work list --archived`, `work restore <session> [--name NEW_NAME]`, `work purge [session] [--all-archived]`, `work rm --purge`, and `work prune --archived-older-than DURATION`.
-- Add `--force` to `work fetch` for intentional non-fast-forward updates to the target host branch, and stream delta bundles (`^base_commit`) from the session's active checked-out branch into the recorded session branch by default.
-- Add root-level `--host SSH_HOST|ALIAS` dispatch with `--client-protocol 2` handshake validation, multiplexed `ssh -O check` exit-255 disambiguation, and an out-of-band `--remote-status-file` channel for `--status-fd`.
+- Add pure-Go (`CGO_ENABLED=0`) filesystem-native session store under `<state.root>/sessions/<name>/` (`session.json`, `workspace/`, `home/`, `review/`) with host-private `.stage-*` atomic publication and advisory `flock` locking.
+- Add reversible session archiving: `work rm` archives sessions via atomic rename to `<state.root>/archive/<name>.<utc-ns>/` (releasing the session name immediately), paired with `work list --archived`, `work restore <archived-id> [--name NEW_NAME]`, `work purge [ARCHIVED_ID | --all-archived]`, `work rm --purge`, and `work prune --archived-older-than DURATION`.
+- Add whole-tree CoW `work fork SOURCE NEW_NAME [--stop] [-d] [--json]` (APFS `clonefile` / Linux `FICLONE`) with `.git/index.lock` guard as the warm-session workflow.
+- Add `--force` to `work fetch` for intentional non-fast-forward updates and stream verified bundles from the airgapped exporter through the host-private bare review repository into the recorded pinned branch `work/<session>` (or explicit `--branch`).
+- Add verbatim remote SSH forwarding (`--host <ssh-host|alias>`) via `--argv64 <base64-json>`, preserving arbitrary arguments identically across `sh`, `bash`, `zsh`, `fish`, and `tcsh`.
+- Add host-only `[workspaces.<alias>]` workspace configuration in `~/.config/work/config.toml` (matching by alias or canonical path, including `trust_mise` opt-in and intersected `env_passthrough`).
 
 ### Changed
 
-- **Breaking (`v0.5.x` → `v0.6.0` upgrade notes):**
-  - SQLite schema v6 is a clean break with no automatic migration from pre-`v0.6.0` databases. Before upgrading, finish or remove existing `v0.5.x` sessions, remove `<state.root>/work.db` (and its `-wal`/`-shm` sidecars if present), and re-run `work trust` for trusted projects (trust records live in `work.db`).
-  - Remove removed configuration keys (`container.isolation`, `[profiles.*] isolation`, `container.auto_seed`, `[ports]` Pitchfork settings, and custom `[deps]` command entries) from `config.toml` and `work.toml`.
-  - `work rm` archives sessions instead of permanently deleting them; pass `work rm --purge` or run `work purge` to delete session directories permanently.
-- Standardize every session on universal copy-on-write (CoW) private Git clones with zero host `.git` mounts, stateless 2-state containers (`running` / `stopped` — `work stop` and `work kill` remove the stateless container so the kernel tears down the entire PID namespace), whole-tree CoW `work snapshot` and `work fork` (including `.git/` state with container quiescing), and zero-restart `work attach` staged offline in host-private directories.
-- Replace the custom whole-workspace control-file diff engine with a detached `.work/control.git` baseline inspected inside an airgapped read-only container, and build dependency cache misses exclusively in credential-free throwaway builder containers with container-absolute symlink support for `uv` `.venv`.
-- Streamline `[tools]` agent mounts into a 2-tier model: isolate `pi`, `claude`, `codex`, and `agy` into the disposable session home with zero host RW mounts in `restricted` and `review`, while mounting static parent directories and pre-created `:ro` overlays in `trusted`.
+- **Breaking (`v0.5.x` → `v0.6.0` hard reset & upgrade notes):**
+  - Replaced SQLite (`work.db`) and CGO with a pure-Go (`CGO_ENABLED=0`) filesystem-native session store (`<state.root>/sessions/` and `<state.root>/archive/`). Finish or remove pre-`v0.6.0` sessions and remove `<state.root>/work.db` (plus `-wal`/`-shm` sidecars) before upgrading.
+  - Replaced repo-local `work.toml` and `work trust` / `work untrust` with host-only `[workspaces.<alias>]` entries in `~/.config/work/config.toml`.
+  - Replaced `work snapshot`, `deps.go` dependency caching, `work events`, `--all-hosts`, `--plan`, `--progress`, `--status-fd`, `--lease`, `--kill-on-exit`, and `--client-protocol` with warm-session `work fork`, stateless 2-state containers, and `--argv64` remote forwarding.
+  - `work rm` archives sessions by default instead of permanently deleting them; use `work rm --purge` or `work purge` to delete permanently.
+  - `env_passthrough` now passes only variables requested in `[workspaces.<alias>].env_passthrough` intersected with global `[container].env_passthrough` (always empty in `restricted` and `review`).
+- Standardize all coding-agent seeding (`pi`, `claude`, `codex`, `agy`) on universal allowlisted copies into `<session>/home` (refreshed on `work resume`) with zero host `$HOME` writable mounts and container-owned caches strictly beneath `<state.root>`.
+- Quiesce running multi-repo session containers during `work attach` before staging and atomic publication, automatically restarting the container afterward if it was running.
+- Switch builds, CI, GoReleaser, and `scripts/package-release.sh` to pure Go (`CGO_ENABLED=0`) and harden archive member type/mode verification in both `scripts/validate-release.sh` and `.github/workflows/release.yml`.
 
 ### Fixed
 
-- Harden lifecycle, concurrency, and remote reliability: trap signals and enforce bounded rollback timeouts across `work on`, `work fork`, `work attach`, and `work snapshot restore`, quarantine failed live attaches instead of deleting published repos, roll back `.workspace-old` cleanly when `work snapshot restore` fails mid-swap, handle `paused` containers and unclean `exec.active` teardown safely, and copy SQLite WAL/SHM sidecars when opening read-only `--plan` snapshots.
-- Align `work on --plan` and `work on` with `--base` and existing `--branch` commits so dependency planning (`deps_plan`), `work.toml` parsing, ports, hooks, and trust checks inspect the exact target commit rather than the host working tree.
-- Keep default `work fetch` targeting the recorded session branch when the session checks out a different branch inside the container (never creating or clobbering unrelated host branches), avoid repeating no-op updates after creating the target branch, and surface accurate container/transport diagnostics over `--host`.
-- Harden removal and recovery paths by retrying permission errors (`chmod` writable on `0555` directories), enforcing strict `.session.lock` → `.sessions.lock` lock ordering, and preserving `work rm` / `work prune` recovery across interrupted operations.
-
-### Removed
-
-- Remove linked worktree isolation (`--isolation`, `container.isolation`, `[profiles.*] isolation`, `--delete-branch`, and host `.git` read-only overlays), legacy clone mode, and `container.auto_seed` / `--no-seed`.
-- Remove in-container `control_spool` (`/run/work/work-attach`), `work attach --no-restart`, `work snapshot restore --preserve-attached`, `work fork --branch` / `--no-deps`, built-in Pitchfork proxy registration (`--pitchfork`), custom `[deps]` shell commands, `work kill --exec-id` / `--signal`, and `--client-protocol 1`.
+- Fail closed in `loadOptionalConfig` (`--host` and `work image build`) so `0644` config permissions and TOML syntax errors are never swallowed.
+- Enforce consistent typed CLI exit codes `0–7`, reject `--detach`/`--json` combined with trailing commands (`ExitUsage = 2`), reject empty `--home`/`--canonical-root` (`ExitUsage = 2`) and duplicate `work init` (`ExitConflict = 4`), and wrap failing `work doctor --json` errors in `ReportedError` to avoid duplicate stderr JSON envelopes.
+- Harden `runProcess` pipe lifecycle and cancellation escalation (`SIGTERM` -> `SIGKILL`) to prevent stdin pipe deadlocks.
 
 ### Security
 
-- Eliminate host-side `git` execution on untrusted session workspaces: `work status`, `work diff`, and `work fetch` inspect and bundle session repositories exclusively inside ephemeral `--network none --read-only --cap-drop=ALL` containers, importing bundles on the host with `fetch.fsckObjects=true` and hardened Git config overrides.
-- Write a fresh allowlisted `.git/config` in private clones (filtering non-allowlisted keys, repacking shared-object repos before stripping alternates, and sanitizing initialized submodule configs/hooks/symlinks), reject symlink/escape entries in `copy_ignored` (including `.git`/`.work` and case-insensitive `.env*`), and require `work trust` for `copy_ignored`, `container.canonical_root`, `container.home`, and child-repo `work.toml` settings.
-- Use FD-pinned `O_NOFOLLOW` directory descriptors (`openNoFollowDirFD` / `openRealSubpathDirFD` + `Renameat`) for offline staging publication, failed-attach quarantine, dependency cache capture/apply, and session-home/control-file operations so a running container cannot redirect host writes or renames through planted symlinks (such as `workspace/apps -> ../manifest`).
-- Harden dependency builder containers and runtime boundaries by dropping all capabilities (`--cap-drop=ALL`, `--security-opt no-new-privileges`, `--pids-limit`), pinning `HOME`/`XDG_*`/`MISE_*` paths away from workspace dotfiles, rejecting reserved container paths and mount-option characters, and validating `--status-fd` and non-blocking `O_NOFOLLOW` reads.
+- Enforce the 5 unbreakable isolation rules by construction:
+  1. `validateWritableMountRule` refuses (`ExitPolicyRefused = 7`) any writable container mount outside canonical `state.root`.
+  2. Host-only `config.toml` policy, default `MISE_IGNORED_CONFIG_PATHS=<container_project_path>`, reserved env key rejection everywhere (including `work exec -e`), name-only `-e KEY` CLI argv flags (`splitEnvForCLI`), and Docker `--security-opt no-new-privileges`, `--cap-drop=ALL`, and `--pids-limit`.
+  3. Objects-only private Git ingestion rejecting `gitdir:` pointer files, symlinked `.git`, bare repos, and `.git` subdirectories, paired with unconditional host Git hardening (`GIT_NO_LAZY_FETCH=1`, `GIT_PROTOCOL_FROM_USER=0`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C`, `-c diff.external=`, `-c protocol.allow=never`, and `GIT_CONFIG_COUNT` neutralization of `hook.*` including Git 2.56+ `[hook "x=y"]`, `filter.*`, `diff.*`, and `merge.*.driver`).
+  4. Airgapped read-only bundle exporter (`--network none --read-only --cap-drop=ALL`, `/work:ro`, `noexec,nosuid,nodev` `/tmp`) verified on the host with `fetch.fsckObjects=true` into a host-private bare review repo, defeating `assume-unchanged`, `filter.clean`, `refs/replace`, and `.git/info/exclude` spoofing.
+  5. Hardened release archive verification rejecting symlinks, hardlinks, duplicates, special files, and unexpected file modes across macOS and Linux.
 
 ## [0.5.2] - 2026-12-14
 

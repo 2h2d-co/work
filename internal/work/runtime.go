@@ -26,18 +26,14 @@ type containerState string
 
 const (
 	containerStateRunning containerState = "running"
-	containerStatePaused  containerState = "paused"
 	containerStateStopped containerState = "stopped"
 	containerStateMissing containerState = "missing"
 )
-
-var errPauseUnsupported = errors.New("container pause unsupported")
 
 type mountSpec struct {
 	Source   string
 	Target   string
 	ReadOnly bool
-	IsVolume bool
 }
 
 type containerStartSpec struct {
@@ -89,25 +85,13 @@ type buildImageOptions struct {
 	AllowGitHubSecret bool
 }
 
-type containerPauser interface {
-	PauseContainer(ctx context.Context, name string) error
-	UnpauseContainer(ctx context.Context, name string) error
-}
-
-type containerInstanceInspector interface {
-	ContainerInstanceID(ctx context.Context, name string) (string, error)
-}
-
 type containerRuntime interface {
 	Name() string
 	Binary() string
 	Available(ctx context.Context) error
 	ImageExists(ctx context.Context, image string) (bool, error)
-	ImageID(ctx context.Context, image string) (string, error)
-	ContainerImageID(ctx context.Context, name string) (string, error)
 	BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error
 	StartContainer(ctx context.Context, spec containerStartSpec) error
-	StopContainer(ctx context.Context, name string) error
 	InspectState(ctx context.Context, name string) (containerState, error)
 	InspectPorts(ctx context.Context, name string) ([]publishedPort, error)
 	Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout io.Writer, stderr io.Writer) error
@@ -134,10 +118,7 @@ func requireSupportedPlatform() error {
 }
 
 func containerUserForOS(rtName string, goos string, uid int, gid int) string {
-	if rtName != runtimeDocker || goos != "linux" {
-		return ""
-	}
-	if uid <= 0 {
+	if rtName != runtimeDocker || goos != "linux" || uid <= 0 {
 		return ""
 	}
 	return fmt.Sprintf("%d:%d", uid, gid)
@@ -207,6 +188,31 @@ func defaultRuntimeFactory(name string) (containerRuntime, error) {
 	}
 }
 
+// splitEnvForCLI extracts KEY names for `-e KEY` flags (never placing secret
+// values on CLI argv) and returns the KEY=VALUE entries to pass in child env.
+func splitEnvForCLI(env []string) (flagArgs []string, childEnv []string) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	flagArgs = make([]string, 0, len(env)*2)
+	childEnv = make([]string, 0, len(env))
+	seen := make(map[string]int, len(env))
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if idx, exists := seen[key]; exists {
+			childEnv[idx] = key + "=" + val
+			continue
+		}
+		seen[key] = len(childEnv)
+		flagArgs = append(flagArgs, "-e", key)
+		childEnv = append(childEnv, key+"="+val)
+	}
+	return flagArgs, childEnv
+}
+
 // dockerRuntime implements containerRuntime using the docker CLI.
 type dockerRuntime struct {
 	goos        string
@@ -216,11 +222,28 @@ type dockerRuntime struct {
 func (d *dockerRuntime) Name() string   { return runtimeDocker }
 func (d *dockerRuntime) Binary() string { return "docker" }
 
+func isNotFoundStderr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "no such") || strings.Contains(lower, "not found")
+}
+
+func isNotRunningOrNotFound(stderr string) bool {
+	return isNotFoundStderr(stderr) || strings.Contains(strings.ToLower(stderr), "not running")
+}
+
+func runtimeCmdErr(op string, name string, err error, stderr string) error {
+	msg := fmt.Sprintf("%s %s failed: %v", op, name, err)
+	if stderr != "" {
+		msg = fmt.Sprintf("%s %s failed: %v: %s", op, name, err, stderr)
+	}
+	return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+}
+
 func (d *dockerRuntime) Available(ctx context.Context) error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return fmt.Errorf("docker not found on PATH: %w", err)
 	}
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "info", "--format", "{{.ServerVersion}}")
+	_, stderr, err := runProcessCapture(ctx, "docker", "info", "--format", "{{.ServerVersion}}")
 	if err != nil {
 		if stderr != "" {
 			return fmt.Errorf("docker daemon unavailable: %s", stderr)
@@ -231,42 +254,23 @@ func (d *dockerRuntime) Available(ctx context.Context) error {
 }
 
 func (d *dockerRuntime) ImageExists(ctx context.Context, image string) (bool, error) {
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "image", "inspect", image)
+	if err := validateContainerImageRef("image", image); err != nil {
+		return false, err
+	}
+	_, stderr, err := runProcessCapture(ctx, "docker", "image", "inspect", "--", image)
 	if err == nil {
 		return true, nil
 	}
-	lower := strings.ToLower(stderr)
-	if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
+	if isNotFoundStderr(stderr) {
 		return false, nil
 	}
 	return false, fmt.Errorf("inspect docker image %s: %w: %s", image, err, stderr)
 }
 
-func (d *dockerRuntime) ImageID(ctx context.Context, image string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "image", "inspect", "--format", "{{.Id}}", image)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
-			return "", nil
-		}
-		return "", fmt.Errorf("inspect docker image ID %s: %w: %s", image, err, stderr)
-	}
-	return strings.TrimSpace(stdout), nil
-}
-
-func (d *dockerRuntime) ContainerImageID(ctx context.Context, name string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{.Image}}", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
-			return "", nil
-		}
-		return "", fmt.Errorf("inspect docker container image ID %s: %w: %s", name, err, stderr)
-	}
-	return strings.TrimSpace(stdout), nil
-}
-
 func (d *dockerRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error {
+	if err := validateContainerImageRef("image tag", opts.Tag); err != nil {
+		return err
+	}
 	args := dockerBuildArgs(opts, detectGitHubTokenEnvVar())
 	return runProcess(ctx, "docker", args, processOptions{Stdout: out, Stderr: errOut})
 }
@@ -276,7 +280,7 @@ func dockerBuildArgs(opts buildImageOptions, ghTokenEnvVar string) []string {
 	if opts.AllowGitHubSecret && strings.TrimSpace(ghTokenEnvVar) != "" {
 		args = append(args, "--secret", "id=github_token,env="+strings.TrimSpace(ghTokenEnvVar))
 	}
-	args = append(args, "-t", opts.Tag, "-f", opts.Containerfile, opts.ContextDir)
+	args = append(args, "-t", opts.Tag, "-f", opts.Containerfile, "--", opts.ContextDir)
 	return args
 }
 
@@ -291,70 +295,44 @@ func detectGitHubTokenEnvVar() string {
 }
 
 func (d *dockerRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
-	args := dockerRunArgs(spec, d.goos, d.sshAuthSock)
-	_, stderr, err := runProcessCapture(ctx, "docker", "", args...)
-	if err != nil {
-		msg := fmt.Sprintf("docker run %s failed: %v", spec.Name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("docker run %s failed: %v: %s", spec.Name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+	if err := validateContainerName(spec.Name); err != nil {
+		return err
 	}
-	return nil
-}
-
-func (d *dockerRuntime) StopContainer(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "stop", name)
+	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
+	args, extraEnv := dockerRunArgs(spec, d.goos, d.sshAuthSock)
+	_, stderr, err := runProcessCaptureWithEnv(ctx, "docker", mergeChildProcessEnv(os.Environ(), extraEnv), args...)
 	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") || strings.Contains(lower, "is not running") {
-			return nil
-		}
-		msg := fmt.Sprintf("docker stop %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("docker stop %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+		return runtimeCmdErr("docker run", spec.Name, err, stderr)
 	}
 	return nil
 }
 
 func (d *dockerRuntime) InspectState(ctx context.Context, name string) (containerState, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{.State.Status}}", name)
+	if err := validateContainerName(name); err != nil {
+		return containerStateMissing, err
+	}
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "inspect", "--format", "{{.State.Status}}", "--", name)
 	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
+		if isNotFoundStderr(stderr) {
 			return containerStateMissing, nil
 		}
-		return containerStateMissing, newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("docker inspect %s failed: %v: %s", name, err, stderr), err)
+		return containerStateMissing, runtimeCmdErr("docker inspect", name, err, stderr)
 	}
-	switch strings.ToLower(strings.TrimSpace(stdout)) {
-	case "running":
+	if strings.EqualFold(strings.TrimSpace(stdout), "running") {
 		return containerStateRunning, nil
-	case "paused":
-		return containerStatePaused, nil
-	default:
-		return containerStateStopped, nil
 	}
-}
-
-func (d *dockerRuntime) ContainerInstanceID(ctx context.Context, name string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
-			return "", nil
-		}
-		return "", newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("docker inspect %s failed: %v: %s", name, err, stderr), err)
-	}
-	return strings.TrimSpace(stdout), nil
+	return containerStateStopped, nil
 }
 
 func (d *dockerRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "", "port", name)
+	if err := validateContainerName(name); err != nil {
+		return nil, err
+	}
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "port", "--", name)
 	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") || strings.Contains(lower, "is not running") {
+		if isNotRunningOrNotFound(stderr) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("docker port %s failed: %w: %s", name, err, stderr)
@@ -363,8 +341,12 @@ func (d *dockerRuntime) InspectPorts(ctx context.Context, name string) ([]publis
 }
 
 func (d *dockerRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout io.Writer, stderr io.Writer) error {
-	args := dockerExecArgs(spec)
+	if err := validateContainerName(spec.ContainerName); err != nil {
+		return err
+	}
+	args, extraEnv := commonExecArgs(spec)
 	return runProcess(ctx, "docker", args, processOptions{
+		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
@@ -372,54 +354,66 @@ func (d *dockerRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin 
 }
 
 func (d *dockerRuntime) RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout io.Writer, stderr io.Writer) error {
-	args := dockerEphemeralRunArgs(spec)
+	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
+	args, extraEnv := dockerEphemeralRunArgs(spec)
 	return runProcess(ctx, "docker", args, processOptions{
+		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdout: stdout,
 		Stderr: stderr,
 	})
 }
 
-func (d *dockerRuntime) PauseContainer(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "pause", name)
-	if err != nil {
-		msg := fmt.Sprintf("docker pause %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("docker pause %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
-	}
-	return nil
-}
-
-func (d *dockerRuntime) UnpauseContainer(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "unpause", name)
-	if err != nil {
-		msg := fmt.Sprintf("docker unpause %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("docker unpause %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
-	}
-	return nil
-}
-
 func (d *dockerRuntime) Remove(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "docker", "", "rm", "-f", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "no such") || strings.Contains(lower, "not found") {
-			return nil
-		}
-		msg := fmt.Sprintf("docker rm -f %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("docker rm -f %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+	if err := validateContainerName(name); err != nil {
+		return err
+	}
+	_, stderr, err := runProcessCapture(ctx, "docker", "rm", "-f", "--", name)
+	if err != nil && !isNotFoundStderr(stderr) {
+		return runtimeCmdErr("docker rm -f", name, err, stderr)
 	}
 	return nil
 }
 
-func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []string {
+func appendCommonRunFlags(args []string, network string, readOnlyRoot bool, tmpfs []string, cpus int, memory string, workdir string, mounts []mountSpec) []string {
+	if netMode := strings.TrimSpace(network); netMode != "" && netMode != networkDefault {
+		args = append(args, "--network", netMode)
+	}
+	if readOnlyRoot {
+		args = append(args, "--read-only")
+	}
+	for _, t := range tmpfs {
+		args = append(args, "--tmpfs", t)
+	}
+	if cpus > 0 {
+		args = append(args, "--cpus", strconv.Itoa(cpus))
+	}
+	if strings.TrimSpace(memory) != "" {
+		args = append(args, "--memory", strings.TrimSpace(memory))
+	}
+	if workdir != "" {
+		args = append(args, "-w", workdir)
+	}
+	for _, mount := range mounts {
+		args = append(args, "-v", formatBindMount(mount))
+	}
+	return args
+}
+
+func appendRunTail(args []string, envEntries []string, image string, command []string, defaultSleep bool) ([]string, []string) {
+	envFlags, extraEnv := splitEnvForCLI(envEntries)
+	args = append(args, envFlags...)
+	args = append(args, image)
+	if len(command) > 0 {
+		args = append(args, command...)
+	} else if defaultSleep {
+		args = append(args, "sleep", "infinity")
+	}
+	return args, extraEnv
+}
+
+func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) ([]string, []string) {
 	pidsLimit := spec.PidsLimit
 	if pidsLimit <= 0 {
 		pidsLimit = defaultPidsLimit
@@ -433,67 +427,33 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) []s
 	if strings.TrimSpace(spec.User) != "" {
 		args = append(args, "--user", strings.TrimSpace(spec.User))
 	}
-	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
-		args = append(args, "--network", netMode)
-	}
-	if spec.ReadOnlyRoot {
-		args = append(args, "--read-only")
-	}
-	for _, tmpfs := range spec.Tmpfs {
-		args = append(args, "--tmpfs", tmpfs)
-	}
-	if spec.CPUs > 0 {
-		args = append(args, "--cpus", strconv.Itoa(spec.CPUs))
-	}
-	if strings.TrimSpace(spec.Memory) != "" {
-		args = append(args, "--memory", strings.TrimSpace(spec.Memory))
-	}
-	if spec.Workdir != "" {
-		args = append(args, "-w", spec.Workdir)
-	}
-	for _, mount := range spec.Mounts {
-		args = append(args, "-v", formatBindMount(mount))
-	}
+	args = appendCommonRunFlags(args, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, spec.CPUs, spec.Memory, spec.Workdir, spec.Mounts)
 	for _, port := range spec.Ports {
 		if validatePortNumber(port.ContainerPort) != nil {
 			continue
 		}
-		// Strictly bind ephemeral host ports on loopback only (never 0.0.0.0).
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", port.ContainerPort))
 	}
+
+	envEntries := append([]string(nil), spec.Env...)
 	if spec.SSH {
 		switch goos {
 		case "darwin":
-			args = append(args,
-				"-v", dockerHostSSHAuthSock+":"+dockerHostSSHAuthSock,
-				"-e", "SSH_AUTH_SOCK="+dockerHostSSHAuthSock,
-			)
+			args = append(args, "-v", dockerHostSSHAuthSock+":"+dockerHostSSHAuthSock)
+			envEntries = append(envEntries, "SSH_AUTH_SOCK="+dockerHostSSHAuthSock)
 		default:
 			if strings.TrimSpace(spec.SSHRelayDir) != "" {
-				args = append(args,
-					"-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir,
-				)
+				args = append(args, "-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir)
 			} else if strings.TrimSpace(sshAuthSock) != "" {
-				args = append(args,
-					"-v", sshAuthSock+":"+dockerHostSSHAuthSock,
-					"-e", "SSH_AUTH_SOCK="+dockerHostSSHAuthSock,
-				)
+				args = append(args, "-v", sshAuthSock+":"+dockerHostSSHAuthSock)
+				envEntries = append(envEntries, "SSH_AUTH_SOCK="+dockerHostSSHAuthSock)
 			}
 		}
 	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
-	args = append(args, spec.Image)
-	if len(spec.Command) > 0 {
-		args = append(args, spec.Command...)
-	} else {
-		args = append(args, "sleep", "infinity")
-	}
-	return args
+	return appendRunTail(args, envEntries, spec.Image, spec.Command, true)
 }
 
-func dockerEphemeralRunArgs(spec containerEphemeralSpec) []string {
+func dockerEphemeralRunArgs(spec containerEphemeralSpec) ([]string, []string) {
 	pidsLimit := spec.PidsLimit
 	if pidsLimit <= 0 {
 		pidsLimit = defaultPidsLimit
@@ -507,30 +467,11 @@ func dockerEphemeralRunArgs(spec containerEphemeralSpec) []string {
 	if strings.TrimSpace(spec.User) != "" {
 		args = append(args, "--user", strings.TrimSpace(spec.User))
 	}
-	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
-		args = append(args, "--network", netMode)
-	}
-	if spec.ReadOnlyRoot {
-		args = append(args, "--read-only")
-	}
-	for _, tmpfs := range spec.Tmpfs {
-		args = append(args, "--tmpfs", tmpfs)
-	}
-	if spec.Workdir != "" {
-		args = append(args, "-w", spec.Workdir)
-	}
-	for _, mount := range spec.Mounts {
-		args = append(args, "-v", formatBindMount(mount))
-	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
-	args = append(args, spec.Image)
-	args = append(args, spec.Command...)
-	return args
+	args = appendCommonRunFlags(args, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, 0, "", spec.Workdir, spec.Mounts)
+	return appendRunTail(args, spec.Env, spec.Image, spec.Command, false)
 }
 
-func dockerExecArgs(spec containerExecSpec) []string {
+func commonExecArgs(spec containerExecSpec) ([]string, []string) {
 	args := []string{"exec"}
 	if spec.Interactive {
 		args = append(args, "-i")
@@ -541,12 +482,11 @@ func dockerExecArgs(spec containerExecSpec) []string {
 	if spec.Workdir != "" {
 		args = append(args, "-w", spec.Workdir)
 	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
+	envFlags, extraEnv := splitEnvForCLI(spec.Env)
+	args = append(args, envFlags...)
 	args = append(args, spec.ContainerName)
 	args = append(args, spec.Command...)
-	return args
+	return args, extraEnv
 }
 
 // appleRuntime implements containerRuntime using Apple's `container` CLI.
@@ -559,7 +499,7 @@ func (a *appleRuntime) Available(ctx context.Context) error {
 	if _, err := exec.LookPath("container"); err != nil {
 		return fmt.Errorf("container CLI not found on PATH: %w", err)
 	}
-	_, stderr, err := runProcessCapture(ctx, "container", "", "system", "status")
+	_, stderr, err := runProcessCapture(ctx, "container", "system", "status")
 	if err != nil {
 		if stderr != "" {
 			return fmt.Errorf("apple container system unavailable: %s", stderr)
@@ -570,181 +510,34 @@ func (a *appleRuntime) Available(ctx context.Context) error {
 }
 
 func (a *appleRuntime) ImageExists(ctx context.Context, image string) (bool, error) {
-	_, stderr, err := runProcessCapture(ctx, "container", "", "image", "inspect", image)
+	if err := validateContainerImageRef("image", image); err != nil {
+		return false, err
+	}
+	_, stderr, err := runProcessCapture(ctx, "container", "image", "inspect", image)
 	if err == nil {
 		return true, nil
 	}
-	lower := strings.ToLower(stderr)
-	if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+	if isNotFoundStderr(stderr) {
 		return false, nil
 	}
 	return false, fmt.Errorf("inspect Apple container image %s: %w: %s", image, err, stderr)
 }
 
-func (a *appleRuntime) ImageID(ctx context.Context, image string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "container", "", "image", "inspect", image)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
-			return "", nil
-		}
-		return "", fmt.Errorf("inspect Apple container image ID %s: %w: %s", image, err, stderr)
-	}
-	return parseAppleImageInspectID(stdout), nil
-}
-
-func (a *appleRuntime) ContainerImageID(ctx context.Context, name string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
-			return "", nil
-		}
-		return "", fmt.Errorf("inspect Apple container image ID %s: %w: %s", name, err, stderr)
-	}
-	id, ref := parseAppleContainerImageInspect(stdout)
-	if id != "" {
-		return id, nil
-	}
-	if ref != "" {
-		return a.ImageID(ctx, ref)
-	}
-	return "", nil
-}
-
-type appleContainerImageInfo struct {
-	ID         string                      `json:"id"`
-	Digest     string                      `json:"digest"`
-	Reference  string                      `json:"reference"`
-	Descriptor appleImageInspectDescriptor `json:"descriptor"`
-	Index      appleImageInspectDescriptor `json:"index"`
-}
-
-func (img appleContainerImageInfo) imageID() string {
-	for _, candidate := range []string{
-		img.Descriptor.Digest,
-		img.Index.Digest,
-		img.Digest,
-		img.ID,
-	} {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-type appleContainerInspectEntry struct {
-	Image         appleContainerImageInfo `json:"image"`
-	Configuration struct {
-		Image appleContainerImageInfo `json:"image"`
-	} `json:"configuration"`
-}
-
-func (e appleContainerInspectEntry) imageIDAndRef() (string, string) {
-	if id := e.Configuration.Image.imageID(); id != "" {
-		return id, strings.TrimSpace(e.Configuration.Image.Reference)
-	}
-	if id := e.Image.imageID(); id != "" {
-		return id, strings.TrimSpace(e.Image.Reference)
-	}
-	if ref := strings.TrimSpace(e.Configuration.Image.Reference); ref != "" {
-		return "", ref
-	}
-	return "", strings.TrimSpace(e.Image.Reference)
-}
-
-func parseAppleContainerImageInspect(raw string) (string, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
-		return "", ""
-	}
-	var entries []appleContainerInspectEntry
-	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
-		for _, entry := range entries {
-			if id, ref := entry.imageIDAndRef(); id != "" || ref != "" {
-				return id, ref
-			}
-		}
-		return "", ""
-	}
-	var single appleContainerInspectEntry
-	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
-		return single.imageIDAndRef()
-	}
-	return "", ""
-}
-
-type appleImageInspectDescriptor struct {
-	Digest string `json:"digest"`
-}
-
-type appleImageInspectVariant struct {
-	Digest     string                      `json:"digest"`
-	Descriptor appleImageInspectDescriptor `json:"descriptor"`
-	Config     appleImageInspectDescriptor `json:"config"`
-}
-
-type appleImageInspectEntry struct {
-	ID         string                      `json:"id"`
-	Digest     string                      `json:"digest"`
-	Index      appleImageInspectDescriptor `json:"index"`
-	Descriptor appleImageInspectDescriptor `json:"descriptor"`
-	Variants   []appleImageInspectVariant  `json:"variants"`
-}
-
-func (e appleImageInspectEntry) imageID() string {
-	for _, candidate := range []string{
-		e.Index.Digest,
-		e.Descriptor.Digest,
-		e.Digest,
-		e.ID,
-	} {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-			return trimmed
-		}
-	}
-	for _, v := range e.Variants {
-		for _, candidate := range []string{
-			v.Descriptor.Digest,
-			v.Config.Digest,
-			v.Digest,
-		} {
-			if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	return ""
-}
-
-func parseAppleImageInspectID(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
-		return ""
-	}
-	var entries []appleImageInspectEntry
-	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
-		for _, entry := range entries {
-			if id := entry.imageID(); id != "" {
-				return id
-			}
-		}
-		return ""
-	}
-	var single appleImageInspectEntry
-	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
-		return single.imageID()
-	}
-	return ""
-}
-
 func (a *appleRuntime) BuildImage(ctx context.Context, opts buildImageOptions, out io.Writer, errOut io.Writer) error {
+	if err := validateContainerImageRef("image tag", opts.Tag); err != nil {
+		return err
+	}
 	args := []string{"build", "-t", opts.Tag, "-f", opts.Containerfile, opts.ContextDir}
 	return runProcess(ctx, "container", args, processOptions{Stdout: out, Stderr: errOut})
 }
 
 func (a *appleRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
+	if err := validateContainerName(spec.Name); err != nil {
+		return err
+	}
+	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
 	if len(spec.Ports) > 0 {
 		resolved := make([]portSpec, len(spec.Ports))
 		copy(resolved, spec.Ports)
@@ -759,116 +552,35 @@ func (a *appleRuntime) StartContainer(ctx context.Context, spec containerStartSp
 		}
 		spec.Ports = resolved
 	}
-	args := appleRunArgs(spec)
-	_, stderr, err := runProcessCapture(ctx, "container", "", args...)
+	args, extraEnv := appleRunArgs(spec)
+	_, stderr, err := runProcessCaptureWithEnv(ctx, "container", mergeChildProcessEnv(os.Environ(), extraEnv), args...)
 	if err != nil {
-		msg := fmt.Sprintf("container run %s failed: %v", spec.Name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("container run %s failed: %v: %s", spec.Name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
-	}
-	return nil
-}
-
-func (a *appleRuntime) StopContainer(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "container", "", "stop", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") || strings.Contains(lower, "not running") {
-			return nil
-		}
-		msg := fmt.Sprintf("container stop %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("container stop %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+		return runtimeCmdErr("container run", spec.Name, err, stderr)
 	}
 	return nil
 }
 
 func (a *appleRuntime) InspectState(ctx context.Context, name string) (containerState, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
+	if err := validateContainerName(name); err != nil {
+		return containerStateMissing, err
+	}
+	stdout, stderr, err := runProcessCapture(ctx, "container", "inspect", name)
 	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+		if isNotFoundStderr(stderr) {
 			return containerStateMissing, nil
 		}
-		return containerStateMissing, newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("container inspect %s failed: %v: %s", name, err, stderr), err)
+		return containerStateMissing, runtimeCmdErr("container inspect", name, err, stderr)
 	}
 	return parseAppleInspectState(stdout), nil
 }
 
-func (a *appleRuntime) ContainerInstanceID(ctx context.Context, name string) (string, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
-			return "", nil
-		}
-		return "", newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Sprintf("container inspect %s failed: %v: %s", name, err, stderr), err)
-	}
-	return parseAppleContainerInstanceID(stdout), nil
-}
-
-type appleContainerInstanceEntry struct {
-	ID            string          `json:"id"`
-	StartedDate   json.RawMessage `json:"startedDate"`
-	CreatedDate   json.RawMessage `json:"createdDate"`
-	PID           json.RawMessage `json:"pid"`
-	Configuration struct {
-		ID string `json:"id"`
-	} `json:"configuration"`
-}
-
-func normalizeAppleJSONScalar(raw json.RawMessage) string {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" || trimmed == `""` || trimmed == "0" {
-		return ""
-	}
-	return trimmed
-}
-
-func (e appleContainerInstanceEntry) instanceID() string {
-	started := normalizeAppleJSONScalar(e.StartedDate)
-	created := normalizeAppleJSONScalar(e.CreatedDate)
-	pid := normalizeAppleJSONScalar(e.PID)
-	if started == "" && created == "" && pid == "" {
-		return ""
-	}
-	id := strings.TrimSpace(e.Configuration.ID)
-	if id == "" {
-		id = strings.TrimSpace(e.ID)
-	}
-	return strings.Join([]string{id, started, created, pid}, "|")
-}
-
-func parseAppleContainerInstanceID(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
-		return ""
-	}
-	var entries []appleContainerInstanceEntry
-	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
-		for _, entry := range entries {
-			if id := entry.instanceID(); id != "" {
-				return id
-			}
-		}
-		return ""
-	}
-	var single appleContainerInstanceEntry
-	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
-		return single.instanceID()
-	}
-	return ""
-}
-
 func (a *appleRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
-	stdout, stderr, err := runProcessCapture(ctx, "container", "", "inspect", name)
+	if err := validateContainerName(name); err != nil {
+		return nil, err
+	}
+	stdout, stderr, err := runProcessCapture(ctx, "container", "inspect", name)
 	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
+		if isNotFoundStderr(stderr) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("container inspect %s failed: %w: %s", name, err, stderr)
@@ -881,18 +593,17 @@ func parseAppleInspectState(raw string) containerState {
 	if trimmed == "" || trimmed == "[]" {
 		return containerStateMissing
 	}
-	var entries []struct {
+	type statusEntry struct {
 		Status string `json:"status"`
 	}
+	var entries []statusEntry
 	if err := json.Unmarshal([]byte(trimmed), &entries); err == nil && len(entries) > 0 {
 		if strings.EqualFold(entries[0].Status, "running") {
 			return containerStateRunning
 		}
 		return containerStateStopped
 	}
-	var single struct {
-		Status string `json:"status"`
-	}
+	var single statusEntry
 	if err := json.Unmarshal([]byte(trimmed), &single); err == nil && single.Status != "" {
 		if strings.EqualFold(single.Status, "running") {
 			return containerStateRunning
@@ -906,8 +617,12 @@ func parseAppleInspectState(raw string) containerState {
 }
 
 func (a *appleRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout io.Writer, stderr io.Writer) error {
-	args := appleExecArgs(spec)
+	if err := validateContainerName(spec.ContainerName); err != nil {
+		return err
+	}
+	args, extraEnv := commonExecArgs(spec)
 	return runProcess(ctx, "container", args, processOptions{
+		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
@@ -915,122 +630,46 @@ func (a *appleRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin i
 }
 
 func (a *appleRuntime) RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout io.Writer, stderr io.Writer) error {
-	args := appleEphemeralRunArgs(spec)
+	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
+	args, extraEnv := appleEphemeralRunArgs(spec)
 	return runProcess(ctx, "container", args, processOptions{
+		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
 		Stdout: stdout,
 		Stderr: stderr,
 	})
 }
 
 func (a *appleRuntime) Remove(ctx context.Context, name string) error {
-	_, stderr, err := runProcessCapture(ctx, "container", "", "delete", "--force", name)
-	if err != nil {
-		lower := strings.ToLower(stderr)
-		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such") {
-			return nil
-		}
-		msg := fmt.Sprintf("container delete --force %s failed: %v", name, err)
-		if stderr != "" {
-			msg = fmt.Sprintf("container delete --force %s failed: %v: %s", name, err, stderr)
-		}
-		return newCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, msg, err)
+	if err := validateContainerName(name); err != nil {
+		return err
+	}
+	_, stderr, err := runProcessCapture(ctx, "container", "delete", "--force", name)
+	if err != nil && !isNotFoundStderr(stderr) {
+		return runtimeCmdErr("container delete --force", name, err, stderr)
 	}
 	return nil
 }
 
-func appleRunArgs(spec containerStartSpec) []string {
+func appleRunArgs(spec containerStartSpec) ([]string, []string) {
 	args := []string{"run", "-d", "--init", "--name", spec.Name}
-	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
-		args = append(args, "--network", netMode)
-	}
-	if spec.ReadOnlyRoot {
-		args = append(args, "--read-only")
-	}
-	for _, tmpfs := range spec.Tmpfs {
-		args = append(args, "--tmpfs", tmpfs)
-	}
 	if spec.SSH {
 		args = append(args, "--ssh")
 	}
-	if spec.CPUs > 0 {
-		args = append(args, "--cpus", strconv.Itoa(spec.CPUs))
-	}
-	if strings.TrimSpace(spec.Memory) != "" {
-		args = append(args, "--memory", strings.TrimSpace(spec.Memory))
-	}
-	if spec.Workdir != "" {
-		args = append(args, "-w", spec.Workdir)
-	}
-	for _, mount := range spec.Mounts {
-		if mount.IsVolume {
-			continue
-		}
-		args = append(args, "-v", formatBindMount(mount))
-	}
+	args = appendCommonRunFlags(args, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, spec.CPUs, spec.Memory, spec.Workdir, spec.Mounts)
 	for _, port := range spec.Ports {
 		if validatePortNumber(port.ContainerPort) != nil || validatePortNumber(port.HostPort) != nil {
 			continue
 		}
-		// Strictly bind host ports on loopback only (never 0.0.0.0).
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", port.HostPort, port.ContainerPort))
 	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
-	args = append(args, spec.Image)
-	if len(spec.Command) > 0 {
-		args = append(args, spec.Command...)
-	} else {
-		args = append(args, "sleep", "infinity")
-	}
-	return args
+	return appendRunTail(args, spec.Env, spec.Image, spec.Command, true)
 }
 
-func appleEphemeralRunArgs(spec containerEphemeralSpec) []string {
-	args := []string{"run", "--rm", "--init"}
-	if netMode := strings.TrimSpace(spec.Network); netMode != "" && netMode != networkDefault {
-		args = append(args, "--network", netMode)
-	}
-	if spec.ReadOnlyRoot {
-		args = append(args, "--read-only")
-	}
-	for _, tmpfs := range spec.Tmpfs {
-		args = append(args, "--tmpfs", tmpfs)
-	}
-	if spec.Workdir != "" {
-		args = append(args, "-w", spec.Workdir)
-	}
-	for _, mount := range spec.Mounts {
-		if mount.IsVolume {
-			continue
-		}
-		args = append(args, "-v", formatBindMount(mount))
-	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
-	args = append(args, spec.Image)
-	args = append(args, spec.Command...)
-	return args
-}
-
-func appleExecArgs(spec containerExecSpec) []string {
-	args := []string{"exec"}
-	if spec.Interactive {
-		args = append(args, "-i")
-	}
-	if spec.TTY {
-		args = append(args, "-t")
-	}
-	if spec.Workdir != "" {
-		args = append(args, "-w", spec.Workdir)
-	}
-	for _, env := range spec.Env {
-		args = append(args, "-e", env)
-	}
-	args = append(args, spec.ContainerName)
-	args = append(args, spec.Command...)
-	return args
+func appleEphemeralRunArgs(spec containerEphemeralSpec) ([]string, []string) {
+	args := appendCommonRunFlags([]string{"run", "--rm", "--init"}, spec.Network, spec.ReadOnlyRoot, spec.Tmpfs, 0, "", spec.Workdir, spec.Mounts)
+	return appendRunTail(args, spec.Env, spec.Image, spec.Command, false)
 }
 
 func formatBindMount(mount mountSpec) string {

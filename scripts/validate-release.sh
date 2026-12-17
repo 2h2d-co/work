@@ -18,6 +18,14 @@ if [[ ! -d $release_dir ]]; then
 fi
 release_dir=$(cd "$release_dir" && pwd)
 
+sha256_cmd() {
+	if command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$@"
+	else
+		sha256sum "$@"
+	fi
+}
+
 archives=(
 	"work_${version}_darwin_arm64.tar.gz"
 	"work_${version}_linux_amd64.tar.gz"
@@ -45,14 +53,14 @@ if [[ $manifest_files != "$expected_manifest_files" ]]; then
 fi
 (
 	cd "$release_dir"
-	shasum -a 256 -c release-manifest.sha256 >&2
+	sha256_cmd -c release-manifest.sha256 >&2
 )
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 (
 	cd "$release_dir"
-	shasum -a 256 "${archives[@]}"
+	sha256_cmd "${archives[@]}"
 ) >"$tmpdir/expected-checksums.txt"
 if ! cmp "$tmpdir/expected-checksums.txt" "$release_dir/checksums.txt"; then
 	echo "checksums.txt does not match the release archives" >&2
@@ -64,12 +72,65 @@ expected_archive_files=$(printf '%s\n' \
 	"README.md" \
 	"docs/images/debian13-mise.Containerfile" \
 	"work")
-for archive in "${archives[@]}"; do
-	actual_archive_files=$(tar -tzf "$release_dir/$archive" | LC_ALL=C sort)
-	if [[ $actual_archive_files != "$expected_archive_files" ]]; then
-		echo "$archive contains unexpected files" >&2
+
+validate_archive_members() {
+	local archive_path=$1
+	local raw_list
+	raw_list=$(tar -tzf "$archive_path")
+	local member_count
+	member_count=$(printf '%s\n' "$raw_list" | wc -l | tr -d ' ')
+	if [[ $member_count != "4" ]]; then
+		echo "$archive_path must contain exactly 4 archive members (got $member_count)" >&2
 		exit 1
 	fi
+	local sorted_list
+	sorted_list=$(printf '%s\n' "$raw_list" | LC_ALL=C sort)
+	if [[ $sorted_list != "$expected_archive_files" ]]; then
+		echo "$archive_path contains unexpected files" >&2
+		exit 1
+	fi
+	if ! tar -tvzf "$archive_path" | LC_ALL=C awk '
+		{
+			count++
+			if ($0 ~ / -> / || $0 ~ / link to /) {
+				printf("reject link member: %s\n", $0) > "/dev/stderr"
+				exit 1
+			}
+			mode = $1
+			name = $NF
+			if (name == "work") {
+				if (mode !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]$/) {
+					printf("work binary must be a regular executable file: %s\n", $0) > "/dev/stderr"
+					exit 1
+				}
+			} else if (name == "LICENSE" || name == "README.md" || name == "docs/images/debian13-mise.Containerfile") {
+				if (mode !~ /^-[r-][w-]-[r-]--[r-]--$/) {
+					printf("doc file must be a regular non-executable file: %s\n", $0) > "/dev/stderr"
+					exit 1
+				}
+			} else {
+				printf("unexpected archive member: %s\n", $0) > "/dev/stderr"
+				exit 1
+			}
+			if (seen[name]++) {
+				printf("duplicate archive member: %s\n", name) > "/dev/stderr"
+				exit 1
+			}
+		}
+		END {
+			if (count != 4 || seen["work"] != 1 || seen["LICENSE"] != 1 || seen["README.md"] != 1 || seen["docs/images/debian13-mise.Containerfile"] != 1) {
+				printf("archive member verification failed (count=%d)\n", count) > "/dev/stderr"
+				exit 1
+			}
+		}
+	'; then
+		echo "$archive_path failed member type/mode verification" >&2
+		exit 1
+	fi
+}
+
+for archive in "${archives[@]}"; do
+	validate_archive_members "$release_dir/$archive"
 done
 
-shasum -a 256 "$release_dir/release-manifest.sha256" | awk '{print $1}'
+sha256_cmd "$release_dir/release-manifest.sha256" | awk '{print $1}'

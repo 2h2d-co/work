@@ -59,17 +59,6 @@ func sanitizeGitConfig(raw string, hostHome string, containerHome string) (strin
 	return strings.Join(lines, "\n"), needsSSHProgramOverride
 }
 
-// prepareGitAndSSHConfig copies SSH public keys + known_hosts (never private keys)
-// and sanitized host git configuration into the session home directory.
-func prepareGitAndSSHConfig(sessionHome string, containerHome string, hostHome string, safeDirectories []string) ([]gitConfigOverride, error) {
-	homeRoot, err := openSessionHomeRoot(sessionHome)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = homeRoot.Close() }()
-	return prepareGitAndSSHConfigInRoot(homeRoot, containerHome, hostHome, safeDirectories)
-}
-
 func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostHome string, safeDirectories []string) ([]gitConfigOverride, error) {
 	overrides := make([]gitConfigOverride, 0, len(safeDirectories)+1)
 	for _, dir := range safeDirectories {

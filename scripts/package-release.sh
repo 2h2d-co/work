@@ -55,7 +55,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 stage="$tmpdir/archive"
 mkdir -p "$stage/docs/images"
 
-CGO_ENABLED=1 GOFLAGS=-mod=readonly "$go_bin" build \
+CGO_ENABLED=0 GOFLAGS=-mod=readonly "$go_bin" build \
 	-buildvcs=false \
 	-trimpath \
 	-ldflags="-s -w -X main.version=$version" \

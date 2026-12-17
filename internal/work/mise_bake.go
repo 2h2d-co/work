@@ -28,8 +28,9 @@ func targetLinuxPlatformForArch(goarch string) string {
 }
 
 // sanitizeMiseConfigForContainer converts a host global mise config.toml into a
-// Linux-container-safe config.toml by filtering macOS-only tools, user-excluded tools,
-// platform-incompatible http tools, and host-specific postinstall hooks.
+// Linux-container-safe config.toml by strictly allowlisting only [settings],
+// [tool_alias], and [tools], dropping [env], env_file, [hooks], [tasks], and
+// any excluded or non-Linux-platform tool entries.
 func sanitizeMiseConfigForContainer(raw []byte, extraExcludes []string, targetLinuxPlatform string) ([]byte, error) {
 	if strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
@@ -53,68 +54,99 @@ func sanitizeMiseConfigForContainer(raw []byte, extraExcludes []string, targetLi
 		}
 	}
 
-	// Sanitize [settings] for container image baking.
-	if settings, ok := doc["settings"].(map[string]any); ok {
-		settings["lockfile"] = true
-		settings["locked"] = false
-		settings["lockfile_platforms"] = []string{targetLinuxPlatform}
-		if selfUpdate, ok := settings["self_update"].(map[string]any); ok {
-			selfUpdate["auto"] = false
-		}
-		if aqua, ok := settings["aqua"].(map[string]any); ok {
-			aqua["baked_registry"] = true
+	out := make(map[string]any, 3)
+
+	// Always emit [settings] with container-safe lockfile defaults.
+	settings := make(map[string]any)
+	if existing, ok := doc["settings"].(map[string]any); ok {
+		for k, v := range existing {
+			settings[k] = v
 		}
 	}
+	settings["lockfile"] = true
+	settings["locked"] = false
+	settings["lockfile_platforms"] = []string{targetLinuxPlatform}
+	if selfUpdate, ok := settings["self_update"].(map[string]any); ok {
+		selfUpdate["auto"] = false
+	}
+	if aqua, ok := settings["aqua"].(map[string]any); ok {
+		aqua["baked_registry"] = true
+	}
+	out["settings"] = settings
 
-	// Strip excluded aliases from [tool_alias].
-	if aliases, ok := doc["tool_alias"].(map[string]any); ok {
-		for name := range aliases {
+	// Allowlist [tool_alias], filtering excluded alias names and excluded targets.
+	if rawAliases, ok := doc["tool_alias"].(map[string]any); ok {
+		aliases := make(map[string]any, len(rawAliases))
+		for name, target := range rawAliases {
 			if _, excluded := excludes[name]; excluded {
-				delete(aliases, name)
+				continue
 			}
+			if targetStr, isStr := target.(string); isStr {
+				if _, excluded := excludes[strings.TrimSpace(targetStr)]; excluded {
+					continue
+				}
+			}
+			aliases[name] = target
+		}
+		if len(aliases) > 0 {
+			out["tool_alias"] = aliases
 		}
 	}
 
-	// Sanitize [tools].
-	if tools, ok := doc["tools"].(map[string]any); ok {
-		for name, val := range tools {
+	// Allowlist [tools], filtering excluded names, incompatible platforms, and postinstall hooks.
+	if rawTools, ok := doc["tools"].(map[string]any); ok {
+		tools := make(map[string]any, len(rawTools))
+		for name, val := range rawTools {
 			if _, excluded := excludes[name]; excluded {
-				delete(tools, name)
 				continue
 			}
 			sanitizedVal, keep := sanitizeMiseToolEntry(val, targetLinuxPlatform)
 			if !keep {
-				delete(tools, name)
 				continue
 			}
 			tools[name] = sanitizedVal
 		}
+		if len(tools) > 0 {
+			out["tools"] = tools
+		}
 	}
 
 	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
+	if err := toml.NewEncoder(&buf).Encode(out); err != nil {
 		return nil, fmt.Errorf("encode sanitized mise config: %w", err)
 	}
 	return buf.Bytes(), nil
 }
 
+func sanitizeMiseToolMap(m map[string]any, targetLinuxPlatform string) (map[string]any, bool) {
+	if platforms, ok := m["platforms"].(map[string]any); ok {
+		if _, hasPlatform := platforms[targetLinuxPlatform]; !hasPlatform {
+			return nil, false
+		}
+	}
+	cleaned := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "postinstall" {
+			continue
+		}
+		cleaned[k] = v
+	}
+	return cleaned, true
+}
+
 func sanitizeMiseToolEntry(val any, targetLinuxPlatform string) (any, bool) {
 	switch typed := val.(type) {
 	case map[string]any:
-		// Drop http tools that declare a platforms map without targetLinuxPlatform.
-		if platforms, ok := typed["platforms"].(map[string]any); ok {
-			if _, hasPlatform := platforms[targetLinuxPlatform]; !hasPlatform {
-				return nil, false
-			}
-		}
-		delete(typed, "postinstall")
-		return typed, true
+		return sanitizeMiseToolMap(typed, targetLinuxPlatform)
 	case []any:
 		filtered := make([]any, 0, len(typed))
 		for _, elem := range typed {
 			if m, ok := elem.(map[string]any); ok {
-				delete(m, "postinstall")
-				filtered = append(filtered, m)
+				cleaned, keep := sanitizeMiseToolMap(m, targetLinuxPlatform)
+				if !keep {
+					continue
+				}
+				filtered = append(filtered, cleaned)
 			} else {
 				filtered = append(filtered, elem)
 			}
@@ -156,8 +188,6 @@ func stageMiseBuildContext(contextDir string, miseConfigPath string, extraExclud
 		return fmt.Errorf("write sanitized mise config: %w", err)
 	}
 
-	// Copy sibling mise.lock and locks/ sidecar directory when present so Mise uses
-	// verified URLs, checksums, and pipx/npm lock sidecars during image build.
 	configDir := filepath.Dir(expanded)
 	siblingLock := filepath.Join(configDir, "mise.lock")
 	if info, statErr := os.Stat(siblingLock); statErr == nil && info.Mode().IsRegular() {
@@ -167,7 +197,7 @@ func stageMiseBuildContext(contextDir string, miseConfigPath string, extraExclud
 	}
 	siblingLocksDir := filepath.Join(configDir, "locks")
 	if info, statErr := os.Stat(siblingLocksDir); statErr == nil && info.IsDir() {
-		if copyErr := copyDirExcluding(siblingLocksDir, filepath.Join(miseContextDir, "locks"), nil); copyErr != nil {
+		if copyErr := copyDirNoSymlinks(siblingLocksDir, filepath.Join(miseContextDir, "locks")); copyErr != nil {
 			return fmt.Errorf("copy mise locks directory: %w", copyErr)
 		}
 	}
