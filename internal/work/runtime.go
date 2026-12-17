@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -20,6 +22,10 @@ const (
 
 	dockerHostSSHAuthSock = "/run/host-services/ssh-auth.sock"
 	defaultPidsLimit      = 4096
+
+	labelWorkSessionID   = "work.session.id"
+	labelWorkSessionName = "work.session.name"
+	labelWorkStateRoot   = "work.state.root"
 )
 
 type containerState string
@@ -52,6 +58,7 @@ type containerStartSpec struct {
 	Mounts       []mountSpec
 	Ports        []portSpec
 	Tmpfs        []string
+	Labels       map[string]string
 	Env          []string
 	Command      []string
 }
@@ -94,6 +101,7 @@ type containerRuntime interface {
 	StartContainer(ctx context.Context, spec containerStartSpec) error
 	InspectState(ctx context.Context, name string) (containerState, error)
 	InspectPorts(ctx context.Context, name string) ([]publishedPort, error)
+	InspectLabel(ctx context.Context, name string, key string) (string, error)
 	Exec(ctx context.Context, spec containerExecSpec, stdin io.Reader, stdout io.Writer, stderr io.Writer) error
 	RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout io.Writer, stderr io.Writer) error
 	Remove(ctx context.Context, name string) error
@@ -294,14 +302,125 @@ func detectGitHubTokenEnvVar() string {
 	return ""
 }
 
-func (d *dockerRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
+func validateMountSpecs(mounts []mountSpec) error {
+	for _, m := range mounts {
+		if strings.TrimSpace(m.Source) == "" {
+			return errors.New("mount source must not be empty")
+		}
+		if err := validateHostMountPath("mount source", m.Source); err != nil {
+			return err
+		}
+		if strings.TrimSpace(m.Target) == "" {
+			return errors.New("mount target must not be empty")
+		}
+		if err := validateHostMountPath("mount target", m.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateContainerLabelKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed != key {
+		return fmt.Errorf("container label key %q must not be empty or have surrounding whitespace", key)
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b == 0 || b < 0x20 || b == 0x7f || b == '=' {
+			return fmt.Errorf("container label key %q must not contain '=' or control characters", key)
+		}
+	}
+	for _, r := range key {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("container label key %q must not contain whitespace", key)
+		}
+	}
+	return nil
+}
+
+func validateContainerLabels(labels map[string]string) error {
+	for k, v := range labels {
+		if err := validateContainerLabelKey(k); err != nil {
+			return err
+		}
+		for i := 0; i < len(v); i++ {
+			b := v[i]
+			if b == 0 || b < 0x20 || b == 0x7f {
+				return fmt.Errorf("container label %q value must not contain control characters", k)
+			}
+		}
+	}
+	return nil
+}
+
+func validateDockerStartSpec(spec containerStartSpec, sshAuthSock string) error {
 	if err := validateContainerName(spec.Name); err != nil {
 		return err
 	}
 	if err := validateContainerImageRef("image", spec.Image); err != nil {
 		return err
 	}
-	args, extraEnv := dockerRunArgs(spec, d.goos, d.sshAuthSock)
+	if err := validateMountSpecs(spec.Mounts); err != nil {
+		return err
+	}
+	if err := validateContainerLabels(spec.Labels); err != nil {
+		return err
+	}
+	if strings.TrimSpace(spec.SSHRelayDir) != "" {
+		if err := validateHostMountPath("SSHRelayDir", spec.SSHRelayDir); err != nil {
+			return err
+		}
+	}
+	if spec.SSH && strings.TrimSpace(sshAuthSock) != "" {
+		if err := validateHostMountPath("SSH_AUTH_SOCK", sshAuthSock); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAppleStartSpec(spec containerStartSpec) error {
+	if err := validateContainerName(spec.Name); err != nil {
+		return err
+	}
+	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
+	if err := validateMountSpecs(spec.Mounts); err != nil {
+		return err
+	}
+	if err := validateContainerLabels(spec.Labels); err != nil {
+		return err
+	}
+	if strings.TrimSpace(spec.SSHRelayDir) != "" {
+		if err := validateHostMountPath("SSHRelayDir", spec.SSHRelayDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendSortedLabelFlags(args []string, labels map[string]string) []string {
+	if len(labels) == 0 {
+		return args
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--label", k+"="+labels[k])
+	}
+	return args
+}
+
+func (d *dockerRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
+	if err := validateDockerStartSpec(spec, d.sshAuthSock); err != nil {
+		return err
+	}
+	args, extraEnv := dockerRunArgs(spec, d.goos)
 	_, stderr, err := runProcessCaptureWithEnv(ctx, "docker", mergeChildProcessEnv(os.Environ(), extraEnv), args...)
 	if err != nil {
 		return runtimeCmdErr("docker run", spec.Name, err, stderr)
@@ -313,7 +432,7 @@ func (d *dockerRuntime) InspectState(ctx context.Context, name string) (containe
 	if err := validateContainerName(name); err != nil {
 		return containerStateMissing, err
 	}
-	stdout, stderr, err := runProcessCapture(ctx, "docker", "inspect", "--format", "{{.State.Status}}", "--", name)
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "inspect", "--type", "container", "--format", "{{.State.Status}}", "--", name)
 	if err != nil {
 		if isNotFoundStderr(stderr) {
 			return containerStateMissing, nil
@@ -324,6 +443,28 @@ func (d *dockerRuntime) InspectState(ctx context.Context, name string) (containe
 		return containerStateRunning, nil
 	}
 	return containerStateStopped, nil
+}
+
+func (d *dockerRuntime) InspectLabel(ctx context.Context, name string, key string) (string, error) {
+	if err := validateContainerName(name); err != nil {
+		return "", err
+	}
+	if err := validateContainerLabelKey(key); err != nil {
+		return "", err
+	}
+	format := fmt.Sprintf("{{index .Config.Labels %s}}", strconv.Quote(key))
+	stdout, stderr, err := runProcessCapture(ctx, "docker", "inspect", "--type", "container", "--format", format, "--", name)
+	if err != nil {
+		if isNotFoundStderr(stderr) {
+			return "", nil
+		}
+		return "", runtimeCmdErr("docker inspect", name, err, stderr)
+	}
+	val := strings.TrimSpace(stdout)
+	if val == "<no value>" {
+		return "", nil
+	}
+	return val, nil
 }
 
 func (d *dockerRuntime) InspectPorts(ctx context.Context, name string) ([]publishedPort, error) {
@@ -355,6 +496,9 @@ func (d *dockerRuntime) Exec(ctx context.Context, spec containerExecSpec, stdin 
 
 func (d *dockerRuntime) RunEphemeral(ctx context.Context, spec containerEphemeralSpec, stdout io.Writer, stderr io.Writer) error {
 	if err := validateContainerImageRef("image", spec.Image); err != nil {
+		return err
+	}
+	if err := validateMountSpecs(spec.Mounts); err != nil {
 		return err
 	}
 	args, extraEnv := dockerEphemeralRunArgs(spec)
@@ -413,7 +557,7 @@ func appendRunTail(args []string, envEntries []string, image string, command []s
 	return args, extraEnv
 }
 
-func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) ([]string, []string) {
+func dockerRunArgs(spec containerStartSpec, goos string) ([]string, []string) {
 	pidsLimit := spec.PidsLimit
 	if pidsLimit <= 0 {
 		pidsLimit = defaultPidsLimit
@@ -424,6 +568,7 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) ([]
 		"--cap-drop=ALL",
 		"--pids-limit", strconv.Itoa(pidsLimit),
 	}
+	args = appendSortedLabelFlags(args, spec.Labels)
 	if strings.TrimSpace(spec.User) != "" {
 		args = append(args, "--user", strings.TrimSpace(spec.User))
 	}
@@ -444,9 +589,6 @@ func dockerRunArgs(spec containerStartSpec, goos string, sshAuthSock string) ([]
 		default:
 			if strings.TrimSpace(spec.SSHRelayDir) != "" {
 				args = append(args, "-v", strings.TrimSpace(spec.SSHRelayDir)+":"+containerSSHRelayDir)
-			} else if strings.TrimSpace(sshAuthSock) != "" {
-				args = append(args, "-v", sshAuthSock+":"+dockerHostSSHAuthSock)
-				envEntries = append(envEntries, "SSH_AUTH_SOCK="+dockerHostSSHAuthSock)
 			}
 		}
 	}
@@ -532,10 +674,7 @@ func (a *appleRuntime) BuildImage(ctx context.Context, opts buildImageOptions, o
 }
 
 func (a *appleRuntime) StartContainer(ctx context.Context, spec containerStartSpec) error {
-	if err := validateContainerName(spec.Name); err != nil {
-		return err
-	}
-	if err := validateContainerImageRef("image", spec.Image); err != nil {
+	if err := validateAppleStartSpec(spec); err != nil {
 		return err
 	}
 	if len(spec.Ports) > 0 {
@@ -588,6 +727,51 @@ func (a *appleRuntime) InspectPorts(ctx context.Context, name string) ([]publish
 	return parseAppleInspectPorts(stdout), nil
 }
 
+func (a *appleRuntime) InspectLabel(ctx context.Context, name string, key string) (string, error) {
+	if err := validateContainerName(name); err != nil {
+		return "", err
+	}
+	if err := validateContainerLabelKey(key); err != nil {
+		return "", err
+	}
+	stdout, stderr, err := runProcessCapture(ctx, "container", "inspect", name)
+	if err != nil {
+		if isNotFoundStderr(stderr) {
+			return "", nil
+		}
+		return "", runtimeCmdErr("container inspect", name, err, stderr)
+	}
+	return parseAppleInspectLabel(stdout, key), nil
+}
+
+func parseAppleInspectLabel(raw string, key string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return ""
+	}
+	type appleLabelEntry struct {
+		Labels        map[string]string `json:"labels"`
+		Configuration struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	var entries []appleLabelEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
+		var single appleLabelEntry
+		if singleErr := json.Unmarshal([]byte(trimmed), &single); singleErr != nil {
+			return ""
+		}
+		entries = []appleLabelEntry{single}
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	if val, ok := entries[0].Configuration.Labels[key]; ok {
+		return val
+	}
+	return entries[0].Labels[key]
+}
+
 func parseAppleInspectState(raw string) containerState {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "[]" {
@@ -633,6 +817,9 @@ func (a *appleRuntime) RunEphemeral(ctx context.Context, spec containerEphemeral
 	if err := validateContainerImageRef("image", spec.Image); err != nil {
 		return err
 	}
+	if err := validateMountSpecs(spec.Mounts); err != nil {
+		return err
+	}
 	args, extraEnv := appleEphemeralRunArgs(spec)
 	return runProcess(ctx, "container", args, processOptions{
 		Env:    mergeChildProcessEnv(os.Environ(), extraEnv),
@@ -654,6 +841,7 @@ func (a *appleRuntime) Remove(ctx context.Context, name string) error {
 
 func appleRunArgs(spec containerStartSpec) ([]string, []string) {
 	args := []string{"run", "-d", "--init", "--name", spec.Name}
+	args = appendSortedLabelFlags(args, spec.Labels)
 	if spec.SSH {
 		args = append(args, "--ssh")
 	}

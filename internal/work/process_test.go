@@ -70,6 +70,21 @@ func TestIsTerminalReaderRejectsDevNullAndPipe(t *testing.T) {
 	if isTerminalReader(pr) {
 		t.Errorf("isTerminalReader(pipe) = true, want false")
 	}
+	if isTerminalWriter(pw) {
+		t.Errorf("isTerminalWriter(pipe) = true, want false")
+	}
+
+	devNullW, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open /dev/null for write: %v", err)
+	}
+	defer func() { _ = devNullW.Close() }()
+	if isTerminalWriter(devNullW) {
+		t.Errorf("isTerminalWriter(/dev/null) = true, want false")
+	}
+	if isTerminalWriter(&bytes.Buffer{}) {
+		t.Errorf("isTerminalWriter(bytes.Buffer) = true, want false")
+	}
 }
 
 func TestRuntimePassesEnvKeysOnlyOnCLIArgv(t *testing.T) {
@@ -80,7 +95,7 @@ func TestRuntimePassesEnvKeysOnlyOnCLIArgv(t *testing.T) {
 		Env:   []string{"MY_TOKEN=" + secretVal, "HOME=/home/work"},
 	}
 
-	dArgs, dEnv := dockerRunArgs(spec, "linux", "")
+	dArgs, dEnv := dockerRunArgs(spec, "linux")
 	aArgs, aEnv := appleRunArgs(spec)
 	eArgs, eEnv := commonExecArgs(containerExecSpec{
 		ContainerName: "work-test",

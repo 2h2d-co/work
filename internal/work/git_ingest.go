@@ -61,7 +61,7 @@ func safeGitEnv() []string {
 }
 
 func hardenedGitArgs(args ...string) []string {
-	out := make([]string, 0, len(args)+18)
+	out := make([]string, 0, len(args)+26)
 	out = append(out,
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
@@ -70,6 +70,10 @@ func hardenedGitArgs(args ...string) []string {
 		"-c", "core.gitProxy=false",
 		"-c", "core.alternateRefsCommand=",
 		"-c", "diff.external=",
+		"-c", "gc.auto=0",
+		"-c", "gc.recentObjectsHook=",
+		"-c", "maintenance.auto=false",
+		"-c", "credential.helper=",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.ext.allow=never",
 	)
@@ -175,7 +179,7 @@ func buildGitNeutralizeConfigEntries(keys []string) ([]gitConfigKV, error) {
 			continue
 		}
 		section := strings.ToLower(key[:firstDot])
-		if section != "hook" && section != "filter" && section != "diff" && section != "merge" {
+		if section != "hook" && section != "filter" && section != "diff" && section != "merge" && section != "credential" {
 			continue
 		}
 		if strings.ContainsAny(key, "\x00\r\n") {
@@ -201,6 +205,8 @@ func buildGitNeutralizeConfigEntries(keys []string) ([]gitConfigKV, error) {
 				add(&out, "diff."+sub+".textconv", "")
 			case "merge":
 				add(&out, "merge."+sub+".driver", "")
+			case "credential":
+				add(&out, "credential."+sub+".helper", "")
 			}
 		} else if section == "hook" {
 			add(&out, key, "")
@@ -350,8 +356,97 @@ func reviewRepoKeyForRel(relPath string) string {
 	return slugifyName(cleaned) + "-" + hex.EncodeToString(sum[:4])
 }
 
+func wrapGitPrepError(msg string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := extractCLIError(err); ok {
+		return err
+	}
+	return newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("%s: %v", msg, err), err)
+}
+
+// checkNotShallowOrPromisor rejects shallow clones and partial/promisor clones
+// because objects-only ingestion requires a complete local object database.
+func checkNotShallowOrPromisor(ctx context.Context, srcRepo string) error {
+	srcGitDir := filepath.Join(filepath.Clean(srcRepo), ".git")
+	gitRoot, err := openRealDirRoot(srcGitDir, "source .git directory")
+	if err != nil {
+		return wrapGitPrepError("inspect source .git directory", err)
+	}
+	defer func() { _ = gitRoot.Close() }()
+
+	if shallowInfo, statErr := gitRoot.Lstat("shallow"); statErr == nil {
+		if shallowInfo.Mode()&os.ModeSymlink != 0 || !shallowInfo.Mode().IsRegular() {
+			return newCLIError(
+				ExitPrepFailed,
+				ErrCodePrepFailed,
+				fmt.Sprintf("source repository %s has a non-regular .git/shallow entry; a full clone is required", srcRepo),
+				nil,
+			)
+		}
+		shallowBytes, readErr := gitRoot.ReadFile("shallow")
+		if readErr != nil {
+			return wrapGitPrepError("read source .git/shallow", readErr)
+		}
+		if strings.TrimSpace(string(shallowBytes)) != "" {
+			return newCLIError(
+				ExitPrepFailed,
+				ErrCodePrepFailed,
+				fmt.Sprintf("source repository %s is a shallow clone (.git/shallow is non-empty); run `git fetch --unshallow` or use a full clone", srcRepo),
+				nil,
+			)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return wrapGitPrepError("stat source .git/shallow", statErr)
+	}
+
+	packDir := filepath.Join(srcGitDir, "objects", "pack")
+	if packEntries, readErr := os.ReadDir(packDir); readErr == nil {
+		for _, entry := range packEntries {
+			if strings.HasSuffix(entry.Name(), ".promisor") {
+				return newCLIError(
+					ExitPrepFailed,
+					ErrCodePrepFailed,
+					fmt.Sprintf("source repository %s is a partial/promisor clone (found objects/pack/%s); a full clone is required (run `git fetch --unshallow` or re-clone without --filter)", srcRepo, entry.Name()),
+					nil,
+				)
+			}
+		}
+	}
+
+	srcConfigPath := filepath.Join(srcGitDir, "config")
+	if cfgInfo, statErr := gitRoot.Lstat("config"); statErr == nil && cfgInfo.Mode()&os.ModeSymlink == 0 && cfgInfo.Mode().IsRegular() {
+		raw, cfgErr := runGitRaw(ctx, "", "config", "--no-includes", "--file", srcConfigPath, "--list", "-z")
+		if cfgErr == nil && raw != "" {
+			for _, entry := range strings.Split(raw, "\x00") {
+				if entry == "" {
+					continue
+				}
+				key, val, ok := strings.Cut(entry, "\n")
+				if !ok {
+					continue
+				}
+				lowerKey := strings.ToLower(strings.TrimSpace(key))
+				trimmedVal := strings.TrimSpace(val)
+				if (strings.HasSuffix(lowerKey, ".promisor") && strings.EqualFold(trimmedVal, "true")) ||
+					(lowerKey == "extensions.partialclone" && trimmedVal != "") {
+					return newCLIError(
+						ExitPrepFailed,
+						ErrCodePrepFailed,
+						fmt.Sprintf("source repository %s is a partial/promisor clone (%s = %s); a full clone is required (run `git fetch --unshallow` or re-clone without --filter)", srcRepo, key, trimmedVal),
+						nil,
+					)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 // ingestPrivateRepo implements Rule 3 Objects-Only Private Git Ingestion:
-//  1. Validates src/.git is a real directory (Lstat IsDir && !Symlink).
+//  1. Validates src/.git is a real directory (Lstat IsDir && !Symlink) and rejects shallow/promisor repos.
 //  2. Initializes a fresh git repo in StageRepo.
 //  3. CoW-copies ONLY objects/pack/* and objects/[0-9a-f][0-9a-f]/* (or falls
 //     back to `fetch --no-tags --no-recurse-submodules` when alternates exist).
@@ -361,6 +456,9 @@ func reviewRepoKeyForRel(relPath string) string {
 //  7. Seeds the host-private bare review repo under ReviewDir/<key>.git with baseCommit.
 func ingestPrivateRepo(ctx context.Context, opts ingestRepoOptions) (SessionRepo, error) {
 	if err := validateSourceGitRepo(opts.SourceRepo); err != nil {
+		return SessionRepo{}, wrapGitPrepError("validate source repository", err)
+	}
+	if err := checkNotShallowOrPromisor(ctx, opts.SourceRepo); err != nil {
 		return SessionRepo{}, err
 	}
 
@@ -370,17 +468,17 @@ func ingestPrivateRepo(ctx context.Context, opts ingestRepoOptions) (SessionRepo
 	}
 	baseCommit, err := gitResolveCommit(ctx, opts.SourceRepo, baseRef)
 	if err != nil {
-		return SessionRepo{}, err
+		return SessionRepo{}, wrapGitPrepError("resolve base commit", err)
 	}
 	if !gitSHAPattern.MatchString(baseCommit) {
-		return SessionRepo{}, fmt.Errorf("unexpected commit hash %q resolved from %q", baseCommit, baseRef)
+		return SessionRepo{}, newCLIError(ExitPrepFailed, ErrCodePrepFailed, fmt.Sprintf("unexpected commit hash %q resolved from %q", baseCommit, baseRef), nil)
 	}
 
 	if err := os.MkdirAll(opts.StageRepo, 0o700); err != nil {
 		return SessionRepo{}, fmt.Errorf("create staged repo dir: %w", err)
 	}
 	if _, err := runGit(ctx, opts.StageRepo, "init", "--quiet"); err != nil {
-		return SessionRepo{}, fmt.Errorf("init private repo: %w", err)
+		return SessionRepo{}, wrapGitPrepError("init private repo", err)
 	}
 
 	srcGitDir := filepath.Join(opts.SourceRepo, ".git")
@@ -395,17 +493,17 @@ func ingestPrivateRepo(ctx context.Context, opts ingestRepoOptions) (SessionRepo
 			"-c", "protocol.file.allow=always",
 			"fetch", "--no-tags", "--no-recurse-submodules", "--", opts.SourceRepo, baseCommit,
 		); err != nil {
-			return SessionRepo{}, fmt.Errorf("fetch objects from alternates repo %s: %w", opts.SourceRepo, err)
+			return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("fetch objects from alternates repo %s", opts.SourceRepo), err)
 		}
 		if _, err := runGit(ctx, opts.StageRepo, "update-ref", "refs/heads/"+opts.Branch, baseCommit); err != nil {
-			return SessionRepo{}, fmt.Errorf("pin branch ref %s: %w", opts.Branch, err)
+			return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("pin branch ref %s", opts.Branch), err)
 		}
 	} else {
 		if err := copyGitObjectsOnly(filepath.Join(srcGitDir, "objects"), filepath.Join(stageGitDir, "objects")); err != nil {
-			return SessionRepo{}, fmt.Errorf("copy git objects from %s: %w", opts.SourceRepo, err)
+			return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("copy git objects from %s", opts.SourceRepo), err)
 		}
 		if err := copySafeRefs(ctx, opts.SourceRepo, opts.StageRepo); err != nil {
-			return SessionRepo{}, fmt.Errorf("copy git refs from %s: %w", opts.SourceRepo, err)
+			return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("copy git refs from %s", opts.SourceRepo), err)
 		}
 	}
 
@@ -418,17 +516,17 @@ func ingestPrivateRepo(ctx context.Context, opts ingestRepoOptions) (SessionRepo
 		"-c", "core.attributesFile=/dev/null",
 		"checkout", "--force", "-B", opts.Branch, baseCommit,
 	); err != nil {
-		return SessionRepo{}, fmt.Errorf("checkout %s at %s: %w", opts.Branch, shortCommitSHA(baseCommit), err)
+		return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("checkout %s at %s", opts.Branch, shortCommitSHA(baseCommit)), err)
 	}
 
 	reviewKey := reviewRepoKeyForRel(opts.RelPath)
 	if err := initReviewRepo(ctx, opts.ReviewDir, reviewKey, filepath.Join(stageGitDir, "objects"), opts.StageRepo, baseCommit); err != nil {
-		return SessionRepo{}, fmt.Errorf("initialize review repo for %s: %w", opts.RepoName, err)
+		return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("initialize review repo for %s", opts.RepoName), err)
 	}
 
 	if opts.CopyEnv {
 		if err := copyEnvFilesSafely(opts.SourceRepo, opts.StageRepo); err != nil {
-			return SessionRepo{}, fmt.Errorf("copy .env files from %s: %w", opts.SourceRepo, err)
+			return SessionRepo{}, wrapGitPrepError(fmt.Sprintf("copy .env files from %s", opts.SourceRepo), err)
 		}
 	}
 
@@ -528,7 +626,7 @@ func copySafeRefs(ctx context.Context, srcRepo string, dstRepo string) error {
 
 func isSafeGitRemoteURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "\x00\r\n") {
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || !isSafeGitConfigValue(trimmed) {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
@@ -544,11 +642,34 @@ func isSafeGitRemoteURL(raw string) bool {
 }
 
 func isSafeGitConfigValue(val string) bool {
-	return !strings.ContainsAny(val, "\x00\r\n")
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func formatGitConfigValue(val string) string {
+	var b strings.Builder
+	b.Grow(len(val) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(val); i++ {
+		switch val[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(val[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func isValidGitRemoteName(name string) bool {
-	if name == "" || strings.ContainsAny(name, " \t\r\n\x00\"\\[]") {
+	if name == "" || !isSafeGitConfigValue(name) || strings.ContainsAny(name, " \t\"\\[]") {
 		return false
 	}
 	return true
@@ -621,14 +742,14 @@ func buildCleanPrivateGitConfig(ctx context.Context, srcConfigPath string) strin
 	if userName != "" || userEmail != "" {
 		b.WriteString("[user]\n")
 		if userName != "" {
-			_, _ = fmt.Fprintf(&b, "\tname = %s\n", userName)
+			_, _ = fmt.Fprintf(&b, "\tname = %s\n", formatGitConfigValue(userName))
 		}
 		if userEmail != "" {
-			_, _ = fmt.Fprintf(&b, "\temail = %s\n", userEmail)
+			_, _ = fmt.Fprintf(&b, "\temail = %s\n", formatGitConfigValue(userEmail))
 		}
 	}
 	if pushDefault != "" {
-		_, _ = fmt.Fprintf(&b, "[remote]\n\tpushDefault = %s\n", pushDefault)
+		_, _ = fmt.Fprintf(&b, "[remote]\n\tpushDefault = %s\n", formatGitConfigValue(pushDefault))
 	}
 	remoteNames := make([]string, 0, len(remotes))
 	for rName := range remotes {
@@ -642,11 +763,11 @@ func buildCleanPrivateGitConfig(ctx context.Context, srcConfigPath string) strin
 		}
 		_, _ = fmt.Fprintf(&b, "[remote %q]\n", rName)
 		if ri.url != "" {
-			_, _ = fmt.Fprintf(&b, "\turl = %s\n", ri.url)
+			_, _ = fmt.Fprintf(&b, "\turl = %s\n", formatGitConfigValue(ri.url))
 			_, _ = fmt.Fprintf(&b, "\tfetch = +refs/heads/*:refs/remotes/%s/*\n", rName)
 		}
 		if ri.pushURL != "" {
-			_, _ = fmt.Fprintf(&b, "\tpushurl = %s\n", ri.pushURL)
+			_, _ = fmt.Fprintf(&b, "\tpushurl = %s\n", formatGitConfigValue(ri.pushURL))
 		}
 	}
 	return b.String()

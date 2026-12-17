@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +19,13 @@ type fakeLifecycleRuntime struct {
 	localExporterRuntime
 	mu             sync.Mutex
 	states         map[string]containerState
+	labels         map[string]map[string]string
 	startSpecs     map[string]containerStartSpec
 	lastExecSpec   containerExecSpec
 	startCount     map[string]int
 	removeCount    map[string]int
 	failNextStart  error
+	failNextRemove error
 	availableErr   error
 	publishedPorts map[string][]publishedPort
 }
@@ -32,6 +35,7 @@ func newFakeLifecycleRuntime(t *testing.T) *fakeLifecycleRuntime {
 	return &fakeLifecycleRuntime{
 		localExporterRuntime: localExporterRuntime{t: t},
 		states:               make(map[string]containerState),
+		labels:               make(map[string]map[string]string),
 		startSpecs:           make(map[string]containerStartSpec),
 		startCount:           make(map[string]int),
 		removeCount:          make(map[string]int),
@@ -50,6 +54,7 @@ func (f *fakeLifecycleRuntime) StartContainer(_ context.Context, spec containerS
 		return err
 	}
 	f.states[spec.Name] = containerStateRunning
+	f.labels[spec.Name] = maps.Clone(spec.Labels)
 	f.startSpecs[spec.Name] = spec
 	f.startCount[spec.Name]++
 	return nil
@@ -63,6 +68,16 @@ func (f *fakeLifecycleRuntime) InspectState(_ context.Context, name string) (con
 		return containerStateMissing, nil
 	}
 	return st, nil
+}
+
+func (f *fakeLifecycleRuntime) InspectLabel(_ context.Context, name string, key string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lbls, ok := f.labels[name]
+	if !ok {
+		return "", nil
+	}
+	return lbls[key], nil
 }
 
 func (f *fakeLifecycleRuntime) InspectPorts(_ context.Context, name string) ([]publishedPort, error) {
@@ -84,9 +99,28 @@ func (f *fakeLifecycleRuntime) Exec(_ context.Context, spec containerExecSpec, _
 func (f *fakeLifecycleRuntime) Remove(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failNextRemove != nil {
+		err := f.failNextRemove
+		f.failNextRemove = nil
+		return err
+	}
 	delete(f.states, name)
+	delete(f.labels, name)
 	f.removeCount[name]++
 	return nil
+}
+
+func mustSessionSpec(t *testing.T, stateRoot string, name string) SessionSpec {
+	t.Helper()
+	store, err := openSessionStore(stateRoot)
+	if err != nil {
+		t.Fatalf("openSessionStore(%s): %v", stateRoot, err)
+	}
+	spec, _, err := store.Get(name)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", name, err)
+	}
+	return spec
 }
 
 func runTestApp(t *testing.T, cfgPath string, rt containerRuntime, args ...string) (int, string, string) {
@@ -223,7 +257,7 @@ trust_mise = true
 	if code != ExitSuccess {
 		t.Fatalf("work on demo failed (%d): %s", code, stderr)
 	}
-	spec := rt.startSpecs[containerNameForSession("s-matched")]
+	spec := rt.startSpecs[mustSessionSpec(t, stateRoot, "s-matched").ContainerName]
 	if !slices.Contains(spec.Env, "ALLOW_BOTH=both-secret") {
 		t.Errorf("expected ALLOW_BOTH to pass via intersection, env=%v", spec.Env)
 	}
@@ -242,7 +276,7 @@ trust_mise = true
 	if code != ExitSuccess {
 		t.Fatalf("work on unmatched failed (%d): %s", code, stderr)
 	}
-	unmatchedSpec := rt.startSpecs[containerNameForSession("s-unmatched")]
+	unmatchedSpec := rt.startSpecs[mustSessionSpec(t, stateRoot, "s-unmatched").ContainerName]
 	for _, forbidden := range []string{"ALLOW_BOTH=both-secret", "GLOBAL_ONLY=global-secret", "WS_ONLY=ws-secret"} {
 		if slices.Contains(unmatchedSpec.Env, forbidden) {
 			t.Errorf("unmatched workspace must not receive %s", forbidden)
@@ -256,7 +290,7 @@ trust_mise = true
 		if code != ExitSuccess {
 			t.Fatalf("work on %s failed (%d): %s", prof, code, stderr)
 		}
-		pSpec := rt.startSpecs[containerNameForSession(sess)]
+		pSpec := rt.startSpecs[mustSessionSpec(t, stateRoot, sess).ContainerName]
 		if slices.Contains(pSpec.Env, "ALLOW_BOTH=both-secret") {
 			t.Errorf("%s profile must never pass env_passthrough vars", prof)
 		}
@@ -434,7 +468,7 @@ root = "`+stateRoot+`"
 	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "multi", wsRoot, "--workspace-root", "--repo", "api", "-d"); code != ExitSuccess {
 		t.Fatalf("on multi failed (%d): %s", code, stderr)
 	}
-	multiCName := containerNameForSession("multi")
+	multiCName := mustSessionSpec(t, stateRoot, "multi").ContainerName
 	startsBefore := rt.startCount[multiCName]
 	removesBefore := rt.removeCount[multiCName]
 	if code, _, stderr := runTestApp(t, cfgPath, rt, "attach", "multi", "apps/web", "--json"); code != ExitSuccess {
@@ -497,5 +531,807 @@ root = "`+stateRoot+`"
 	code, activeList, _ := runTestApp(t, cfgPath, rt, "list", "--archived", "--json")
 	if code != ExitSuccess || !strings.Contains(activeList, `"name":"multi"`) || strings.Contains(activeList, `"archived_id"`) {
 		t.Fatalf("expected only active multi session remaining, got: %s", activeList)
+	}
+}
+
+func TestCLIWorkOnPrePublishValidationAndNotFoundExitCodes(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	// 1. Non-existent workspace path returns ExitNotFound (3).
+	missingPath := filepath.Join(tmp, "does-not-exist")
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-missing", missingPath, "-d"); code != ExitNotFound {
+		t.Fatalf("on non-existent path exit = %d, want %d (stderr=%s)", code, ExitNotFound, stderr)
+	}
+
+	// 2. Trailing '.' in session name returns ExitUsage (2).
+	validRepo := filepath.Join(tmp, "valid-repo")
+	initTestRepo(t, validRepo)
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "bad.", validRepo, "-d"); code != ExitUsage {
+		t.Fatalf("on trailing dot session name exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr)
+	}
+
+	// 3. Repo directory named "console" resolves to reserved /dev/console -> rejected
+	// pre-publish with ExitUsage (2), leaving ZERO session or stage directory on disk.
+	consoleRepo := filepath.Join(tmp, "console")
+	initTestRepo(t, consoleRepo)
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-console", consoleRepo, "-d"); code != ExitUsage {
+		t.Fatalf("on /dev/console repo exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr)
+	}
+	if _, err := os.Lstat(filepath.Join(stateRoot, "sessions", "s-console")); !os.IsNotExist(err) {
+		t.Fatalf("reserved /dev/console must not publish a session directory")
+	}
+
+	// 4. Colon in --mount-path and overlap with container.home rejected pre-publish with ExitUsage (2).
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-colon", validRepo, "--mount-path", "/dev/my:repo", "-d"); code != ExitUsage {
+		t.Fatalf("on colon mount-path exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-overlap", validRepo, "--mount-path", "/home/work/proj", "-d"); code != ExitUsage {
+		t.Fatalf("on overlapping mount-path exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr)
+	}
+
+	store, err := openSessionStore(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages, err := store.ListStaleStages()
+	if err != nil || len(stages) != 0 {
+		t.Fatalf("expected zero stale stage dirs after pre-publish rejections, got %v (err=%v)", stages, err)
+	}
+	sessions, err := store.List(true)
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("expected zero sessions published after pre-publish rejections, got %v (err=%v)", sessions, err)
+	}
+}
+
+func TestCLISharedCacheChmod755DoesNotBrickStopOrList(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-cache", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("work on failed (%d): %s", code, stderr)
+	}
+
+	// Simulate container running `chmod 755 /cache` (which maps to <state.root>/cache/shared).
+	cacheParentRoot, err := openRealDirRoot(filepath.Join(stateRoot, "cache"), "cache parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheParentRoot.Chmod("shared", 0o755); err != nil {
+		_ = cacheParentRoot.Close()
+		t.Fatal(err)
+	}
+	_ = cacheParentRoot.Close()
+
+	// Both `work list` and `work stop` must continue working cleanly.
+	if code, out, stderr := runTestApp(t, cfgPath, rt, "list", "--json"); code != ExitSuccess || !strings.Contains(out, `"name":"s-cache"`) {
+		t.Fatalf("work list broken after chmod 755 on shared cache (%d): out=%s stderr=%s", code, out, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "s-cache"); code != ExitSuccess {
+		t.Fatalf("work stop broken after chmod 755 on shared cache (%d): stderr=%s", code, stderr)
+	}
+}
+
+func TestCLIRevokedEnvPassthroughDroppedOnRestartAndFork(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("KEEP_KEY", "keep-val")
+	t.Setenv("REVOKE_KEY", "revoke-val")
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+env_passthrough = ["KEEP_KEY", "REVOKE_KEY"]
+
+[state]
+root = "`+stateRoot+`"
+
+[workspaces.demo]
+path = "`+repo+`"
+env_passthrough = ["KEEP_KEY", "REVOKE_KEY"]
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-env", "demo", "-d"); code != ExitSuccess {
+		t.Fatalf("work on failed (%d): %s", code, stderr)
+	}
+	cname := mustSessionSpec(t, stateRoot, "s-env").ContainerName
+	if !slices.Contains(rt.startSpecs[cname].Env, "REVOKE_KEY=revoke-val") || !slices.Contains(rt.startSpecs[cname].Env, "KEEP_KEY=keep-val") {
+		t.Fatalf("expected both env vars initially, got %v", rt.startSpecs[cname].Env)
+	}
+
+	// Stop session and revoke REVOKE_KEY from config.toml.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "s-env"); code != ExitSuccess {
+		t.Fatalf("stop failed (%d): %s", code, stderr)
+	}
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+env_passthrough = ["KEEP_KEY"]
+
+[state]
+root = "`+stateRoot+`"
+
+[workspaces.demo]
+path = "`+repo+`"
+env_passthrough = ["KEEP_KEY", "REVOKE_KEY"]
+`)
+
+	// Restart via `work resume -d` -> REVOKE_KEY must be dropped immediately.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "resume", "s-env", "-d"); code != ExitSuccess {
+		t.Fatalf("resume failed (%d): %s", code, stderr)
+	}
+	if slices.Contains(rt.startSpecs[cname].Env, "REVOKE_KEY=revoke-val") {
+		t.Fatalf("revoked env var REVOKE_KEY leaked on resume: %v", rt.startSpecs[cname].Env)
+	}
+	if !slices.Contains(rt.startSpecs[cname].Env, "KEEP_KEY=keep-val") {
+		t.Fatalf("allowed env var KEEP_KEY missing on resume: %v", rt.startSpecs[cname].Env)
+	}
+
+	// Stop again and revoke KEEP_KEY at the workspace level -> `work exec` and `work fork` drop it too.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "s-env"); code != ExitSuccess {
+		t.Fatalf("stop 2 failed (%d): %s", code, stderr)
+	}
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+env_passthrough = ["KEEP_KEY"]
+
+[state]
+root = "`+stateRoot+`"
+
+[workspaces.demo]
+path = "`+repo+`"
+env_passthrough = []
+`)
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "exec", "s-env", "--", "true"); code != ExitSuccess {
+		t.Fatalf("exec failed (%d): %s", code, stderr)
+	}
+	if slices.Contains(rt.startSpecs[cname].Env, "KEEP_KEY=keep-val") {
+		t.Fatalf("workspace-revoked KEEP_KEY leaked on exec restart: %v", rt.startSpecs[cname].Env)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "fork", "s-env", "s-env-fork", "--stop"); code != ExitSuccess {
+		t.Fatalf("fork failed (%d): %s", code, stderr)
+	}
+	forkCName := mustSessionSpec(t, stateRoot, "s-env-fork").ContainerName
+	if slices.Contains(rt.startSpecs[forkCName].Env, "KEEP_KEY=keep-val") {
+		t.Fatalf("workspace-revoked KEEP_KEY leaked on fork start: %v", rt.startSpecs[forkCName].Env)
+	}
+}
+
+func TestCLIForkUniqueBranchesSessionIDAndSymlinkGitFailClosed(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "base", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("on base failed (%d): %s", code, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "base"); code != ExitSuccess {
+		t.Fatalf("stop base failed (%d): %s", code, stderr)
+	}
+
+	// Fork two sibling sessions whose names would collide under naive slugification: task-a vs task_a.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "fork", "base", "task-a", "-d"); code != ExitSuccess {
+		t.Fatalf("fork task-a failed (%d): %s", code, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "fork", "base", "task_a", "-d"); code != ExitSuccess {
+		t.Fatalf("fork task_a failed (%d): %s", code, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "fork", "base", "task.lock", "-d"); code != ExitSuccess {
+		t.Fatalf("fork task.lock failed (%d): %s", code, stderr)
+	}
+
+	baseSpec := mustSessionSpec(t, stateRoot, "base")
+	specDash := mustSessionSpec(t, stateRoot, "task-a")
+	specUnder := mustSessionSpec(t, stateRoot, "task_a")
+	specLock := mustSessionSpec(t, stateRoot, "task.lock")
+
+	// Distinct 128-bit SessionIDs and unique ContainerNames.
+	ids := []string{baseSpec.SessionID, specDash.SessionID, specUnder.SessionID, specLock.SessionID}
+	cnames := []string{baseSpec.ContainerName, specDash.ContainerName, specUnder.ContainerName, specLock.ContainerName}
+	for i := range ids {
+		if len(ids[i]) != 32 {
+			t.Fatalf("expected 32-hex SessionID, got %q", ids[i])
+		}
+		for j := i + 1; j < len(ids); j++ {
+			if ids[i] == ids[j] {
+				t.Fatalf("duplicate SessionID between %d and %d: %q", i, j, ids[i])
+			}
+			if cnames[i] == cnames[j] {
+				t.Fatalf("duplicate ContainerName between %d and %d: %q", i, j, cnames[i])
+			}
+		}
+	}
+
+	// Sibling forks must have distinct branches persisted AND checked out in their git repos.
+	if specDash.Repos[0].Branch != "work/task-a" {
+		t.Errorf("task-a branch = %q, want work/task-a", specDash.Repos[0].Branch)
+	}
+	if specUnder.Repos[0].Branch != "work/task_a" {
+		t.Errorf("task_a branch = %q, want work/task_a", specUnder.Repos[0].Branch)
+	}
+	if strings.HasSuffix(strings.ToLower(specLock.Repos[0].Branch), ".lock") {
+		t.Errorf("task.lock branch must not end with .lock: %q", specLock.Repos[0].Branch)
+	}
+
+	for _, tc := range []struct {
+		sess       string
+		wantBranch string
+	}{
+		{"task-a", specDash.Repos[0].Branch},
+		{"task_a", specUnder.Repos[0].Branch},
+		{"task.lock", specLock.Repos[0].Branch},
+	} {
+		wsPath := filepath.Join(stateRoot, "sessions", tc.sess, "workspace")
+		gotBranch, err := runGit(ctx, wsPath, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			t.Fatalf("git rev-parse branch in %s: %v", tc.sess, err)
+		}
+		if strings.TrimSpace(gotBranch) != tc.wantBranch {
+			t.Errorf("fork %s checked out branch = %q, want %q", tc.sess, strings.TrimSpace(gotBranch), tc.wantBranch)
+		}
+	}
+
+	// Replace source session's workspace/.git with a symlink -> checkNoGitIndexLocks fails closed.
+	outsideGit := filepath.Join(tmp, "outside-git")
+	if err := os.MkdirAll(outsideGit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseGit := filepath.Join(stateRoot, "sessions", "base", "workspace", ".git")
+	if err := os.RemoveAll(baseGit); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideGit, baseGit); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runTestApp(t, cfgPath, rt, "fork", "base", "should-fail", "-d"); code != ExitConflict {
+		t.Fatalf("fork with symlinked .git exit = %d, want %d", code, ExitConflict)
+	}
+}
+
+func TestCLIWorkAttachTransactionalRollbackSymlinkEscapeAndCanonicalSource(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	wsRoot := filepath.Join(tmp, "multi-ws")
+	apiRepo := filepath.Join(wsRoot, "api")
+	svc1Repo := filepath.Join(wsRoot, "svc1")
+	webRepo := filepath.Join(wsRoot, "apps", "web")
+	realExtraRepo := filepath.Join(wsRoot, "real", "extra")
+	initTestRepo(t, apiRepo)
+	initTestRepo(t, svc1Repo)
+	initTestRepo(t, webRepo)
+	initTestRepo(t, realExtraRepo)
+	// In-workspace symlink pointing to real/extra to test canonical SourcePath persistence.
+	if err := os.Symlink(realExtraRepo, filepath.Join(wsRoot, "extra-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "multi", wsRoot, "--workspace-root", "--repo", "api", "-d"); code != ExitSuccess {
+		t.Fatalf("on multi failed (%d): %s", code, stderr)
+	}
+	multiSpec := mustSessionSpec(t, stateRoot, "multi")
+	multiDir := filepath.Join(stateRoot, "sessions", "multi")
+
+	// 1. Unavailable runtime must fail cleanly with ExitRuntimeUnavailable (5).
+	rt.availableErr = errors.New("docker daemon down")
+	if code, _, _ := runTestApp(t, cfgPath, rt, "attach", "multi", "svc1"); code != ExitRuntimeUnavailable {
+		t.Fatalf("attach with unavailable runtime exit = %d, want %d", code, ExitRuntimeUnavailable)
+	}
+	rt.availableErr = nil
+
+	// 2. Transactional rollback + symlink escape prevention:
+	// Container plants a symlink at workspace/apps -> outsideEscape.
+	// Attaching "svc1" AND "apps/web" in one call must:
+	// - reject symlink escape on apps/web (zero writes in outsideEscape),
+	// - roll back repo #1 ("svc1") from workspace/ and review/,
+	// - keep session.json unchanged,
+	// - AND restart the previously running container!
+	outsideEscape := filepath.Join(tmp, "outside-escape")
+	if err := os.MkdirAll(outsideEscape, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	appsDir := filepath.Join(multiDir, "workspace", "apps")
+	if err := os.RemoveAll(appsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideEscape, appsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	startsBefore := rt.startCount[multiSpec.ContainerName]
+	if code, _, _ := runTestApp(t, cfgPath, rt, "attach", "multi", "svc1", "apps/web"); code == ExitSuccess {
+		t.Fatalf("expected attach to fail closed on symlinked workspace/apps")
+	}
+	// Verify zero escape into outsideEscape.
+	if _, err := os.Lstat(filepath.Join(outsideEscape, "web")); !os.IsNotExist(err) {
+		t.Fatalf("symlink escape published repo into outsideEscape!")
+	}
+	// Verify repo #1 ("svc1") was rolled back cleanly.
+	if _, err := os.Lstat(filepath.Join(multiDir, "workspace", "svc1")); !os.IsNotExist(err) {
+		t.Fatalf("expected repo #1 (svc1) to be rolled back from workspace/")
+	}
+	svc1ReviewKey := reviewRepoKeyForRel("svc1")
+	if _, err := os.Lstat(filepath.Join(multiDir, "review", svc1ReviewKey+".git")); !os.IsNotExist(err) {
+		t.Fatalf("expected repo #1 (svc1) review repo to be rolled back")
+	}
+	// Verify session.json was NOT modified.
+	afterFailSpec := mustSessionSpec(t, stateRoot, "multi")
+	if len(afterFailSpec.Repos) != 1 || afterFailSpec.Repos[0].RelPath != "api" {
+		t.Fatalf("expected session.json repos unchanged after rollback, got %+v", afterFailSpec.Repos)
+	}
+	// Verify previously running container was restarted!
+	if rt.startCount[multiSpec.ContainerName] != startsBefore+1 {
+		t.Fatalf("expected running container to be restarted on attach rollback (starts=%d, before=%d)", rt.startCount[multiSpec.ContainerName], startsBefore)
+	}
+	if st, _ := rt.InspectState(t.Context(), multiSpec.ContainerName); st != containerStateRunning {
+		t.Fatalf("expected container to be running after attach rollback, got %s", st)
+	}
+
+	// 3. Remove the hostile symlink, attach "extra-link", and verify canonical SourcePath is persisted.
+	if err := os.Remove(filepath.Join(multiDir, "workspace", "apps")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "attach", "multi", "extra-link", "--json"); code != ExitSuccess {
+		t.Fatalf("attach extra-link failed (%d): %s", code, stderr)
+	}
+	wantCanonExtra, err := filepath.EvalSymlinks(realExtraRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedSpec := mustSessionSpec(t, stateRoot, "multi")
+	foundExtra := false
+	for _, r := range updatedSpec.Repos {
+		if r.RelPath == "extra-link" {
+			foundExtra = true
+			if r.SourcePath != wantCanonExtra {
+				t.Errorf("attached repo SourcePath = %q, want canonical %q", r.SourcePath, wantCanonExtra)
+			}
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("expected extra-link in session repos, got %+v", updatedSpec.Repos)
+	}
+}
+
+func TestCLIWorkRmFailClosedOnRemoveError(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-rm", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("on s-rm failed (%d): %s", code, stderr)
+	}
+
+	// Fail closed on rt.Remove error (both archive and --purge).
+	rt.failNextRemove = errors.New("docker rm permission denied")
+	if code, _, _ := runTestApp(t, cfgPath, rt, "rm", "s-rm"); code != ExitRuntimeUnavailable {
+		t.Fatalf("rm on rt.Remove error exit = %d, want %d", code, ExitRuntimeUnavailable)
+	}
+	// Session MUST still be active (not archived!).
+	if _, err := os.Lstat(filepath.Join(stateRoot, "sessions", "s-rm")); err != nil {
+		t.Fatalf("session was removed despite rt.Remove failure: %v", err)
+	}
+
+	rt.failNextRemove = errors.New("docker rm failed")
+	if code, _, _ := runTestApp(t, cfgPath, rt, "rm", "--purge", "s-rm"); code != ExitRuntimeUnavailable {
+		t.Fatalf("rm --purge on rt.Remove error exit = %d, want %d", code, ExitRuntimeUnavailable)
+	}
+	if _, err := os.Lstat(filepath.Join(stateRoot, "sessions", "s-rm")); err != nil {
+		t.Fatalf("session was purged despite rt.Remove failure: %v", err)
+	}
+
+	// Fail closed when runtime is unavailable.
+	rt.availableErr = errors.New("daemon unavailable")
+	if code, _, _ := runTestApp(t, cfgPath, rt, "rm", "s-rm"); code != ExitRuntimeUnavailable {
+		t.Fatalf("rm with unavailable runtime exit = %d, want %d", code, ExitRuntimeUnavailable)
+	}
+	if _, err := os.Lstat(filepath.Join(stateRoot, "sessions", "s-rm")); err != nil {
+		t.Fatalf("session was archived despite unavailable runtime: %v", err)
+	}
+}
+
+func TestCLIWorkResumeLeafSymlinkRecoveryAndParentSymlinkErrorPropagation(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	piDir := filepath.Join(fakeHome, ".pi", "agent")
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "auth.json"), []byte(`{"token":"refreshed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "s-res", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("on s-res failed (%d): %s", code, stderr)
+	}
+
+	sessHome := filepath.Join(stateRoot, "sessions", "s-res", "home")
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(outside, "canary.json")
+	if err := os.WriteFile(canary, []byte("CANARY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant leaf symlink at session/home/.pi/agent/auth.json -> canary.
+	authPath := filepath.Join(sessHome, ".pi", "agent", "auth.json")
+	if err := os.Remove(authPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canary, authPath); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "resume", "s-res", "-d"); code != ExitSuccess {
+		t.Fatalf("work resume must not be bricked by leaf symlink (%d): %s", code, stderr)
+	}
+	if info, err := os.Lstat(authPath); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected leaf symlink replaced by regular file, info=%v err=%v", info, err)
+	}
+	outsideRoot, err := os.OpenRoot(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = outsideRoot.Close() }()
+	if got, err := outsideRoot.ReadFile("canary.json"); err != nil || string(got) != "CANARY" {
+		t.Fatalf("outside canary was modified: %q (err=%v)", string(got), err)
+	}
+
+	// Plant parent dir symlink at session/home/.pi/agent -> outside.
+	// work resume MUST propagate the refresh error (non-zero exit)!
+	if err := os.RemoveAll(filepath.Join(sessHome, ".pi", "agent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(sessHome, ".pi", "agent")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runTestApp(t, cfgPath, rt, "resume", "s-res", "-d"); code == ExitSuccess {
+		t.Fatalf("expected work resume to propagate home-refresh error on parent dir symlink")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("parent dir symlink allowed write into outside dir!")
+	}
+}
+
+func TestCLIMultiRepoEnvGate(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	wsRoot := filepath.Join(tmp, "ws")
+	initTestRepo(t, filepath.Join(wsRoot, "api"))
+	if err := os.MkdirAll(filepath.Join(wsRoot, "config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, ".env"), []byte("ROOT=secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "config", ".env.production"), []byte("PROD=secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "config", "app.yaml"), []byte("ok: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	// Without --copy-env: both .env and nested config/.env.production must be excluded.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "no-env", wsRoot, "--workspace-root", "-d"); code != ExitSuccess {
+		t.Fatalf("on no-env failed (%d): %s", code, stderr)
+	}
+	noEnvWS := filepath.Join(stateRoot, "sessions", "no-env", "workspace")
+	if _, err := os.Lstat(filepath.Join(noEnvWS, ".env")); !os.IsNotExist(err) {
+		t.Errorf("multi-repo .env must be excluded without --copy-env")
+	}
+	if _, err := os.Lstat(filepath.Join(noEnvWS, "config", ".env.production")); !os.IsNotExist(err) {
+		t.Errorf("multi-repo nested config/.env.production must be excluded without --copy-env")
+	}
+	if _, err := os.Stat(filepath.Join(noEnvWS, "config", "app.yaml")); err != nil {
+		t.Errorf("expected non-env scratch file config/app.yaml to be copied: %v", err)
+	}
+
+	// With --copy-env: both .env and nested config/.env.production must be included.
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "with-env", wsRoot, "--workspace-root", "--copy-env", "-d"); code != ExitSuccess {
+		t.Fatalf("on with-env failed (%d): %s", code, stderr)
+	}
+	withEnvWS := filepath.Join(stateRoot, "sessions", "with-env", "workspace")
+	if _, err := os.Stat(filepath.Join(withEnvWS, ".env")); err != nil {
+		t.Errorf("expected .env to be copied with --copy-env: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(withEnvWS, "config", ".env.production")); err != nil {
+		t.Errorf("expected config/.env.production to be copied with --copy-env: %v", err)
+	}
+}
+
+func TestCLIContainerOwnershipLabelsAndForeignContainerFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "owned", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("on owned failed (%d): %s", code, stderr)
+	}
+	spec := mustSessionSpec(t, stateRoot, "owned")
+	startSpec, ok := rt.startSpecs[spec.ContainerName]
+	if !ok {
+		t.Fatalf("missing startSpec for %s", spec.ContainerName)
+	}
+	if startSpec.Labels[labelWorkSessionID] != spec.SessionID {
+		t.Fatalf("label %s = %q, want %q", labelWorkSessionID, startSpec.Labels[labelWorkSessionID], spec.SessionID)
+	}
+	if startSpec.Labels[labelWorkSessionName] != "owned" {
+		t.Fatalf("label %s = %q, want owned", labelWorkSessionName, startSpec.Labels[labelWorkSessionName])
+	}
+	if startSpec.Labels[labelWorkStateRoot] != hashStateRoot(stateRoot) {
+		t.Fatalf("label %s = %q, want %q", labelWorkStateRoot, startSpec.Labels[labelWorkStateRoot], hashStateRoot(stateRoot))
+	}
+
+	// Simulate a foreign container squatting on the same ContainerName with a different session ID.
+	rt.mu.Lock()
+	rt.labels[spec.ContainerName] = map[string]string{labelWorkSessionID: "foreign-session-id"}
+	rt.mu.Unlock()
+
+	for _, argv := range [][]string{
+		{"exec", "owned", "--", "true"},
+		{"resume", "owned", "-d"},
+		{"stop", "owned"},
+		{"rm", "owned"},
+		{"rm", "--purge", "owned"},
+		{"fork", "owned", "owned-fork", "--stop", "-d"},
+	} {
+		code, _, stderr := runTestApp(t, cfgPath, rt, argv...)
+		if code != ExitConflict {
+			t.Errorf("work %v on foreign container exit = %d, want %d (stderr=%s)", argv, code, ExitConflict, stderr)
+		}
+	}
+	// Foreign container must NEVER have been removed and session must still exist.
+	if rt.removeCount[spec.ContainerName] != 0 {
+		t.Fatalf("foreign container was removed %d times, want 0", rt.removeCount[spec.ContainerName])
+	}
+	if _, err := os.Lstat(filepath.Join(stateRoot, "sessions", "owned")); err != nil {
+		t.Fatalf("session was modified despite ownership conflict: %v", err)
+	}
+
+	// Status should report unknown (not running) when a foreign container holds the name.
+	code, stOut, stErr := runTestApp(t, cfgPath, rt, "status", "owned", "--json")
+	if code != ExitSuccess {
+		t.Fatalf("status owned failed (%d): %s", code, stErr)
+	}
+	var st sessionStatusOutput
+	if err := json.Unmarshal([]byte(stOut), &st); err != nil {
+		t.Fatalf("unmarshal status JSON: %v", err)
+	}
+	if st.Status != "unknown" {
+		t.Errorf("status with foreign container = %q, want unknown", st.Status)
+	}
+
+	// Stopped foreign container must also fail closed on ensureSessionRunning (never removed!).
+	rt.mu.Lock()
+	rt.states[spec.ContainerName] = containerStateStopped
+	rt.mu.Unlock()
+	if code, _, _ := runTestApp(t, cfgPath, rt, "exec", "owned", "--", "true"); code != ExitConflict {
+		t.Fatalf("exec on stopped foreign container exit = %d, want %d", code, ExitConflict)
+	}
+	if rt.removeCount[spec.ContainerName] != 0 {
+		t.Fatalf("stopped foreign container was removed %d times, want 0", rt.removeCount[spec.ContainerName])
+	}
+
+	// Legacy session (empty SessionID) remains operable without labels.
+	store, err := openSessionStore(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySpec := spec
+	legacySpec.SessionID = ""
+	if err := store.Save(legacySpec); err != nil {
+		t.Fatal(err)
+	}
+	rt.mu.Lock()
+	rt.states[spec.ContainerName] = containerStateRunning
+	rt.labels[spec.ContainerName] = nil
+	rt.mu.Unlock()
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "stop", "owned"); code != ExitSuccess {
+		t.Fatalf("stop legacy pre-label session failed (%d): %s", code, stderr)
+	}
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "rm", "--purge", "owned"); code != ExitSuccess {
+		t.Fatalf("rm --purge legacy pre-label session failed (%d): %s", code, stderr)
+	}
+}
+
+func TestCLIStatusDiffFetchAcquireStoreSessionLock(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	repo := filepath.Join(tmp, "repo")
+	initTestRepo(t, repo)
+	stateRoot := filepath.Join(tmp, "state")
+	cfgPath := filepath.Join(tmp, "cfg", "config.toml")
+	writeTestWorkConfig(t, cfgPath, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+`)
+	rt := newFakeLifecycleRuntime(t)
+	if code, _, stderr := runTestApp(t, cfgPath, rt, "on", "lockcheck", repo, "-d"); code != ExitSuccess {
+		t.Fatalf("on lockcheck failed (%d): %s", code, stderr)
+	}
+
+	lockPath := filepath.Join(stateRoot, "locks", "lockcheck.lock")
+	for _, cmdArgs := range [][]string{
+		{"status", "lockcheck", "--json"},
+		{"diff", "lockcheck", "--json"},
+		{"fetch", "lockcheck", "--json"},
+	} {
+		_ = os.Remove(lockPath)
+		code, _, stderr := runTestApp(t, cfgPath, rt, cmdArgs...)
+		if code != ExitSuccess {
+			t.Fatalf("work %v failed (%d): %s", cmdArgs, code, stderr)
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Errorf("work %v did not acquire store session lock %s: %v", cmdArgs, lockPath, err)
+		}
 	}
 }

@@ -24,7 +24,7 @@ func (a *App) newFetchCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "fetch SESSION",
 		Short:   "Fetch commits from a session into host repository branches",
-		Long:    "Fetch commits from a session's isolated repositories into host repository branches by streaming a Git bundle out of an airgapped read-only container and verifying objects with fetch.fsckObjects=true on the host.",
+		Long:    "Fetch commits from a session's isolated repositories into host repository branches by streaming a Git bundle out of an airgapped read-only container, verifying objects with fsckObjects=true, and applying pure Git plumbing on the host.",
 		Example: "  work fetch fix-auth\n  work fetch fix-auth --repo api --branch review/fix-auth\n  work fetch fix-auth --json",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -34,12 +34,18 @@ func (a *App) newFetchCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, sessionDir, err := store.Get(sessionName)
 			if err != nil {
 				return err
 			}
 
-			selected, err := selectReposByFilter(session.Repos, repoFilter)
+			selected, err := selectReposByFilter(session.Repos, repoFilter, cmd.Flags().Changed("repo"))
 			if err != nil {
 				return err
 			}
@@ -56,17 +62,20 @@ func (a *App) newFetchCommand() *cobra.Command {
 				image = cfg.Container.BaseImage
 			}
 
-			results := make([]fetchRepoResult, 0, len(selected))
-			for _, repo := range selected {
-				res, fetchErr := fetchRepoViaExporter(cmd.Context(), rt, image, sessionDir, repo, targetBranch, force)
-				if fetchErr != nil {
-					return fetchErr
-				}
-				results = append(results, res)
+			results, err := fetchReposViaExporter(cmd.Context(), rt, image, sessionDir, selected, targetBranch, force)
+			if err != nil {
+				return err
 			}
 			sort.Slice(results, func(i, j int) bool {
 				return results[i].Name < results[j].Name
 			})
+
+			for _, r := range results {
+				if r.WorktreeDiffers {
+					_, _ = fmt.Fprintf(a.errOut, "Warning: %s has uncommitted worktree changes not included in fetched commit %s (run `work diff %s` to inspect)\n",
+						sanitizeTerminalText(r.Name), r.Commit, sanitizeTerminalText(session.Name))
+				}
+			}
 
 			out := fetchSessionOutput{
 				SessionName: session.Name,
@@ -83,7 +92,8 @@ func (a *App) newFetchCommand() *cobra.Command {
 				return nil
 			}
 			for _, r := range results {
-				_, _ = fmt.Fprintf(a.out, "Fetched %s: %s -> %s (%s)\n", r.Name, r.SourceBranch, r.TargetBranch, shortCommitSHA(r.Commit))
+				_, _ = fmt.Fprintf(a.out, "Fetched %s: %s -> %s (%s)\n",
+					sanitizeTerminalText(r.Name), sanitizeTerminalText(r.SourceBranch), sanitizeTerminalText(r.TargetBranch), r.Commit)
 			}
 			return nil
 		},

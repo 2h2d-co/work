@@ -3,6 +3,8 @@ package work
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -252,4 +254,340 @@ forward_agent = true
 	if code, _, _ := runTestApp(t, cfgPath, newFakeLifecycleRuntime(t), "image", "build"); code != ExitUsage {
 		t.Errorf("image build with broken TOML config exit = %d, want %d", code, ExitUsage)
 	}
+}
+
+func TestExtractHostAndConfigFlagEdgeCases(t *testing.T) {
+	tmp := t.TempDir()
+	customCfg := filepath.Join(tmp, "cfg", "custom.toml")
+	stateRoot := filepath.Join(tmp, "state")
+	writeTestWorkConfig(t, customCfg, `
+[container]
+runtime = "docker"
+base_image = "work-base:debian13-mise"
+shell = "/bin/bash"
+
+[state]
+root = "`+stateRoot+`"
+
+[hosts.custombox]
+target = "alice@remote-box"
+forward_agent = true
+`)
+
+	// Empty --host values must fail closed with ExitUsage (2), NEVER silently run locally.
+	for _, argv := range [][]string{
+		{"--host", "", "list"},
+		{"--host=", "list"},
+		{"--host", "   ", "list"},
+		{"--host"},
+		{"--config", "", "--host", "custombox", "list"},
+		{"--config=", "--host", "custombox", "list"},
+		{"--config"},
+	} {
+		var stdout, stderr bytes.Buffer
+		ranRemote := false
+		app := &App{
+			version: "0.6.0-test",
+			stdin:   strings.NewReader(""),
+			out:     &stdout,
+			errOut:  &stderr,
+			remoteRunner: func(_ context.Context, _ string, _ bool, _ []string, _ io.Reader, _ io.Writer, _ io.Writer) error {
+				ranRemote = true
+				return nil
+			},
+		}
+		code := app.execute(argv)
+		if code != ExitUsage {
+			t.Errorf("execute(%v) exit = %d, want %d (stdout=%q stderr=%q)", argv, code, ExitUsage, stdout.String(), stderr.String())
+		}
+		if ranRemote {
+			t.Errorf("execute(%v) unexpectedly invoked remoteRunner", argv)
+		}
+	}
+
+	// Empty --host with --json emits a valid JSON error envelope.
+	{
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "", "list", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitUsage {
+			t.Fatalf("--host '' --json exit = %d, want %d", code, ExitUsage)
+		}
+		var env ErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+			t.Fatalf("expected valid JSON error envelope on stderr, got %q: %v", stderr.String(), err)
+		}
+		if env.Error.ExitCode != ExitUsage {
+			t.Fatalf("envelope exit_code = %d, want %d", env.Error.ExitCode, ExitUsage)
+		}
+	}
+
+	// --config <path> --host <alias> resolves alias from custom config and strips --config from remote argv.
+	for _, rawArgs := range [][]string{
+		{"--config", customCfg, "--host", "custombox", "list", "--json"},
+		{"--config=" + customCfg, "--host=custombox", "list", "--json"},
+	} {
+		var capturedHost string
+		var capturedArgs []string
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			version: "0.6.0-test",
+			stdin:   strings.NewReader(""),
+			out:     &stdout,
+			errOut:  &stderr,
+			remoteRunner: func(_ context.Context, host string, _ bool, args []string, _ io.Reader, _ io.Writer, _ io.Writer) error {
+				capturedHost = host
+				capturedArgs = slices.Clone(args)
+				return nil
+			},
+		}
+		if code := app.execute(rawArgs); code != ExitSuccess {
+			t.Fatalf("execute(%v) exit = %d, stderr=%s", rawArgs, code, stderr.String())
+		}
+		if capturedHost != "alice@remote-box" {
+			t.Errorf("execute(%v) capturedHost = %q, want alice@remote-box", rawArgs, capturedHost)
+		}
+		if !slices.Equal(capturedArgs, []string{"list", "--json"}) {
+			t.Errorf("execute(%v) capturedArgs = %#v, want [list --json]", rawArgs, capturedArgs)
+		}
+	}
+
+	// Explicit missing --config with --host must fail closed with ExitUsage (2).
+	{
+		missingCfg := filepath.Join(tmp, "does-not-exist.toml")
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--config", missingCfg, "--host", "custombox", "list", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitUsage {
+			t.Fatalf("missing explicit --config with --host exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
+		}
+		var env ErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+			t.Fatalf("expected valid JSON error envelope, got %q: %v", stderr.String(), err)
+		}
+		if env.Error.Code != ErrCodeConfigError {
+			t.Errorf("envelope code = %q, want %q", env.Error.Code, ErrCodeConfigError)
+		}
+	}
+
+	// Do not consume --host or --config when passed as the value of another flag or after `--`.
+	{
+		host, hasHost, cfgP, hasCfg, rest, err := extractHostFlag([]string{"exec", "s1", "-e", "--host", "--", "--config", "foo"})
+		if err != nil {
+			t.Fatalf("extractHostFlag unexpected error: %v", err)
+		}
+		if hasHost || hasCfg || host != "" || cfgP != "" {
+			t.Fatalf("unexpected extraction: host=%q hasHost=%v cfg=%q hasCfg=%v", host, hasHost, cfgP, hasCfg)
+		}
+		wantRest := []string{"exec", "s1", "-e", "--host", "--", "--config", "foo"}
+		if !slices.Equal(rest, wantRest) {
+			t.Fatalf("rest = %#v, want %#v", rest, wantRest)
+		}
+	}
+	{
+		host, hasHost, _, _, rest, err := extractHostFlag([]string{"fetch", "s1", "-f", "--host", "remote-box"})
+		if err != nil {
+			t.Fatalf("extractHostFlag fetch -f unexpected error: %v", err)
+		}
+		if !hasHost || host != "remote-box" {
+			t.Fatalf("expected fetch -f not to swallow --host, got host=%q hasHost=%v", host, hasHost)
+		}
+		if !slices.Equal(rest, []string{"fetch", "s1", "-f"}) {
+			t.Fatalf("rest = %#v, want [fetch s1 -f]", rest)
+		}
+	}
+}
+
+func TestArgv64NonUTF8RoundTripAndV1Compat(t *testing.T) {
+	// Arbitrary non-UTF-8 byte sequences must round-trip bit-for-bit without U+FFFD corruption.
+	nonUTF8 := string([]byte{0xff, 0xfe, 0x80, 0x01, 'o', 'k', 0xc0, 0xaf})
+	original := []string{"exec", "sess-1", "--", "printf", nonUTF8, ""}
+	encoded, err := encodeArgv64(original)
+	if err != nil {
+		t.Fatalf("encodeArgv64: %v", err)
+	}
+	decoded, err := decodeArgv64IfPresent([]string{"--argv64", encoded})
+	if err != nil {
+		t.Fatalf("decodeArgv64IfPresent: %v", err)
+	}
+	if !slices.Equal(decoded, original) {
+		t.Fatalf("non-UTF-8 round-trip mismatch:\ngot:  %x\nwant: %x", decoded, original)
+	}
+	if !bytes.Equal([]byte(decoded[4]), []byte(nonUTF8)) {
+		t.Fatalf("raw bytes corrupted: got %x, want %x", []byte(decoded[4]), []byte(nonUTF8))
+	}
+
+	// Backward compatibility with v1 JSON []string payloads.
+	v1Raw, err := json.Marshal([]string{"list", "--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Encoded := base64.StdEncoding.EncodeToString(v1Raw)
+	v1Decoded, err := decodeArgv64IfPresent([]string{"--argv64", v1Encoded})
+	if err != nil {
+		t.Fatalf("v1 decode failed: %v", err)
+	}
+	if !slices.Equal(v1Decoded, []string{"list", "--json"}) {
+		t.Fatalf("v1 decoded = %#v, want [list --json]", v1Decoded)
+	}
+
+	// Invalid v2 payloads must fail closed with ExitUsage.
+	for _, rawPayload := range []string{
+		`{"v":99,"b":[]}`,
+		`{"v":2}`,
+		`{"v":2,"b":["!!!not-b64!!!"]}`,
+		`{"v":2,"b":[],"extra":1}`,
+		`{"v":2,"b":[]} trailing`,
+	} {
+		b64 := base64.StdEncoding.EncodeToString([]byte(rawPayload))
+		if _, decErr := decodeArgv64IfPresent([]string{"--argv64", b64}); decErr == nil || ExitCodeForError(decErr) != ExitUsage {
+			t.Errorf("expected ExitUsage for malformed payload %s, got %v", rawPayload, decErr)
+		}
+	}
+}
+
+func TestRemoteSSHTransportErrorsAndTTYAllocation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+	t.Setenv("WORK_CONFIG", filepath.Join(tmp, "cfg", "missing-config.toml"))
+
+	// 1. Missing `ssh` on PATH -> exit 5 (ExitRuntimeUnavailable), code transport_error, valid JSON envelope with --json.
+	emptyBin := filepath.Join(tmp, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("missing-ssh-json", func(t *testing.T) {
+		t.Setenv("PATH", emptyBin)
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "remote-box", "list", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitRuntimeUnavailable {
+			t.Fatalf("missing ssh exit = %d, want %d (stderr=%q)", code, ExitRuntimeUnavailable, stderr.String())
+		}
+		var env ErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+			t.Fatalf("expected valid JSON error envelope on stderr, got %q: %v", stderr.String(), err)
+		}
+		if env.Error.Code != ErrCodeTransportError || env.Error.ExitCode != ExitRuntimeUnavailable {
+			t.Fatalf("unexpected envelope: %+v", env)
+		}
+	})
+	t.Run("missing-ssh-plain", func(t *testing.T) {
+		t.Setenv("PATH", emptyBin)
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "remote-box", "list"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitRuntimeUnavailable {
+			t.Fatalf("missing ssh plain exit = %d, want %d", code, ExitRuntimeUnavailable)
+		}
+		if !strings.Contains(stderr.String(), "ssh not found on PATH") {
+			t.Fatalf("expected error message on stderr, got %q", stderr.String())
+		}
+	})
+
+	// 2. Stub `ssh` exiting 255 -> exit 5, code transport_error, single valid JSON envelope when --json is set.
+	t.Run("ssh-exit-255-json", func(t *testing.T) {
+		fakeBin := filepath.Join(tmp, "bin-255")
+		if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\necho 'ssh: connect to host remote-box port 22: Connection refused' >&2\nexit 255\n"
+		writeTestExecutable(t, fakeBin, "ssh", script)
+		t.Setenv("PATH", fakeBin)
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "remote-box", "list", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitRuntimeUnavailable {
+			t.Fatalf("ssh exit 255 -> exit = %d, want %d (stderr=%q)", code, ExitRuntimeUnavailable, stderr.String())
+		}
+		var env ErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+			t.Fatalf("expected single valid JSON envelope on stderr, got %q: %v", stderr.String(), err)
+		}
+		if env.Error.Code != ErrCodeTransportError || env.Error.ExitCode != ExitRuntimeUnavailable {
+			t.Fatalf("unexpected envelope: %+v", env)
+		}
+		if !strings.Contains(env.Error.Message, "Connection refused") {
+			t.Errorf("expected stderr detail in JSON message, got %q", env.Error.Message)
+		}
+	})
+
+	// 3. Stub `ssh` propagating remote `work` non-255 exit (e.g. exit 3) keeps remote JSON envelope intact.
+	t.Run("ssh-remote-exit-3-json", func(t *testing.T) {
+		fakeBin := filepath.Join(tmp, "bin-3")
+		if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\nprintf '%s\\n' '{\"error\":{\"code\":\"not_found\",\"exit_code\":3,\"message\":\"missing\"}}' >&2\nexit 3\n"
+		writeTestExecutable(t, fakeBin, "ssh", script)
+		t.Setenv("PATH", fakeBin)
+		var stdout, stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "remote-box", "status", "missing", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitNotFound {
+			t.Fatalf("ssh remote exit 3 -> exit = %d, want %d (stderr=%q)", code, ExitNotFound, stderr.String())
+		}
+		var env ErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+			t.Fatalf("expected single valid remote JSON envelope on stderr, got %q: %v", stderr.String(), err)
+		}
+		if env.Error.Code != ErrCodeNotFound || env.Error.ExitCode != ExitNotFound {
+			t.Fatalf("unexpected envelope: %+v", env)
+		}
+	})
+
+	// 4. Redirected stdout MUST NOT pass `-t` to ssh even when stdin is a file/terminal.
+	t.Run("ssh-no-tty-when-stdout-redirected", func(t *testing.T) {
+		fakeBin := filepath.Join(tmp, "bin-args")
+		if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		argsLog := filepath.Join(tmp, "ssh-args.txt")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsLog + "'\nexit 0\n"
+		writeTestExecutable(t, fakeBin, "ssh", script)
+		t.Setenv("PATH", fakeBin)
+
+		// Redirected stdout (pipe/file/buffer) must never allocate -t.
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pr.Close() }()
+		defer func() { _ = pw.Close() }()
+
+		var stderr bytes.Buffer
+		code := Execute("0.6.0-test", []string{"--host", "remote-box", "path", "s1"}, strings.NewReader(""), pw, &stderr)
+		if code != ExitSuccess {
+			t.Fatalf("ssh stub exit = %d, stderr=%s", code, stderr.String())
+		}
+		loggedBytes := readTestFileInDir(t, tmp, "ssh-args.txt")
+		loggedArgs := splitLines(strings.TrimSpace(string(loggedBytes)))
+		if slices.Contains(loggedArgs, "-t") {
+			t.Fatalf("ssh must not receive -t when stdout is redirected, got args: %v", loggedArgs)
+		}
+
+		// Also verify shouldAllocateRemoteTTY directly with a real PTY master/slave when available.
+		if ptmx, openErr := os.OpenFile("/dev/ptmx", os.O_RDWR, 0); openErr == nil {
+			defer func() { _ = ptmx.Close() }()
+			if shouldAllocateRemoteTTY(ptmx, pw, []string{"path", "s1"}) {
+				t.Errorf("shouldAllocateRemoteTTY(pty, pipe) = true, want false")
+			}
+		}
+	})
+
+	// 5. Cancelled context propagates cleanly into executeContext (matching signal.NotifyContext).
+	t.Run("cancelled-context-propagates", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var stdout, stderr bytes.Buffer
+		var gotCtxErr error
+		app := &App{
+			version: "0.6.0-test",
+			stdin:   strings.NewReader(""),
+			out:     &stdout,
+			errOut:  &stderr,
+			remoteRunner: func(runCtx context.Context, _ string, _ bool, _ []string, _ io.Reader, _ io.Writer, _ io.Writer) error {
+				gotCtxErr = runCtx.Err()
+				return runCtx.Err()
+			},
+		}
+		code := app.executeContext(ctx, []string{"--host", "remote-box", "list"})
+		if code == ExitSuccess || gotCtxErr == nil {
+			t.Fatalf("expected cancelled context failure, got code=%d gotCtxErr=%v", code, gotCtxErr)
+		}
+	})
 }

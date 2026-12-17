@@ -15,21 +15,26 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	containerSSHRelayDir             = "/run/work-ssh"
-	maxSSHRelaySocketPathLen         = 100
-	sampleSSHRelaySocketName         = "agent-12345678.sock"
+	sampleSSHRelaySocketName         = "s-12345678"
 	linuxUnsignedGitConfigParameters = "'commit.gpgsign=false' 'tag.gpgsign=false'"
 
 	defaultImageUID = 1000
 	defaultImageGID = 1000
 )
 
+func maxSSHRelaySocketPathLen() int {
+	return len(unix.RawSockaddrUnix{}.Path) - 1
+}
+
 func sessionSSHRelayShortID(sessionName string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionName)))
-	return hex.EncodeToString(sum[:6])
+	return hex.EncodeToString(sum[:4])
 }
 
 func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
@@ -88,31 +93,44 @@ func openPrivateSSHRelayRoot(runDir string, label string) (*os.Root, error) {
 	return runRoot, nil
 }
 
-func sessionSSHRelayDir(stateRoot string, session SessionSpec) string {
-	return sessionSSHRelayDirWithTemp(stateRoot, session, string(filepath.Separator)+"tmp", os.Getuid())
-}
-
-func sessionSSHRelayDirWithTemp(stateRoot string, session SessionSpec, tempDir string, uid int) string {
+// sessionSSHRelayDir returns the per-session SSH relay directory strictly
+// inside <state.root>/r/<8hex>. It never falls back outside state.root; if the
+// resulting Unix domain socket path would exceed the OS sun_path limit, it
+// fails closed with an actionable error.
+func sessionSSHRelayDir(stateRoot string, session SessionSpec) (string, error) {
+	trimmedRoot := strings.TrimSpace(stateRoot)
+	if trimmedRoot == "" {
+		return "", newCLIError(ExitUsage, ErrCodeConfigError, "state.root is required for SSH agent relay", nil)
+	}
+	if err := validateHostMountPath("state.root", trimmedRoot); err != nil {
+		return "", wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	cleanRoot := filepath.Clean(trimmedRoot)
 	shortID := sessionSSHRelayShortID(session.Name)
-	if strings.TrimSpace(stateRoot) != "" {
-		dir := filepath.Join(stateRoot, "run", shortID)
-		if len(filepath.Join(dir, sampleSSHRelaySocketName)) < maxSSHRelaySocketPathLen {
-			return dir
-		}
+	dir := filepath.Join(cleanRoot, "r", shortID)
+	samplePath := filepath.Join(dir, sampleSSHRelaySocketName)
+	maxLen := maxSSHRelaySocketPathLen()
+	if len(samplePath) > maxLen {
+		return "", newCLIError(
+			ExitUsage,
+			ErrCodeConfigError,
+			fmt.Sprintf(
+				"ssh relay socket path under state.root %q exceeds the %d-byte Unix domain socket limit (%d bytes); configure a shorter state.root in config.toml",
+				cleanRoot, maxLen, len(samplePath),
+			),
+			nil,
+		)
 	}
-	uidDir := fmt.Sprintf("work-ssh-%d", uid)
-	fallback := filepath.Join(tempDir, uidDir, shortID)
-	if len(filepath.Join(fallback, sampleSSHRelaySocketName)) < maxSSHRelaySocketPathLen {
-		return fallback
-	}
-	return filepath.Join(string(filepath.Separator)+"tmp", uidDir, shortID)
+	return dir, nil
 }
 
 func cleanupSessionSSHRelayDir(stateRoot string, session SessionSpec) {
 	if strings.TrimSpace(session.Name) == "" {
 		return
 	}
-	_ = os.RemoveAll(sessionSSHRelayDir(stateRoot, session))
+	if runDir, err := sessionSSHRelayDir(stateRoot, session); err == nil {
+		_ = os.RemoveAll(runDir)
+	}
 }
 
 func isLinuxDockerSSHRelay(goos string, rtName string, sshEnabled bool) bool {
@@ -123,7 +141,18 @@ func prepareLinuxSSHRelayDir(goos string, rtName string, sshEnabled bool, stateR
 	if !isLinuxDockerSSHRelay(goos, rtName, sshEnabled) || strings.TrimSpace(session.Name) == "" {
 		return "", nil
 	}
-	runDir := sessionSSHRelayDir(stateRoot, session)
+	runDir, err := sessionSSHRelayDir(stateRoot, session)
+	if err != nil {
+		return "", err
+	}
+	if err := validateHostMountPath("ssh relay directory", runDir); err != nil {
+		return "", wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+	}
+	if err := validateWritableMountRule([]mountSpec{
+		{Source: runDir, Target: containerSSHRelayDir, ReadOnly: false},
+	}, stateRoot); err != nil {
+		return "", err
+	}
 	runRoot, err := openPrivateSSHRelayRoot(runDir, "session ssh relay directory")
 	if err != nil {
 		return "", err
@@ -230,7 +259,6 @@ func renderLinuxGroup(gid int) string {
 }
 
 type sshAgentRelay struct {
-	sockPath          string
 	sockName          string
 	containerSockPath string
 	runRoot           *os.Root
@@ -245,7 +273,7 @@ func newSSHRelaySocketName() (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate ssh relay socket name: %w", err)
 	}
-	return "agent-" + hex.EncodeToString(b[:]) + ".sock", nil
+	return "s-" + hex.EncodeToString(b[:]), nil
 }
 
 func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRelay, error) {
@@ -254,8 +282,14 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 	if runDir == "" {
 		return nil, errors.New("ssh relay run directory is required")
 	}
+	if err := validateHostMountPath("ssh relay directory", runDir); err != nil {
+		return nil, err
+	}
 	if upstream == "" {
 		return nil, errors.New("host SSH_AUTH_SOCK path is required")
+	}
+	if err := validateHostMountPath("SSH_AUTH_SOCK", upstream); err != nil {
+		return nil, err
 	}
 	cleanUpstream := filepath.Clean(upstream)
 	if !filepath.IsAbs(cleanUpstream) {
@@ -272,6 +306,18 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 		return nil, err
 	}
 	sockPath := filepath.Join(runDir, sockName)
+	if maxLen := maxSSHRelaySocketPathLen(); len(sockPath) > maxLen {
+		_ = runRoot.Close()
+		return nil, newCLIError(
+			ExitUsage,
+			ErrCodeConfigError,
+			fmt.Sprintf(
+				"ssh relay socket path %q exceeds the %d-byte Unix domain socket limit (%d bytes); configure a shorter state.root in config.toml",
+				sockPath, maxLen, len(sockPath),
+			),
+			nil,
+		)
+	}
 	containerSockPath := path.Join(containerSSHRelayDir, sockName)
 
 	ln, err := net.Listen("unix", sockPath)
@@ -301,7 +347,6 @@ func startSSHAgentRelay(sessionRunDir string, hostAuthSock string) (*sshAgentRel
 	}
 
 	relay := &sshAgentRelay{
-		sockPath:          sockPath,
 		sockName:          sockName,
 		containerSockPath: containerSockPath,
 		runRoot:           runRoot,
@@ -395,8 +440,6 @@ func (r *sshAgentRelay) Stop() error {
 			if err := r.runRoot.Close(); err != nil {
 				stopErr = errors.Join(stopErr, err)
 			}
-		} else if err := os.Remove(r.sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			stopErr = errors.Join(stopErr, err)
 		}
 	})
 	return stopErr
@@ -476,7 +519,11 @@ func (a *App) maybeStartSSHAgentRelay(cfg *Config, rt containerRuntime, session 
 	if err != nil {
 		return "", func() {}
 	}
-	runDir := sessionSSHRelayDir(stateRoot, session)
+	runDir, err := sessionSSHRelayDir(stateRoot, session)
+	if err != nil {
+		a.verbosef("ssh agent relay unavailable for %s: %v", session.Name, err)
+		return "", func() {}
+	}
 	relay, err := startSSHAgentRelay(runDir, hostAuthSock)
 	if err != nil {
 		a.verbosef("ssh agent relay unavailable for %s: %v", session.Name, err)

@@ -294,11 +294,26 @@ func setupProcessOutput(w io.Writer) (*os.File, *os.File, func() error, func() e
 	return pw, pr, pw.Close, pr.Close, nil
 }
 
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	_, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	return err == nil
+}
+
 func isTerminalReader(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
 		return false
 	}
-	_, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
-	return err == nil
+	return isTerminalFile(f)
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return isTerminalFile(f)
 }

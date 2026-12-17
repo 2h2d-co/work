@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -123,7 +124,6 @@ type HostConfig struct {
 // WorkspaceConfig defines a host-owned workspace configuration under [workspaces.<alias>].
 type WorkspaceConfig struct {
 	Path           string   `toml:"path"`
-	Host           string   `toml:"host,omitempty"`
 	Image          string   `toml:"image,omitempty"`
 	Ports          []any    `toml:"ports,omitempty"`
 	Repos          []string `toml:"repos,omitempty"`
@@ -233,7 +233,18 @@ func resolveConfigPath(cfgPath string) (string, error) {
 		}
 		cfgPath = defaultPath
 	}
-	return expandPath(cfgPath)
+	expanded, err := expandPath(cfgPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(expanded) {
+		absPath, absErr := filepath.Abs(expanded)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve config path %q: %w", expanded, absErr)
+		}
+		return absPath, nil
+	}
+	return expanded, nil
 }
 
 func emptyConfig(cfgPath string) *Config {
@@ -290,14 +301,26 @@ func (c *Config) validate() error {
 	if strings.TrimSpace(c.State.Root) == "" {
 		return errors.New("state.root is required")
 	}
+	if err := validateHostMountPath("state.root", c.State.Root); err != nil {
+		return err
+	}
 	stateRoot, err := expandPath(c.State.Root)
 	if err != nil {
 		return fmt.Errorf("state.root: %w", err)
 	}
+	if err := validateHostMountPath("state.root", stateRoot); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.State.CacheRoot) != "" {
+		if err := validateHostMountPath("state.cache_root", c.State.CacheRoot); err != nil {
+			return err
+		}
 		cacheRoot, err := expandPath(c.State.CacheRoot)
 		if err != nil {
 			return fmt.Errorf("state.cache_root: %w", err)
+		}
+		if err := validateHostMountPath("state.cache_root", cacheRoot); err != nil {
+			return err
 		}
 		if !isPathWithin(cacheRoot, stateRoot) {
 			return fmt.Errorf("state.cache_root %q must reside within state.root %q", c.State.CacheRoot, c.State.Root)
@@ -418,15 +441,36 @@ func (c *Config) ResolveWorkspaceByPath(targetPath string) (string, WorkspaceCon
 
 // StateRootPath returns the expanded state root path.
 func (c *Config) StateRootPath() (string, error) {
-	return expandPath(c.State.Root)
+	if err := validateHostMountPath("state.root", c.State.Root); err != nil {
+		return "", err
+	}
+	p, err := expandPath(c.State.Root)
+	if err != nil {
+		return "", err
+	}
+	if err := validateHostMountPath("state.root", p); err != nil {
+		return "", err
+	}
+	return p, nil
 }
 
 // CacheRootPath returns the expanded optional cache root path, or "" if unset.
 func (c *Config) CacheRootPath() (string, error) {
-	if strings.TrimSpace(c.State.CacheRoot) == "" {
+	trimmed := strings.TrimSpace(c.State.CacheRoot)
+	if trimmed == "" {
 		return "", nil
 	}
-	return expandPath(strings.TrimSpace(c.State.CacheRoot))
+	if err := validateHostMountPath("state.cache_root", trimmed); err != nil {
+		return "", err
+	}
+	p, err := expandPath(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if err := validateHostMountPath("state.cache_root", p); err != nil {
+		return "", err
+	}
+	return p, nil
 }
 
 // MiseConfigPath returns the expanded optional Mise config path, or "" if unset.
@@ -459,6 +503,22 @@ var reservedContainerRoots = []string{
 	"/dev/shm", "/dev/pts", "/dev/null", "/dev/zero", "/dev/full",
 	"/dev/random", "/dev/urandom", "/dev/tty", "/dev/console", "/dev/ptmx",
 	"/dev/mqueue", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr",
+}
+
+func validateHostMountPath(field string, value string) error {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b == 0 {
+			return fmt.Errorf("%s must not contain NUL", field)
+		}
+		if b == ':' {
+			return fmt.Errorf("%s must not contain ':'", field)
+		}
+		if b < 0x20 || b == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", field)
+		}
+	}
+	return nil
 }
 
 func validateContainerAbsPath(field string, value string) error {
@@ -648,6 +708,7 @@ func parseHumanDuration(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("duration %q must be positive", raw)
 	}
 
+	const maxDuration = time.Duration(math.MaxInt64)
 	var total time.Duration
 	s := trimmed
 	for len(s) > 0 {
@@ -684,7 +745,14 @@ func parseHumanDuration(raw string) (time.Duration, error) {
 		default:
 			return 0, fmt.Errorf("unsupported duration unit %q in %q (supported: w, d, h, m, s, ms)", unit, raw)
 		}
-		total += time.Duration(val) * mult
+		if val > int64(maxDuration/mult) {
+			return 0, fmt.Errorf("duration %q overflows maximum supported duration", raw)
+		}
+		part := time.Duration(val) * mult
+		if total > maxDuration-part {
+			return 0, fmt.Errorf("duration %q overflows maximum supported duration", raw)
+		}
+		total += part
 		s = s[j:]
 	}
 	if total <= 0 {

@@ -1,12 +1,19 @@
 package work
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+)
+
+const (
+	maxSSHPublicKeyBytes  = 64 * 1024
+	maxSSHKnownHostsBytes = 4 * 1024 * 1024
 )
 
 var (
@@ -19,6 +26,50 @@ var (
 		"allowed_signers",
 	}
 )
+
+func isAllowedSSHPublicKeyType(keyType string) bool {
+	switch {
+	case keyType == "ssh-ed25519", keyType == "ssh-rsa":
+		return true
+	case strings.HasPrefix(keyType, "ecdsa-sha2-") && len(keyType) > len("ecdsa-sha2-"):
+		return true
+	case strings.HasPrefix(keyType, "sk-ssh-ed25519@") && len(keyType) > len("sk-ssh-ed25519@"):
+		return true
+	case strings.HasPrefix(keyType, "sk-ecdsa-sha2-") && len(keyType) > len("sk-ecdsa-sha2-"):
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidSSHPublicKey strictly validates that data is a single-line SSH public
+// key with an allowlisted key type, a valid base64 key blob, and no PRIVATE KEY
+// headers.
+func isValidSSHPublicKey(data []byte) bool {
+	if len(data) == 0 || len(data) > maxSSHPublicKeyBytes || bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
+	if bytes.Contains(bytes.ToUpper(data), []byte("PRIVATE KEY")) {
+		return false
+	}
+	line := strings.TrimSuffix(string(data), "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if line == "" || strings.ContainsAny(line, "\r\n") {
+		return false
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return false
+	}
+	if !isAllowedSSHPublicKeyType(fields[0]) {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(fields[1])
+	if err != nil || len(decoded) < 16 {
+		return false
+	}
+	return true
+}
 
 type gitConfigOverride struct {
 	Key   string
@@ -72,10 +123,17 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 		return overrides, nil
 	}
 
-	// Copy only SSH public keys (*.pub) and known_hosts; never private keys or host SSH config.
+	// Copy only verified SSH public keys (*.pub) and known_hosts; never private
+	// keys, symlinks, or host SSH config.
 	hostSSHDir := filepath.Join(hostHome, ".ssh")
-	if info, err := os.Stat(hostSSHDir); err == nil && info.IsDir() {
-		entries, readErr := os.ReadDir(hostSSHDir)
+	if info, err := os.Lstat(hostSSHDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		srcSSHRoot, openErr := os.OpenRoot(hostSSHDir)
+		if openErr != nil {
+			return nil, fmt.Errorf("open host .ssh directory: %w", openErr)
+		}
+		defer func() { _ = srcSSHRoot.Close() }()
+
+		entries, readErr := readDirInRoot(srcSSHRoot)
 		if readErr != nil {
 			return nil, fmt.Errorf("read host .ssh directory: %w", readErr)
 		}
@@ -92,9 +150,25 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 			if !isPub && !isKnownHosts {
 				continue
 			}
-			srcPath := filepath.Join(hostSSHDir, name)
-			sinfo, serr := os.Stat(srcPath)
-			if serr != nil || !sinfo.Mode().IsRegular() {
+			sinfo, serr := srcSSHRoot.Lstat(name)
+			if serr != nil || sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() {
+				continue
+			}
+			if isPub && (sinfo.Size() == 0 || sinfo.Size() > maxSSHPublicKeyBytes) {
+				continue
+			}
+			if isKnownHosts && sinfo.Size() > maxSSHKnownHostsBytes {
+				continue
+			}
+			data, rErr := srcSSHRoot.ReadFile(name)
+			if rErr != nil {
+				return nil, fmt.Errorf("read host ssh file %s: %w", name, rErr)
+			}
+			if isPub {
+				if !isValidSSHPublicKey(data) {
+					continue
+				}
+			} else if bytes.Contains(bytes.ToUpper(data), []byte("PRIVATE KEY")) {
 				continue
 			}
 			if destSSHRoot == nil {
@@ -104,11 +178,7 @@ func prepareGitAndSSHConfigInRoot(homeRoot *os.Root, containerHome string, hostH
 				}
 				destSSHRoot = sshRoot
 			}
-			mode := os.FileMode(0o600)
-			if isPub {
-				mode = 0o644
-			}
-			if err := copyFileToRoot(srcPath, destSSHRoot, name, mode); err != nil {
+			if err := atomicWritePrivateFileInRoot(destSSHRoot, name, data); err != nil {
 				return nil, fmt.Errorf("copy ssh file %s: %w", name, err)
 			}
 		}

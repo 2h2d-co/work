@@ -125,6 +125,7 @@ func (a *App) runDoctor(ctx context.Context, runtimeOverride string) doctorRepor
 			} else {
 				report.add(doctorStatusWarn, "state", "state.cow", stateRoot, "filesystem does not support copy-on-write cloning (using byte copy fallback)")
 			}
+			report.checkStaleStageDirs(stateRoot)
 		}
 	}
 
@@ -245,6 +246,57 @@ func (r *doctorReport) checkPrivatePath(area, id, p, label string, wantDir bool,
 	}
 	r.add(doctorStatusOK, area, id, p, fmt.Sprintf("%s is private", label))
 	return true
+}
+
+func (r *doctorReport) checkStaleStageDirs(stateRoot string) {
+	stale, err := (&sessionStore{root: stateRoot}).ListStaleStages()
+	if err != nil {
+		r.add(doctorStatusFail, "state", "state.staging", stateRoot, fmt.Sprintf("read state root for leftover staging directories: %s", err))
+		return
+	}
+	sessionsDir := filepath.Join(stateRoot, "sessions")
+	if sessionsRoot, openErr := openRealDirRoot(sessionsDir, "sessions directory"); openErr == nil {
+		defer func() { _ = sessionsRoot.Close() }()
+		if sessionEntries, sessErr := readDirInRoot(sessionsRoot); sessErr == nil {
+			for _, sessEntry := range sessionEntries {
+				sessName := sessEntry.Name()
+				sessRoot, subOpenErr := openRealSubdirRoot(sessionsRoot, sessName, "session directory")
+				if subOpenErr != nil {
+					continue
+				}
+				subEntries, subErr := readDirInRoot(sessRoot)
+				if subErr == nil {
+					for _, sub := range subEntries {
+						subName := sub.Name()
+						if !strings.HasPrefix(subName, stageDirPrefix) {
+							continue
+						}
+						info, lstatErr := sessRoot.Lstat(subName)
+						if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+							continue
+						}
+						stale = append(stale, filepath.ToSlash(filepath.Join("sessions", sessName, subName)))
+					}
+				}
+				_ = sessRoot.Close()
+			}
+		}
+	}
+	if len(stale) == 0 {
+		r.add(doctorStatusOK, "state", "state.staging", stateRoot, "no leftover staging directories")
+		return
+	}
+	noun := "directory"
+	if len(stale) != 1 {
+		noun = "directories"
+	}
+	r.add(
+		doctorStatusWarn,
+		"state",
+		"state.staging",
+		stateRoot,
+		fmt.Sprintf("found %d leftover staging %s (%s); remove if no work command is running", len(stale), noun, strings.Join(stale, ", ")),
+	)
 }
 
 func (r *doctorReport) finish() {

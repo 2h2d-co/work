@@ -2,8 +2,10 @@ package work
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -288,5 +290,233 @@ func TestObjectsOnlyIngestionAlternatesFallback(t *testing.T) {
 	content, err := stageRoot.ReadFile("hello.txt")
 	if err != nil || string(content) != "hello v1\n" {
 		t.Fatalf("staged hello.txt = %q (err=%v), want hello v1", string(content), err)
+	}
+}
+
+func TestIngestRejectsShallowAndPromisorRepos(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("shallow clone", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcRepo := filepath.Join(tmp, "src")
+		baseSHA := initTestRepo(t, srcRepo)
+		if err := os.WriteFile(filepath.Join(srcRepo, ".git", "shallow"), []byte(baseSHA+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ingestPrivateRepo(ctx, ingestRepoOptions{
+			SourceRepo: srcRepo,
+			RelPath:    ".",
+			RepoName:   "shallow-demo",
+			StageRepo:  filepath.Join(tmp, "stage"),
+			ReviewDir:  filepath.Join(tmp, "review"),
+			Branch:     "work/shallow",
+		})
+		if err == nil {
+			t.Fatalf("expected shallow repo to be rejected")
+		}
+		if ExitCodeForError(err) != ExitPrepFailed {
+			t.Errorf("exit code = %d, want %d (%v)", ExitCodeForError(err), ExitPrepFailed, err)
+		}
+		if !strings.Contains(err.Error(), "git fetch --unshallow") {
+			t.Errorf("expected actionable unshallow guidance, got: %v", err)
+		}
+	})
+
+	t.Run("promisor packfile", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcRepo := filepath.Join(tmp, "src")
+		initTestRepo(t, srcRepo)
+		packDir := filepath.Join(srcRepo, ".git", "objects", "pack")
+		if err := os.MkdirAll(packDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(packDir, "pack-deadbeef.promisor"), []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ingestPrivateRepo(ctx, ingestRepoOptions{
+			SourceRepo: srcRepo,
+			RelPath:    ".",
+			RepoName:   "promisor-pack",
+			StageRepo:  filepath.Join(tmp, "stage"),
+			ReviewDir:  filepath.Join(tmp, "review"),
+			Branch:     "work/promisor",
+		})
+		if err == nil || ExitCodeForError(err) != ExitPrepFailed {
+			t.Fatalf("expected ExitPrepFailed for promisor packfile, got %v (code=%d)", err, ExitCodeForError(err))
+		}
+	})
+
+	t.Run("promisor config", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcRepo := filepath.Join(tmp, "src")
+		initTestRepo(t, srcRepo)
+		if _, err := runGit(ctx, srcRepo, "config", "remote.origin.promisor", "true"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ingestPrivateRepo(ctx, ingestRepoOptions{
+			SourceRepo: srcRepo,
+			RelPath:    ".",
+			RepoName:   "promisor-cfg",
+			StageRepo:  filepath.Join(tmp, "stage"),
+			ReviewDir:  filepath.Join(tmp, "review"),
+			Branch:     "work/promisor-cfg",
+		})
+		if err == nil || ExitCodeForError(err) != ExitPrepFailed {
+			t.Fatalf("expected ExitPrepFailed for promisor=true config, got %v (code=%d)", err, ExitCodeForError(err))
+		}
+	})
+}
+
+func TestBuildCleanPrivateGitConfigQuotingAndHardenedArgs(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	setupIsolatedGitEnv(t)
+
+	// Verify defense-in-depth flags in hardenedGitArgs.
+	hArgs := hardenedGitArgs("status")
+	for _, want := range []string{"gc.auto=0", "maintenance.auto=false", "credential.helper="} {
+		if !slices.Contains(hArgs, want) {
+			t.Errorf("hardenedGitArgs missing %q: %v", want, hArgs)
+		}
+	}
+
+	srcCfg := filepath.Join(tmp, "src.config")
+	rawCfg := `[user]
+	name = "Alice \"Boss\" \\ #1 ; dev"
+	email = "alice@example.com"
+[remote "origin"]
+	url = "https://github.com/example-org/demo.git"
+`
+	if err := os.WriteFile(srcCfg, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clean := buildCleanPrivateGitConfig(ctx, srcCfg)
+	dstCfg := filepath.Join(tmp, "dst.config")
+	if err := os.WriteFile(dstCfg, []byte(clean), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotName, err := runGit(ctx, "", "config", "--no-includes", "--file", dstCfg, "--get", "user.name")
+	if err != nil {
+		t.Fatalf("read clean config user.name: %v\nconfig:\n%s", err, clean)
+	}
+	wantName := `Alice "Boss" \ #1 ; dev`
+	if gotName != wantName {
+		t.Fatalf("round-tripped user.name = %q, want %q", gotName, wantName)
+	}
+
+	// Control characters must be rejected.
+	for _, bad := range []string{"bad\x1bval", "bad\x00val", "bad\nval", "bad\rval", "bad\x7fval"} {
+		if isSafeGitConfigValue(bad) {
+			t.Errorf("expected isSafeGitConfigValue(%q) == false", bad)
+		}
+	}
+}
+
+func TestPrepareGitAndSSHConfigValidatesPubKeysAndRejectsSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	hostHome := filepath.Join(tmp, "host-home")
+	hostSSH := filepath.Join(hostHome, ".ssh")
+	if err := os.MkdirAll(hostSSH, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	validBlob := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	privateKeyContent := "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nSUPERSECRETKEYMATERIAL\n-----END " + "OPENSSH PRIVATE KEY-----\n"
+
+	privPath := filepath.Join(hostSSH, "id_ed25519")
+	if err := os.WriteFile(privPath, []byte(privateKeyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid public keys of all supported types.
+	validPubs := map[string]string{
+		"id_ed25519.pub":  "ssh-ed25519 " + validBlob + " user@host\n",
+		"id_rsa.pub":      "ssh-rsa " + validBlob + " rsa@host\n",
+		"id_ecdsa.pub":    "ecdsa-sha2-nistp256 " + validBlob + "\n",
+		"id_sk_ed.pub":    "sk-ssh-ed25519@openssh.com " + validBlob + "\n",
+		"id_sk_ecdsa.pub": "sk-ecdsa-sha2-nistp256@openssh.com " + validBlob + "\n",
+	}
+	for name, content := range validPubs {
+		if err := os.WriteFile(filepath.Join(hostSSH, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(hostSSH, "known_hosts"), []byte("github.com ssh-ed25519 "+validBlob+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adversarial entries that MUST NOT be copied.
+	if err := os.Symlink(privPath, filepath.Join(hostSSH, "symlink_priv.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostSSH, "private_in_pub.pub"), []byte(privateKeyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostSSH, "multiline.pub"), []byte("ssh-ed25519 "+validBlob+"\nsecond-line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostSSH, "bad_b64.pub"), []byte("ssh-ed25519 !!!not-base64!!!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostSSH, "bad_type.pub"), []byte("unknown-type "+validBlob+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionHome := filepath.Join(tmp, "session-home")
+	if err := os.MkdirAll(sessionHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeRoot, err := os.OpenRoot(sessionHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = homeRoot.Close() }()
+
+	if _, err := prepareGitAndSSHConfigInRoot(homeRoot, "/home/work", hostHome, nil); err != nil {
+		t.Fatalf("prepareGitAndSSHConfigInRoot: %v", err)
+	}
+
+	dstSSH := filepath.Join(sessionHome, ".ssh")
+	for name := range validPubs {
+		if _, err := os.Lstat(filepath.Join(dstSSH, name)); err != nil {
+			t.Errorf("expected valid public key %s to be copied: %v", name, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dstSSH, "known_hosts")); err != nil {
+		t.Errorf("expected known_hosts to be copied: %v", err)
+	}
+	for _, rejected := range []string{"id_ed25519", "symlink_priv.pub", "private_in_pub.pub", "multiline.pub", "bad_b64.pub", "bad_type.pub"} {
+		if _, err := os.Lstat(filepath.Join(dstSSH, rejected)); !os.IsNotExist(err) {
+			t.Errorf("expected %s NOT to be copied into session .ssh", rejected)
+		}
+	}
+
+	// Symlinked known_hosts -> private key must also be rejected.
+	hostHome2 := filepath.Join(tmp, "host-home-2")
+	hostSSH2 := filepath.Join(hostHome2, ".ssh")
+	if err := os.MkdirAll(hostSSH2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	priv2 := filepath.Join(hostSSH2, "id_ed25519")
+	if err := os.WriteFile(priv2, []byte(privateKeyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(priv2, filepath.Join(hostSSH2, "known_hosts")); err != nil {
+		t.Fatal(err)
+	}
+	sessionHome2 := filepath.Join(tmp, "session-home-2")
+	if err := os.MkdirAll(sessionHome2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeRoot2, err := os.OpenRoot(sessionHome2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = homeRoot2.Close() }()
+	if _, err := prepareGitAndSSHConfigInRoot(homeRoot2, "/home/work", hostHome2, nil); err != nil {
+		t.Fatalf("prepareGitAndSSHConfigInRoot (symlink known_hosts): %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(sessionHome2, ".ssh", "known_hosts")); !os.IsNotExist(err) {
+		t.Errorf("symlinked known_hosts must NOT be copied")
 	}
 }

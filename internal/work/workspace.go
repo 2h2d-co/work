@@ -1,6 +1,8 @@
 package work
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -46,10 +48,23 @@ func detectWorkspaceTarget(targetDir string, forceMultiRepo bool) (workspaceTarg
 	}
 	info, err := os.Stat(canonical)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return workspaceTarget{}, newCLIError(
+				ExitNotFound,
+				ErrCodeNotFound,
+				fmt.Sprintf("workspace path %s not found", canonical),
+				err,
+			)
+		}
 		return workspaceTarget{}, fmt.Errorf("stat workspace path %s: %w", canonical, err)
 	}
 	if !info.IsDir() {
-		return workspaceTarget{}, fmt.Errorf("workspace path %s is not a directory", canonical)
+		return workspaceTarget{}, newCLIError(
+			ExitUsage,
+			ErrCodeInvalidArgument,
+			fmt.Sprintf("workspace path %s is not a directory", canonical),
+			nil,
+		)
 	}
 	if isInsideGitDirOrBare(canonical) {
 		return workspaceTarget{}, newCLIError(
@@ -94,6 +109,22 @@ func findEnclosingGitRepo(startDir string) (string, bool) {
 	}
 }
 
+func validateSessionContainerPaths(containerProjectPath string, containerHome string) error {
+	if strings.TrimSpace(containerProjectPath) == "" {
+		return newCLIError(ExitUsage, ErrCodeInvalidArgument, "container.project_path is required", nil)
+	}
+	if err := validateContainerAbsPath("container.project_path", containerProjectPath); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if err := validateContainerHomePath("container.home", containerHome); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	if err := validateContainerPathSeparation("container.project_path", containerProjectPath, "container.home", containerHome); err != nil {
+		return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, err)
+	}
+	return nil
+}
+
 func validateWorkspaceStateSeparation(workspaceSource string, stateRoot string) error {
 	overlap, err := hostPathsOverlap(workspaceSource, stateRoot)
 	if err != nil {
@@ -118,39 +149,39 @@ func parseCommaList(raw []string) []string {
 	return result
 }
 
-func validateRelativeRepoPath(workspaceRoot string, rel string) (string, error) {
+func validateRelativeRepoPath(workspaceRoot string, rel string) (string, string, error) {
 	trimmed := strings.TrimSpace(rel)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return "", fmt.Errorf("invalid child repository path %q", rel)
+		return "", "", fmt.Errorf("invalid child repository path %q", rel)
 	}
 	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
 	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("invalid child repository path %q", rel)
+		return "", "", fmt.Errorf("invalid child repository path %q", rel)
 	}
 	canonicalRoot, err := resolveCanonicalPathWithAncestor(workspaceRoot)
 	if err != nil {
-		return "", fmt.Errorf("resolve workspace root %s: %w", workspaceRoot, err)
+		return "", "", fmt.Errorf("resolve workspace root %s: %w", workspaceRoot, err)
 	}
 	full := filepath.Join(canonicalRoot, cleaned)
 	info, err := os.Stat(full)
 	if err != nil {
-		return "", fmt.Errorf("child repository %q not found under %s: %w", rel, workspaceRoot, err)
+		return "", "", fmt.Errorf("child repository %q not found under %s: %w", rel, workspaceRoot, err)
 	}
 	canonicalFull, err := filepath.EvalSymlinks(full)
 	if err != nil {
-		return "", fmt.Errorf("resolve child repository %q under %s: %w", rel, workspaceRoot, err)
+		return "", "", fmt.Errorf("resolve child repository %q under %s: %w", rel, workspaceRoot, err)
 	}
 	relToRoot, err := filepath.Rel(canonicalRoot, canonicalFull)
 	if err != nil || relToRoot == "." || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("child repository %q resolves outside workspace root %s", rel, workspaceRoot)
+		return "", "", fmt.Errorf("child repository %q resolves outside workspace root %s", rel, workspaceRoot)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("child path %q under %s is not a directory", rel, workspaceRoot)
+		return "", "", fmt.Errorf("child path %q under %s is not a directory", rel, workspaceRoot)
 	}
 	if err := validateSourceGitRepo(canonicalFull); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return filepath.ToSlash(cleaned), nil
+	return filepath.ToSlash(cleaned), canonicalFull, nil
 }
 
 func selectInitialWorkspaceRepos(workspaceRoot string, requested []string) ([]string, error) {
@@ -159,7 +190,7 @@ func selectInitialWorkspaceRepos(workspaceRoot string, requested []string) ([]st
 		validated := make([]string, 0, len(parsed))
 		seen := make(map[string]struct{}, len(parsed))
 		for _, repo := range parsed {
-			cleanRel, err := validateRelativeRepoPath(workspaceRoot, repo)
+			cleanRel, _, err := validateRelativeRepoPath(workspaceRoot, repo)
 			if err != nil {
 				return nil, err
 			}
@@ -182,39 +213,80 @@ func selectInitialWorkspaceRepos(workspaceRoot string, requested []string) ([]st
 	return nil, nil
 }
 
+func isEnvFileName(name string) bool {
+	return name == ".env" || strings.HasPrefix(name, ".env.")
+}
+
 // copyWorkspaceScratchFiles copies non-repo regular files from a multi-repo
-// workspace root into the staged workspace directory as scratch files,
-// skipping child git repositories, symlinks, and oversized files.
-func copyWorkspaceScratchFiles(srcDir string, dstDir string) error {
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+// workspace root into the staged workspace directory strictly through *os.Root,
+// skipping child git repositories, symlinks, oversized files, and .env/.env.*
+// files at every depth unless copyEnv is true.
+func copyWorkspaceScratchFiles(srcDir string, dstDir string, copyEnv bool) error {
+	srcRoot, err := openRealDirRoot(srcDir, "workspace source directory")
+	if err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(srcDir)
+	defer func() { _ = srcRoot.Close() }()
+
+	cleanDst := filepath.Clean(dstDir)
+	if _, err := os.Lstat(cleanDst); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(cleanDst, 0o700); mkErr != nil {
+			return mkErr
+		}
+	}
+	dstRoot, err := openRealDirRoot(cleanDst, "staged workspace directory")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	return copyWorkspaceScratchFilesInRoot(srcRoot, dstRoot, copyEnv)
+}
+
+func copyWorkspaceScratchFilesInRoot(srcRoot *os.Root, dstRoot *os.Root, copyEnv bool) error {
+	entries, err := readDirInRoot(srcRoot)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if err := validateRootEntryName(name); err != nil {
+			continue
+		}
 		if _, skip := skippedWorkspaceDirs[name]; skip {
 			continue
 		}
-		srcPath := filepath.Join(srcDir, name)
-		info, lstatErr := os.Lstat(srcPath)
+		info, lstatErr := srcRoot.Lstat(name)
 		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		dstPath := filepath.Join(dstDir, name)
 		if info.IsDir() {
-			if _, gitErr := os.Lstat(filepath.Join(srcPath, ".git")); gitErr == nil {
+			childSrcRoot, openErr := openRealSubdirRoot(srcRoot, name, "workspace subdirectory")
+			if openErr != nil {
 				continue
 			}
-			if err := copyWorkspaceScratchFiles(srcPath, dstPath); err != nil {
-				return err
+			if _, gitErr := childSrcRoot.Lstat(".git"); gitErr == nil {
+				_ = childSrcRoot.Close()
+				continue
+			}
+			childDstRoot, mkErr := ensureDirInRoot(dstRoot, name)
+			if mkErr != nil {
+				_ = childSrcRoot.Close()
+				return mkErr
+			}
+			copyErr := copyWorkspaceScratchFilesInRoot(childSrcRoot, childDstRoot, copyEnv)
+			_ = childDstRoot.Close()
+			_ = childSrcRoot.Close()
+			if copyErr != nil {
+				return copyErr
 			}
 			continue
 		}
+		if !copyEnv && isEnvFileName(name) {
+			continue
+		}
 		if info.Mode().IsRegular() && info.Size() <= maxScratchFileSizeBytes {
-			if err := cloneFileCoW(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			if err := copyFileBetweenRoots(srcRoot, name, dstRoot, name, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
@@ -419,7 +491,9 @@ var sharedCacheRootEntries = []struct {
 }
 
 // buildContainerCacheMounts mounts strictly container-owned cache directories
-// beneath <state.root> (never host $HOME package caches).
+// beneath <state.root> (never host $HOME package caches), creating every cache
+// subdirectory strictly through *os.Root so container-planted symlinks cannot
+// escape <state.root>.
 func buildContainerCacheMounts(
 	stateRoot string,
 	cacheRootOverride string,
@@ -427,26 +501,65 @@ func buildContainerCacheMounts(
 	sessionHome string,
 	containerHome string,
 ) ([]mountSpec, []string, error) {
-	readOnlyCache := profile.ReadOnlyWorkspace
-	var cacheDir string
-	switch {
-	case profile.IsolateCache && !readOnlyCache:
-		cacheDir = filepath.Join(filepath.Clean(stateRoot), "cache-isolated")
-	case strings.TrimSpace(cacheRootOverride) != "":
-		cacheDir = filepath.Clean(strings.TrimSpace(cacheRootOverride))
-	default:
-		cacheDir = filepath.Join(filepath.Clean(stateRoot), "cache")
+	cleanStateRoot := filepath.Clean(strings.TrimSpace(stateRoot))
+	if cleanStateRoot == "" || cleanStateRoot == "." {
+		return nil, nil, errors.New("state.root is required")
 	}
-
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create container cache dir %s: %w", cacheDir, err)
-	}
-	for _, e := range sharedCacheRootEntries {
-		if err := os.MkdirAll(filepath.Join(cacheDir, e.sub), 0o700); err != nil {
-			return nil, nil, fmt.Errorf("create container cache subdir %s: %w", e.sub, err)
+	if _, err := os.Lstat(cleanStateRoot); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(cleanStateRoot, 0o700); mkErr != nil {
+			return nil, nil, fmt.Errorf("create state root %s: %w", cleanStateRoot, mkErr)
 		}
 	}
+	canonicalStateRoot, err := validateRealDirRoot(cleanStateRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("validate state root %s: %w", cleanStateRoot, err)
+	}
+	stateRootFS, err := openRealDirRoot(canonicalStateRoot, "state root")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = stateRootFS.Close() }()
 
+	readOnlyCache := profile.ReadOnlyWorkspace
+	var relCacheDir string
+	switch {
+	case profile.IsolateCache && !readOnlyCache:
+		relCacheDir = "cache-isolated"
+	case strings.TrimSpace(cacheRootOverride) != "":
+		overrideClean := filepath.Clean(strings.TrimSpace(cacheRootOverride))
+		canonOverride, err := resolveCanonicalPathWithAncestor(overrideClean)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve container cache root %s: %w", overrideClean, err)
+		}
+		rel, err := filepath.Rel(canonicalStateRoot, canonOverride)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return nil, nil, newCLIError(
+				ExitPolicyRefused,
+				ErrCodePolicyRefused,
+				fmt.Sprintf("state.cache_root %q must reside within state.root %q", overrideClean, canonicalStateRoot),
+				nil,
+			)
+		}
+		relCacheDir = filepath.ToSlash(rel)
+	default:
+		relCacheDir = "cache/shared"
+	}
+
+	cacheRoot, err := ensureDirInRoot(stateRootFS, relCacheDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create container cache dir %s: %w", relCacheDir, err)
+	}
+	defer func() { _ = cacheRoot.Close() }()
+
+	for _, e := range sharedCacheRootEntries {
+		subRoot, subErr := ensureDirInRoot(cacheRoot, filepath.ToSlash(e.sub))
+		if subErr != nil {
+			return nil, nil, fmt.Errorf("create container cache subdir %s: %w", e.sub, subErr)
+		}
+		_ = subRoot.Close()
+	}
+
+	cacheDir := filepath.Join(canonicalStateRoot, filepath.FromSlash(relCacheDir))
 	mounts := []mountSpec{
 		{
 			Source:   cacheDir,
@@ -462,10 +575,16 @@ func buildContainerCacheMounts(
 		}
 		sessionCacheDir := path.Join(path.Clean(containerHome), ".cache")
 		if strings.TrimSpace(sessionHome) != "" {
-			if homeRoot, err := openSessionHomeRoot(sessionHome); err == nil {
-				_ = ensureSessionHomeDir(homeRoot, ".cache/go-build")
-				_ = ensureSessionHomeDir(homeRoot, ".cache/mise")
-				_ = homeRoot.Close()
+			homeRoot, err := openSessionHomeRoot(sessionHome)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() { _ = homeRoot.Close() }()
+			if err := ensureSessionHomeDir(homeRoot, ".cache/go-build"); err != nil {
+				return nil, nil, err
+			}
+			if err := ensureSessionHomeDir(homeRoot, ".cache/mise"); err != nil {
+				return nil, nil, err
 			}
 		}
 		env = append(env,
@@ -530,6 +649,39 @@ func resolveSessionEnvPassthrough(cfg *Config, profile resolvedProfile, hasWSCon
 	return out
 }
 
+// intersectLiveSessionEnvPassthrough re-intersects a session's recorded
+// env_passthrough keys against the current resolved profile, global
+// [container].env_passthrough, and matching [workspaces.*].env_passthrough
+// policy so revoking a variable in config.toml immediately takes effect on
+// existing sessions at every container start.
+func intersectLiveSessionEnvPassthrough(cfg *Config, profile resolvedProfile, session SessionSpec) []string {
+	if len(session.EnvPassthrough) == 0 {
+		return nil
+	}
+	_, wsCfg, hasWSConfig := cfg.ResolveWorkspaceByPath(session.SourcePath)
+	currentAllowed := resolveSessionEnvPassthrough(cfg, profile, hasWSConfig, wsCfg)
+	if len(currentAllowed) == 0 {
+		return nil
+	}
+	allowedSet := make(map[string]struct{}, len(currentAllowed))
+	for _, k := range currentAllowed {
+		allowedSet[k] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(session.EnvPassthrough))
+	out := make([]string, 0, len(session.EnvPassthrough))
+	for _, k := range session.EnvPassthrough {
+		if _, ok := allowedSet[k]; !ok {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
+}
+
 // validateWritableMountRule enforces Rule 1 by construction: every container
 // mount MUST be read-only OR strictly beneath canonicalStateRoot.
 func validateWritableMountRule(mounts []mountSpec, stateRoot string) error {
@@ -579,6 +731,15 @@ func collectWorkspaceSafeDirs(session SessionSpec) []string {
 	return safeDirs
 }
 
+func hashStateRoot(stateRoot string) string {
+	canonical := filepath.Clean(strings.TrimSpace(stateRoot))
+	if resolved, err := resolveCanonicalPathWithAncestor(canonical); err == nil {
+		canonical = resolved
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
 func buildContainerStartSpec(
 	cfg *Config,
 	session SessionSpec,
@@ -626,13 +787,7 @@ func buildContainerStartSpec(
 	if containerHome == "" {
 		containerHome = cfg.Container.EffectiveHome()
 	}
-	if err := validateContainerAbsPath("container.project_path", session.ContainerProjectPath); err != nil {
-		return containerStartSpec{}, err
-	}
-	if err := validateContainerHomePath("container.home", containerHome); err != nil {
-		return containerStartSpec{}, err
-	}
-	if err := validateContainerPathSeparation("container.project_path", session.ContainerProjectPath, "container.home", containerHome); err != nil {
+	if err := validateSessionContainerPaths(session.ContainerProjectPath, containerHome); err != nil {
 		return containerStartSpec{}, err
 	}
 
@@ -715,7 +870,8 @@ func buildContainerStartSpec(
 	env = append(env, formatGitConfigEnv(gitOverrides)...)
 	env = append(env, cacheEnv...)
 
-	for _, key := range session.EnvPassthrough {
+	effectiveEnvPassthrough := intersectLiveSessionEnvPassthrough(cfg, profile, session)
+	for _, key := range effectiveEnvPassthrough {
 		if err := validateContainerEnvKey(key); err != nil {
 			continue
 		}
@@ -727,6 +883,14 @@ func buildContainerStartSpec(
 	var tmpfs []string
 	if readOnlyRoot {
 		tmpfs = []string{"/tmp", "/var/tmp"}
+	}
+
+	labels := map[string]string{
+		labelWorkSessionName: session.Name,
+		labelWorkStateRoot:   hashStateRoot(stateRoot),
+	}
+	if strings.TrimSpace(session.SessionID) != "" {
+		labels[labelWorkSessionID] = session.SessionID
 	}
 
 	return containerStartSpec{
@@ -745,6 +909,7 @@ func buildContainerStartSpec(
 		Mounts:       mounts,
 		Ports:        session.Ports,
 		Tmpfs:        tmpfs,
+		Labels:       labels,
 		Env:          env,
 		Command:      []string{"sleep", "infinity"},
 	}, nil

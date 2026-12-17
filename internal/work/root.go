@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
@@ -67,16 +69,25 @@ func CommandRequestedJSON(executed *cobra.Command, args []string) bool {
 // emits either a structured JSON error envelope (when --json was requested)
 // or a plain error line to errOut on failure, and returns the process exit code.
 func Execute(version string, args []string, stdin io.Reader, out io.Writer, errOut io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	app := &App{
 		version: version,
 		stdin:   stdin,
 		out:     out,
 		errOut:  errOut,
 	}
-	return app.execute(args)
+	return app.executeContext(ctx, args)
 }
 
 func (a *App) execute(args []string) int {
+	return a.executeContext(context.Background(), args)
+}
+
+func (a *App) executeContext(ctx context.Context, args []string) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if a.stdin == nil {
 		a.stdin = os.Stdin
 	}
@@ -84,12 +95,12 @@ func (a *App) execute(args []string) int {
 	if err != nil {
 		return WriteCLIError(a.errOut, err, CommandRequestedJSON(nil, args))
 	}
-	host, forwarded, err := extractHostFlag(decoded)
+	host, hasHost, configPath, hasConfig, forwarded, err := extractHostFlag(decoded)
 	if err != nil {
 		return WriteCLIError(a.errOut, err, CommandRequestedJSON(nil, decoded))
 	}
-	if strings.TrimSpace(host) != "" {
-		if runErr := a.runRemoteArgv(context.Background(), host, forwarded); runErr != nil {
+	if hasHost {
+		if runErr := a.runRemoteArgv(ctx, host, configPath, hasConfig, forwarded); runErr != nil {
 			if IsAlreadyReportedError(runErr) {
 				return ExitCodeForError(runErr)
 			}
@@ -103,7 +114,7 @@ func (a *App) execute(args []string) int {
 		decoded = []string{}
 	}
 	cmd.SetArgs(decoded)
-	executed, err := cmd.ExecuteC()
+	executed, err := cmd.ExecuteContextC(ctx)
 	if err == nil {
 		return ExitSuccess
 	}

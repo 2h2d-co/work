@@ -2,11 +2,15 @@ package work
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 
 type sessionSummaryOutput struct {
 	Name          string          `json:"name"`
+	SessionID     string          `json:"session_id,omitempty"`
 	ContainerName string          `json:"container_name"`
 	Runtime       string          `json:"runtime"`
 	Image         string          `json:"image"`
@@ -31,6 +36,7 @@ type sessionSummaryOutput struct {
 func makeSessionSummary(spec SessionSpec, dir string, rtName string, status string, ports []publishedPort) sessionSummaryOutput {
 	return sessionSummaryOutput{
 		Name:          spec.Name,
+		SessionID:     spec.SessionID,
 		ContainerName: spec.ContainerName,
 		Runtime:       rtName,
 		Image:         spec.Image,
@@ -43,6 +49,34 @@ func makeSessionSummary(spec SessionSpec, dir string, rtName string, status stri
 		ArchivedID:    spec.ArchivedID,
 		ArchivedAt:    spec.ArchivedAt,
 	}
+}
+
+// defaultSessionBranch returns a collision-free pinned branch name ("work/<name>")
+// preserving '.', '_', and '-' so sibling sessions like "task_a" and "task-a"
+// never collapse onto the same branch. Names ending in ".lock" (invalid in Git)
+// or containing uppercase letters (which can collide on case-insensitive
+// filesystems) receive a short deterministic SHA-256 suffix.
+func defaultSessionBranch(sessionName string) string {
+	trimmed := strings.TrimSpace(sessionName)
+	if trimmed == "" {
+		return defaultWorkBranch(sessionName)
+	}
+	needsHash := strings.HasSuffix(strings.ToLower(trimmed), ".lock")
+	for _, r := range trimmed {
+		if r >= 'A' && r <= 'Z' {
+			needsHash = true
+			break
+		}
+	}
+	if needsHash {
+		sum := sha256.Sum256([]byte(trimmed))
+		return "work/" + trimmed + "-" + hex.EncodeToString(sum[:4])
+	}
+	candidate := "work/" + trimmed
+	if candidate == defaultWorkBranch(trimmed) {
+		return candidate
+	}
+	return candidate
 }
 
 func (a *App) resolveAvailableRuntime(ctx context.Context, cfg *Config, session SessionSpec) (containerRuntime, error) {
@@ -64,16 +98,60 @@ func (a *App) resolveSessionRuntime(ctx context.Context, cfg *Config, session Se
 	return a.resolveRuntime(ctx, req)
 }
 
+func verifyContainerOwnership(ctx context.Context, rt containerRuntime, session SessionSpec) error {
+	if strings.TrimSpace(session.SessionID) == "" {
+		// Legacy session created before 128-bit SessionID / container ownership labels.
+		return nil
+	}
+	ownerID, err := rt.InspectLabel(ctx, session.ContainerName, labelWorkSessionID)
+	if err != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("inspect container %s ownership label: %w", session.ContainerName, err))
+	}
+	if ownerID != session.SessionID {
+		return newCLIError(
+			ExitConflict,
+			ErrCodeConflict,
+			fmt.Sprintf("container %q is owned by another session (label %s=%q, expected %q)", session.ContainerName, labelWorkSessionID, ownerID, session.SessionID),
+			errSessionConflict,
+		)
+	}
+	return nil
+}
+
+func removeOwnedSessionContainer(ctx context.Context, rt containerRuntime, session SessionSpec) error {
+	state, err := rt.InspectState(ctx, session.ContainerName)
+	if err != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+	}
+	if state == containerStateMissing {
+		return nil
+	}
+	if err := verifyContainerOwnership(ctx, rt, session); err != nil {
+		return err
+	}
+	if err := rt.Remove(ctx, session.ContainerName); err != nil {
+		return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("remove container %s: %w", session.ContainerName, err))
+	}
+	return nil
+}
+
 func (a *App) ensureSessionRunning(ctx context.Context, cfg *Config, rt containerRuntime, session SessionSpec, sessionDir string) error {
 	state, err := rt.InspectState(ctx, session.ContainerName)
 	if err != nil {
 		return err
 	}
+	if state == containerStateRunning || state == containerStateStopped {
+		if err := verifyContainerOwnership(ctx, rt, session); err != nil {
+			return err
+		}
+	}
 	if state == containerStateRunning {
 		return nil
 	}
 	if state == containerStateStopped {
-		_ = rt.Remove(ctx, session.ContainerName)
+		if rmErr := rt.Remove(ctx, session.ContainerName); rmErr != nil {
+			return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, fmt.Errorf("remove stopped container %s: %w", session.ContainerName, rmErr))
+		}
 	}
 	if err := a.ensureImageReady(ctx, rt, cfg, session.Image, a.errOut); err != nil {
 		return err
@@ -271,6 +349,7 @@ func (a *App) newOnCommand() *cobra.Command {
 				readOnlyRoot = *profile.ReadOnlyRoot
 			}
 
+			containerHome := cfg.Container.EffectiveHome()
 			containerProjectPath := path.Join(cfg.Container.EffectiveCanonicalRoot(), target.Name)
 			if strings.TrimSpace(mountPath) != "" {
 				if err := validateContainerAbsPath("--mount-path", mountPath); err != nil {
@@ -278,12 +357,37 @@ func (a *App) newOnCommand() *cobra.Command {
 				}
 				containerProjectPath = path.Clean(strings.TrimSpace(mountPath))
 			}
+			// Pre-publish validation: reject reserved /dev/* paths, colons, or home/project
+			// overlaps BEFORE CreateStage so invalid paths never leave half-published sessions.
+			if err := validateSessionContainerPaths(containerProjectPath, containerHome); err != nil {
+				return err
+			}
 
 			effectiveBranch := strings.TrimSpace(branch)
 			if effectiveBranch == "" {
-				effectiveBranch = defaultWorkBranch(sessionName)
-			} else if err := validateBranchName(cmd.Context(), effectiveBranch); err != nil {
+				effectiveBranch = defaultSessionBranch(sessionName)
+			}
+			if err := validateBranchName(cmd.Context(), effectiveBranch); err != nil {
 				return err
+			}
+
+			sessionID, err := newSessionID()
+			if err != nil {
+				return err
+			}
+
+			// Acquire store-level per-session lock during create/publish/start,
+			// releasing before entering any interactive shell.
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
+			if _, statErr := os.Lstat(store.SessionDir(sessionName)); statErr == nil {
+				return newCLIError(ExitConflict, ErrCodeConflict, fmt.Sprintf("session %q already exists", sessionName), errSessionConflict)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("stat session %q: %w", sessionName, statErr)
 			}
 
 			// Single build-and-publish pipeline: stage -> ingest -> atomic rename -> start.
@@ -318,7 +422,7 @@ func (a *App) newOnCommand() *cobra.Command {
 				}
 				sessionRepos = append(sessionRepos, repo)
 			} else {
-				if err := copyWorkspaceScratchFiles(target.SourcePath, stageWorkspace); err != nil {
+				if err := copyWorkspaceScratchFiles(target.SourcePath, stageWorkspace, copyEnv); err != nil {
 					return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, err)
 				}
 				requestedRepos := repos
@@ -330,12 +434,15 @@ func (a *App) newOnCommand() *cobra.Command {
 					return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, selErr)
 				}
 				for _, relRepo := range selectedRels {
-					srcRepo := filepath.Join(target.SourcePath, filepath.FromSlash(relRepo))
-					dstRepo := filepath.Join(stageWorkspace, filepath.FromSlash(relRepo))
+					cleanRel, canonicalSrc, valErr := validateRelativeRepoPath(target.SourcePath, relRepo)
+					if valErr != nil {
+						return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, valErr)
+					}
+					dstRepo := filepath.Join(stageWorkspace, filepath.FromSlash(cleanRel))
 					repo, ingestErr := ingestPrivateRepo(cmd.Context(), ingestRepoOptions{
-						SourceRepo: srcRepo,
-						RelPath:    relRepo,
-						RepoName:   relRepo,
+						SourceRepo: canonicalSrc,
+						RelPath:    cleanRel,
+						RepoName:   cleanRel,
 						StageRepo:  dstRepo,
 						ReviewDir:  stageReview,
 						Branch:     effectiveBranch,
@@ -353,13 +460,14 @@ func (a *App) newOnCommand() *cobra.Command {
 			spec := SessionSpec{
 				Version:              sessionSpecVersion,
 				Name:                 sessionName,
-				ContainerName:        containerNameForSession(sessionName),
+				SessionID:            sessionID,
+				ContainerName:        containerNameForSession(store.Root(), sessionName, sessionID),
 				Runtime:              rt.Name(),
 				Image:                effectiveImage,
 				Shell:                effectiveShell,
 				SourcePath:           target.SourcePath,
 				ContainerProjectPath: containerProjectPath,
-				ContainerHome:        cfg.Container.EffectiveHome(),
+				ContainerHome:        containerHome,
 				Profile:              profile.Name,
 				Offline:              offline || profile.Network == networkNone,
 				SSH:                  sshEnabled,
@@ -384,6 +492,7 @@ func (a *App) newOnCommand() *cobra.Command {
 			if err := a.ensureSessionRunning(cmd.Context(), cfg, rt, spec, sessionDir); err != nil {
 				return err
 			}
+			unlock()
 
 			if detach || jsonOutput {
 				ports := a.inspectSessionPublishedPorts(cmd.Context(), rt, spec)
@@ -474,6 +583,12 @@ func (a *App) newResumeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, sessionDir, err := store.Get(sessionName)
 			if err != nil {
 				return err
@@ -483,22 +598,30 @@ func (a *App) newResumeCommand() *cobra.Command {
 				return err
 			}
 
-			// Refresh allowlisted auth/config files into <session>/home on resume.
-			if hostHome, homeErr := os.UserHomeDir(); homeErr == nil {
-				if profile, pErr := resolveProfile(cfg, session.Profile); pErr == nil {
-					_, _, _ = prepareSessionHomeAndMounts(
-						profile.Tools,
-						filepath.Join(sessionDir, "home"),
-						session.ContainerHome,
-						hostHome,
-						collectWorkspaceSafeDirs(session),
-					)
-				}
+			// Refresh allowlisted auth/config files into <session>/home on resume,
+			// propagating any failure (e.g., container-planted directory symlinks).
+			hostHome, err := os.UserHomeDir()
+			if err != nil {
+				return fmt.Errorf("resolve host home directory: %w", err)
+			}
+			profile, err := resolveProfile(cfg, session.Profile)
+			if err != nil {
+				return wrapCLIError(ExitUsage, ErrCodeConfigError, err)
+			}
+			if _, _, err := prepareSessionHomeAndMounts(
+				profile.Tools,
+				filepath.Join(sessionDir, "home"),
+				session.ContainerHome,
+				hostHome,
+				collectWorkspaceSafeDirs(session),
+			); err != nil {
+				return fmt.Errorf("refresh session home: %w", err)
 			}
 
 			if err := a.ensureSessionRunning(cmd.Context(), cfg, rt, session, sessionDir); err != nil {
 				return err
 			}
+			unlock()
 			if detach || jsonOutput {
 				ports := a.inspectSessionPublishedPorts(cmd.Context(), rt, session)
 				if jsonOutput {
@@ -534,6 +657,12 @@ func (a *App) newExecCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, sessionDir, err := store.Get(sessionName)
 			if err != nil {
 				return err
@@ -545,6 +674,7 @@ func (a *App) newExecCommand() *cobra.Command {
 			if err := a.ensureSessionRunning(cmd.Context(), cfg, rt, session, sessionDir); err != nil {
 				return err
 			}
+			unlock()
 			return a.execInSession(cmd.Context(), cfg, rt, session, workdir, extraEnv, command)
 		},
 	}
@@ -566,6 +696,12 @@ func (a *App) newStopCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, _, err := store.Get(sessionName)
 			if err != nil {
 				return err
@@ -574,7 +710,7 @@ func (a *App) newStopCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := rt.Remove(cmd.Context(), session.ContainerName); err != nil {
+			if err := removeOwnedSessionContainer(cmd.Context(), rt, session); err != nil {
 				return err
 			}
 			cleanupSessionSSHRelayDir(store.Root(), session)
@@ -672,14 +808,23 @@ func (a *App) newAttachCommand() *cobra.Command {
 		Short: "Attach additional child repositories to a multi-repo session",
 		Long:  "Quiesce the session container if running, ingest additional child repositories via objects-only Git ingestion, and update session.json.",
 		Args:  cobra.MinimumNArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 			sessionName := args[0]
 			requested := parseCommaList(args[1:])
+			if len(requested) == 0 {
+				return newCLIError(ExitUsage, ErrCodeInvalidArgument, "specify at least one repository to attach", nil)
+			}
 
 			cfg, store, err := a.loadConfigAndStore()
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, sessionDir, err := store.Get(sessionName)
 			if err != nil {
 				return err
@@ -691,86 +836,228 @@ func (a *App) newAttachCommand() *cobra.Command {
 			}
 			effectiveBranch := strings.TrimSpace(branch)
 			if effectiveBranch == "" {
-				effectiveBranch = defaultWorkBranch(session.Name)
-			} else if err := validateBranchName(cmd.Context(), effectiveBranch); err != nil {
+				effectiveBranch = defaultSessionBranch(session.Name)
+			}
+			if err := validateBranchName(cmd.Context(), effectiveBranch); err != nil {
 				return err
 			}
 
-			unlock, err := store.LockSession(sessionName)
+			// Step 1: Check runtime availability and inspect container state FIRST.
+			rt, err := a.resolveAvailableRuntime(cmd.Context(), cfg, session)
 			if err != nil {
 				return err
 			}
-			defer unlock()
-
-			// Quiesce running container before mutating workspace to eliminate host-vs-container races.
-			wasRunning := false
-			rt, rtErr := a.resolveSessionRuntime(cmd.Context(), cfg, session)
-			if rtErr == nil && rt.Available(cmd.Context()) == nil {
-				if state, stErr := rt.InspectState(cmd.Context(), session.ContainerName); stErr == nil && state == containerStateRunning {
-					if rmErr := rt.Remove(cmd.Context(), session.ContainerName); rmErr != nil {
-						return rmErr
-					}
-					cleanupSessionSSHRelayDir(store.Root(), session)
-					wasRunning = true
+			initialState, err := rt.InspectState(cmd.Context(), session.ContainerName)
+			if err != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			}
+			if initialState == containerStateRunning || initialState == containerStateStopped {
+				if err := verifyContainerOwnership(cmd.Context(), rt, session); err != nil {
+					return err
 				}
 			}
 
+			// Step 2: Validate ALL requested repo paths and canonical SourcePaths
+			// BEFORE staging, quiescing the container, or publishing any repo.
 			existing := make(map[string]struct{}, len(session.Repos))
 			for _, r := range session.Repos {
 				existing[r.RelPath] = struct{}{}
 			}
-
-			var added []SessionRepo
-			wsDir := filepath.Join(sessionDir, "workspace")
-			reviewDir := filepath.Join(sessionDir, "review")
+			type attachTarget struct {
+				cleanRel     string
+				canonicalSrc string
+			}
+			var targets []attachTarget
+			seenReq := make(map[string]struct{}, len(requested))
 			for _, rawRel := range requested {
-				cleanRel, valErr := validateRelativeRepoPath(session.SourcePath, rawRel)
+				cleanRel, canonicalSrc, valErr := validateRelativeRepoPath(session.SourcePath, rawRel)
 				if valErr != nil {
 					return wrapCLIError(ExitUsage, ErrCodeInvalidArgument, valErr)
 				}
 				if _, dup := existing[cleanRel]; dup {
 					continue
 				}
-				stageRepo, mkErr := os.MkdirTemp(sessionDir, ".stage-attach-*")
-				if mkErr != nil {
-					return mkErr
+				if _, dup := seenReq[cleanRel]; dup {
+					continue
 				}
-				srcRepo := filepath.Join(session.SourcePath, filepath.FromSlash(cleanRel))
+				seenReq[cleanRel] = struct{}{}
+				targets = append(targets, attachTarget{cleanRel: cleanRel, canonicalSrc: canonicalSrc})
+			}
+
+			if len(targets) == 0 {
+				if jsonOutput {
+					return json.NewEncoder(a.out).Encode(map[string]any{
+						"name":     session.Name,
+						"attached": []SessionRepo{},
+						"repos":    session.Repos,
+					})
+				}
+				_, _ = fmt.Fprintf(a.out, "Attached 0 repository(ies) to %s\n", session.Name)
+				return nil
+			}
+
+			// Step 3: Open <session> via *os.Root and stage ALL repos BEFORE quiescing.
+			sessRoot, err := openRealDirRoot(sessionDir, "session directory")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = sessRoot.Close() }()
+
+			stageSuffix, err := randomTempSuffix()
+			if err != nil {
+				return err
+			}
+			stageBaseRel := ".stage-attach-" + stageSuffix
+			if err := sessRoot.Mkdir(stageBaseRel, 0o700); err != nil {
+				return fmt.Errorf("create attach stage directory: %w", err)
+			}
+			defer func() {
+				_ = removeAllInRootWithRetry(sessionDir, stageBaseRel)
+			}()
+			stageReviewRel := path.Join(stageBaseRel, "review")
+			if err := sessRoot.Mkdir(stageReviewRel, 0o700); err != nil {
+				return fmt.Errorf("create attach stage review directory: %w", err)
+			}
+			stageBasePath := filepath.Join(sessionDir, stageBaseRel)
+			stageReviewPath := filepath.Join(stageBasePath, "review")
+
+			type stagedAttach struct {
+				cleanRel     string
+				stageRepoRel string
+				stageRevRel  string
+				dstRepoRel   string
+				dstRevRel    string
+				repo         SessionRepo
+			}
+			staged := make([]stagedAttach, 0, len(targets))
+			for i, target := range targets {
+				stageRepoRel := path.Join(stageBaseRel, fmt.Sprintf("repo-%d", i))
+				stageRepoPath := filepath.Join(stageBasePath, fmt.Sprintf("repo-%d", i))
 				repo, ingestErr := ingestPrivateRepo(cmd.Context(), ingestRepoOptions{
-					SourceRepo: srcRepo,
-					RelPath:    cleanRel,
-					RepoName:   cleanRel,
-					StageRepo:  stageRepo,
-					ReviewDir:  reviewDir,
+					SourceRepo: target.canonicalSrc,
+					RelPath:    target.cleanRel,
+					RepoName:   target.cleanRel,
+					StageRepo:  stageRepoPath,
+					ReviewDir:  stageReviewPath,
 					Branch:     effectiveBranch,
 					BaseRef:    baseRef,
 					CopyEnv:    copyEnv,
 				})
 				if ingestErr != nil {
-					_ = removeAllWithRetry(stageRepo)
 					return wrapCLIError(ExitPrepFailed, ErrCodePrepFailed, ingestErr)
 				}
-				dstRepo := filepath.Join(wsDir, filepath.FromSlash(cleanRel))
-				if err := os.MkdirAll(filepath.Dir(dstRepo), 0o700); err != nil {
-					_ = removeAllWithRetry(stageRepo)
+				staged = append(staged, stagedAttach{
+					cleanRel:     target.cleanRel,
+					stageRepoRel: stageRepoRel,
+					stageRevRel:  path.Join(stageReviewRel, repo.ReviewRepoKey+".git"),
+					dstRepoRel:   path.Join("workspace", target.cleanRel),
+					dstRevRel:    path.Join("review", repo.ReviewRepoKey+".git"),
+					repo:         repo,
+				})
+			}
+
+			// Step 4: Quiesce running container before publishing into workspace,
+			// with transactional rollback and deferred container restart.
+			state, err := rt.InspectState(cmd.Context(), session.ContainerName)
+			if err != nil {
+				return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, err)
+			}
+			wasRunning := false
+			if state == containerStateRunning {
+				if err := verifyContainerOwnership(cmd.Context(), rt, session); err != nil {
 					return err
 				}
-				if err := os.Rename(stageRepo, dstRepo); err != nil {
-					_ = removeAllWithRetry(stageRepo)
-					return fmt.Errorf("publish attached repo %s: %w", cleanRel, err)
+				if rmErr := rt.Remove(cmd.Context(), session.ContainerName); rmErr != nil {
+					return wrapCLIError(ExitRuntimeUnavailable, ErrCodeRuntimeUnavailable, rmErr)
 				}
-				existing[cleanRel] = struct{}{}
-				session.Repos = append(session.Repos, repo)
-				added = append(added, repo)
+				cleanupSessionSSHRelayDir(store.Root(), session)
+				wasRunning = true
+			}
+
+			origSession := session
+			origSession.Repos = slices.Clone(session.Repos)
+			var publishedRepos []string
+			var publishedReviews []string
+			committed := false
+			restarted := false
+			defer func() {
+				if !committed {
+					for i := len(publishedRepos) - 1; i >= 0; i-- {
+						_ = removeAllInRootWithRetry(sessionDir, publishedRepos[i])
+					}
+					for i := len(publishedReviews) - 1; i >= 0; i-- {
+						_ = removeAllInRootWithRetry(sessionDir, publishedReviews[i])
+					}
+				}
+				if wasRunning && !restarted {
+					specToStart := origSession
+					if committed {
+						specToStart = session
+					}
+					if restartErr := a.ensureSessionRunning(cmd.Context(), cfg, rt, specToStart, sessionDir); restartErr != nil {
+						runErr = errors.Join(runErr, fmt.Errorf("restart session container: %w", restartErr))
+					}
+				}
+			}()
+
+			reviewRoot, err := ensureDirInRoot(sessRoot, "review")
+			if err != nil {
+				return fmt.Errorf("prepare session review directory: %w", err)
+			}
+			_ = reviewRoot.Close()
+
+			added := make([]SessionRepo, 0, len(staged))
+			for _, item := range staged {
+				parentRel := path.Dir(item.dstRepoRel)
+				parentRoot, err := ensureDirInRoot(sessRoot, parentRel)
+				if err != nil {
+					return fmt.Errorf("prepare workspace parent %s: %w", parentRel, err)
+				}
+				leafName := path.Base(item.dstRepoRel)
+				_, existErr := parentRoot.Lstat(leafName)
+				_ = parentRoot.Close()
+				if existErr == nil {
+					return newCLIError(
+						ExitConflict,
+						ErrCodeConflict,
+						fmt.Sprintf("cannot attach repo %s: destination %s already exists in session workspace", item.cleanRel, item.dstRepoRel),
+						nil,
+					)
+				}
+				if !errors.Is(existErr, os.ErrNotExist) {
+					return fmt.Errorf("stat destination %s: %w", item.dstRepoRel, existErr)
+				}
+
+				if err := sessRoot.Rename(item.stageRepoRel, item.dstRepoRel); err != nil {
+					return fmt.Errorf("publish attached repo %s: %w", item.cleanRel, err)
+				}
+				publishedRepos = append(publishedRepos, item.dstRepoRel)
+
+				if _, revExistErr := sessRoot.Lstat(item.dstRevRel); revExistErr == nil {
+					if err := removeAllInRootWithRetry(sessionDir, item.dstRevRel); err != nil {
+						return fmt.Errorf("replace stale review repo %s: %w", item.dstRevRel, err)
+					}
+				}
+				if err := sessRoot.Rename(item.stageRevRel, item.dstRevRel); err != nil {
+					return fmt.Errorf("publish review repo %s: %w", item.cleanRel, err)
+				}
+				publishedReviews = append(publishedReviews, item.dstRevRel)
+
+				session.Repos = append(session.Repos, item.repo)
+				added = append(added, item.repo)
 			}
 
 			if err := store.Save(session); err != nil {
 				return err
 			}
-			if wasRunning && rt != nil {
+			committed = true
+
+			if wasRunning {
 				if err := a.ensureSessionRunning(cmd.Context(), cfg, rt, session, sessionDir); err != nil {
+					restarted = true
 					return err
 				}
+				restarted = true
 			}
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(map[string]any{
@@ -805,17 +1092,46 @@ func (a *App) newRemoveCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := store.LockSessionName(sessionName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
 			session, _, err := store.Get(sessionName)
 			if err != nil {
 				return err
 			}
-			if rt, rtErr := a.resolveSessionRuntime(cmd.Context(), cfg, session); rtErr == nil && rt.Available(cmd.Context()) == nil {
-				_ = rt.Remove(cmd.Context(), session.ContainerName)
+			expectedSessionID := session.SessionID
+
+			// Fail closed with ExitRuntimeUnavailable (5) if runtime is unavailable
+			// or container removal fails — never archive or purge while container
+			// removal failed.
+			rt, err := a.resolveAvailableRuntime(cmd.Context(), cfg, session)
+			if err != nil {
+				return err
+			}
+			if err := removeOwnedSessionContainer(cmd.Context(), rt, session); err != nil {
+				return err
 			}
 			cleanupSessionSSHRelayDir(store.Root(), session)
 
+			// Re-verify SessionID before archiving/purging in case state changed out-of-band.
+			current, _, err := store.Get(sessionName)
+			if err != nil {
+				return err
+			}
+			if current.SessionID != expectedSessionID {
+				return newCLIError(
+					ExitConflict,
+					ErrCodeConflict,
+					fmt.Sprintf("session %q changed concurrently (session id mismatch)", sessionName),
+					errSessionConflict,
+				)
+			}
+
 			if purge {
-				if err := store.PurgeActive(sessionName); err != nil {
+				if err := store.PurgeActiveWithID(sessionName, expectedSessionID); err != nil {
 					return err
 				}
 				if jsonOutput {
@@ -825,7 +1141,7 @@ func (a *App) newRemoveCommand() *cobra.Command {
 				return nil
 			}
 
-			archived, _, err := store.Archive(sessionName)
+			archived, _, err := store.ArchiveWithID(sessionName, expectedSessionID)
 			if err != nil {
 				return err
 			}
@@ -859,13 +1175,24 @@ func (a *App) newRestoreCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			spec, _, err := store.Restore(archivedID, newName)
+			targetName, err := store.PeekArchivedTargetName(archivedID, newName)
+			if err != nil {
+				return err
+			}
+			unlock, err := store.LockSessionName(targetName)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+
+			spec, _, err := store.Restore(archivedID, targetName)
 			if err != nil {
 				return err
 			}
 			if jsonOutput {
 				return json.NewEncoder(a.out).Encode(map[string]any{
 					"name":        spec.Name,
+					"session_id":  spec.SessionID,
 					"restored_id": archivedID,
 				})
 			}

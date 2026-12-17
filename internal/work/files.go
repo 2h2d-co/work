@@ -337,7 +337,7 @@ func readDirInRoot(root *os.Root) ([]os.DirEntry, error) {
 	return dir.ReadDir(-1)
 }
 
-func checkDestRegularInRoot(root *os.Root, name string) error {
+func checkDestReplaceableInRoot(root *os.Root, name string) error {
 	if err := validateRootEntryName(name); err != nil {
 		return err
 	}
@@ -348,8 +348,11 @@ func checkDestRegularInRoot(root *os.Root, name string) error {
 	if err != nil {
 		return err
 	}
+	// A leaf symlink is safe to replace atomically via temp-file + root.Rename,
+	// because renameat unlinks the symlink entry without ever following its target.
+	// Intermediate directory symlinks are rejected earlier by ensureDirInRoot.
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("destination %q must not be a symlink", name)
+		return nil
 	}
 	if info.IsDir() {
 		return fmt.Errorf("destination %q is a directory", name)
@@ -358,7 +361,7 @@ func checkDestRegularInRoot(root *os.Root, name string) error {
 }
 
 func atomicWritePrivateFileInRoot(root *os.Root, name string, data []byte) (err error) {
-	if err := checkDestRegularInRoot(root, name); err != nil {
+	if err := checkDestReplaceableInRoot(root, name); err != nil {
 		return err
 	}
 	suffix, err := randomTempSuffix()
@@ -394,7 +397,7 @@ func atomicWritePrivateFileInRoot(root *os.Root, name string, data []byte) (err 
 }
 
 func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
-	if err := checkDestRegularInRoot(dstRoot, dstName); err != nil {
+	if err := checkDestReplaceableInRoot(dstRoot, dstName); err != nil {
 		return err
 	}
 	in, err := os.Open(filepath.Clean(srcPath))
@@ -416,6 +419,42 @@ func copyFileToRoot(srcPath string, dstRoot *os.Root, dstName string, perm os.Fi
 	if perm == 0 {
 		perm = 0o600
 	}
+	return writeReaderAtomicallyToRoot(in, dstRoot, dstName, perm)
+}
+
+func copyFileBetweenRoots(srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
+	if err := validateRootEntryName(srcName); err != nil {
+		return err
+	}
+	if err := checkDestReplaceableInRoot(dstRoot, dstName); err != nil {
+		return err
+	}
+	in, err := srcRoot.OpenFile(srcName, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	inInfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !inInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", srcName)
+	}
+	if perm == 0 {
+		perm = inInfo.Mode().Perm()
+	}
+	if perm == 0 {
+		perm = 0o600
+	}
+	return writeReaderAtomicallyToRoot(in, dstRoot, dstName, perm)
+}
+
+func writeReaderAtomicallyToRoot(in io.Reader, dstRoot *os.Root, dstName string, perm os.FileMode) (err error) {
 	suffix, err := randomTempSuffix()
 	if err != nil {
 		return err

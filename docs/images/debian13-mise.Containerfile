@@ -111,4 +111,6 @@ RUN --mount=type=secret,id=github_token \
 
 WORKDIR /home/work
 
+USER 1000:1000
+
 CMD ["/bin/bash", "-l"]

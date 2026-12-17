@@ -4,10 +4,10 @@
 
 ### Added
 
-- Add pure-Go (`CGO_ENABLED=0`) filesystem-native session store under `<state.root>/sessions/<name>/` (`session.json`, `workspace/`, `home/`, `review/`) with host-private `.stage-*` atomic publication and advisory `flock` locking.
+- Add pure-Go (`CGO_ENABLED=0`) filesystem-native session store under `<state.root>/sessions/<name>/` (`session.json` with 128-bit `session_id`, `workspace/`, `home/`, `review/`) with host-private `.stage-*` atomic publication, store-level per-session advisory `flock` locking (`<state.root>/locks/<name>.lock`), and container ownership labels (`work.session.id`, `work.session.name`, `work.state.root`).
 - Add reversible session archiving: `work rm` archives sessions via atomic rename to `<state.root>/archive/<name>.<utc-ns>/` (releasing the session name immediately), paired with `work list --archived`, `work restore <archived-id> [--name NEW_NAME]`, `work purge [ARCHIVED_ID | --all-archived]`, `work rm --purge`, and `work prune --archived-older-than DURATION`.
 - Add whole-tree CoW `work fork SOURCE NEW_NAME [--stop] [-d] [--json]` (APFS `clonefile` / Linux `FICLONE`) with `.git/index.lock` guard as the warm-session workflow.
-- Add `--force` to `work fetch` for intentional non-fast-forward updates and stream verified bundles from the airgapped exporter through the host-private bare review repository into the recorded pinned branch `work/<session>` (or explicit `--branch`).
+- Add `--force` to `work fetch` for intentional non-fast-forward updates, streaming verified bundles from the airgapped exporter through the host-private bare review repository via pure Git plumbing into the recorded pinned branch `work/<session>` (or explicit `--branch`), warning when uncommitted worktree changes exist, and separating committed (`base..HEAD`) from uncommitted (`HEAD..worktree`) sections in `work diff`.
 - Add verbatim remote SSH forwarding (`--host <ssh-host|alias>`) via `--argv64 <base64-json>`, preserving arbitrary arguments identically across `sh`, `bash`, `zsh`, `fish`, and `tcsh`.
 - Add host-only `[workspaces.<alias>]` workspace configuration in `~/.config/work/config.toml` (matching by alias or canonical path, including `trust_mise` opt-in and intersected `env_passthrough`).
 
@@ -15,7 +15,7 @@
 
 - **Breaking (`v0.5.x` → `v0.6.0` hard reset & upgrade notes):**
   - Replaced SQLite (`work.db`) and CGO with a pure-Go (`CGO_ENABLED=0`) filesystem-native session store (`<state.root>/sessions/` and `<state.root>/archive/`). Finish or remove pre-`v0.6.0` sessions and remove `<state.root>/work.db` (plus `-wal`/`-shm` sidecars) before upgrading.
-  - Replaced repo-local `work.toml` and `work trust` / `work untrust` with host-only `[workspaces.<alias>]` entries in `~/.config/work/config.toml`.
+  - Replaced repo-local `work.toml` and `work trust` / `work untrust` with host-only `[workspaces.<alias>]` entries in `~/.config/work/config.toml` (and removed unused `[workspaces.<alias>] host`).
   - Replaced `work snapshot`, `deps.go` dependency caching, `work events`, `--all-hosts`, `--plan`, `--progress`, `--status-fd`, `--lease`, `--kill-on-exit`, and `--client-protocol` with warm-session `work fork`, stateless 2-state containers, and `--argv64` remote forwarding.
   - `work rm` archives sessions by default instead of permanently deleting them; use `work rm --purge` or `work purge` to delete permanently.
   - `env_passthrough` now passes only variables requested in `[workspaces.<alias>].env_passthrough` intersected with global `[container].env_passthrough` (always empty in `restricted` and `review`).
@@ -35,7 +35,7 @@
   1. `validateWritableMountRule` refuses (`ExitPolicyRefused = 7`) any writable container mount outside canonical `state.root`.
   2. Host-only `config.toml` policy, default `MISE_IGNORED_CONFIG_PATHS=<container_project_path>`, reserved env key rejection everywhere (including `work exec -e`), name-only `-e KEY` CLI argv flags (`splitEnvForCLI`), and Docker `--security-opt no-new-privileges`, `--cap-drop=ALL`, and `--pids-limit`.
   3. Objects-only private Git ingestion rejecting `gitdir:` pointer files, symlinked `.git`, bare repos, and `.git` subdirectories, paired with unconditional host Git hardening (`GIT_NO_LAZY_FETCH=1`, `GIT_PROTOCOL_FROM_USER=0`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C`, `-c diff.external=`, `-c protocol.allow=never`, and `GIT_CONFIG_COUNT` neutralization of `hook.*` including Git 2.56+ `[hook "x=y"]`, `filter.*`, `diff.*`, and `merge.*.driver`).
-  4. Airgapped read-only bundle exporter (`--network none --read-only --cap-drop=ALL`, `/work:ro`, `noexec,nosuid,nodev` `/tmp`) verified on the host with `fetch.fsckObjects=true` into a host-private bare review repo, defeating `assume-unchanged`, `filter.clean`, `refs/replace`, and `.git/info/exclude` spoofing.
+  4. Airgapped read-only bundle exporter (`--network none --read-only --cap-drop=ALL`, Linux `--user <uid>:<gid>` matching `0700` workspaces, `USER 1000:1000` base image, `/work:ro`, `noexec,nosuid,nodev` `/tmp`) verified on the host with `fetch.fsckObjects=true` into a host-private bare review repo, defeating `assume-unchanged`, `filter.clean`, `refs/replace`, and `.git/info/exclude` spoofing, plus strictly in-root Linux SSH agent relays (`<state.root>/r/<8hex>/s-<8hex>`).
   5. Hardened release archive verification rejecting symlinks, hardlinks, duplicates, special files, and unexpected file modes across macOS and Linux.
 
 ## [0.5.2] - 2026-12-14

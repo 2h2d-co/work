@@ -91,6 +91,11 @@ func (a *App) runInit(
 	if err != nil {
 		return err
 	}
+	absCfgPath, err := filepath.Abs(cfgPath)
+	if err != nil {
+		return fmt.Errorf("resolve config path %s: %w", cfgPath, err)
+	}
+	cfgPath = absCfgPath
 	exists, err := fileExists(cfgPath)
 	if err != nil {
 		return fmt.Errorf("stat config %s: %w", cfgPath, err)
