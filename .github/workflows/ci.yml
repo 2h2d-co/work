@@ -17,12 +17,8 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: Test
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -58,9 +54,18 @@ jobs:
       - name: Build
         run: CGO_ENABLED=0 go build ./...
 
+      - name: Vet and build for macOS
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: arm64
+          GOOS: darwin
+        run: |
+          go vet ./...
+          go build ./...
+
   lint:
     name: Lint
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository

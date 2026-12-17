@@ -74,7 +74,7 @@ TZ=UTC touch -t 197001010000 \
 	"$stage/docs/images/debian13-mise.Containerfile" \
 	"$stage/work"
 
-if [[ $goos == darwin ]]; then
+if [[ $(uname -s) == Darwin ]]; then
 	(
 		cd "$stage"
 		COPYFILE_DISABLE=1 /usr/bin/tar \
