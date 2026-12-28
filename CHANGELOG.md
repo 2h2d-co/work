@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.6.1] - 2026-12-28
+
 ### Security
 
 - Build the default `debian13-mise` image with mise 2026.12.20 instead of 2026.12.1. It fixes GHSA-88vw-p7pp-r9v8 (an untrusted project config could run an unpublished commit of a tool installed from Git) and GHSA-6mpx-394w-6p3x (a revoked Node.js release key was still trusted). Run `work image build` after upgrading, because existing images keep the old mise.
