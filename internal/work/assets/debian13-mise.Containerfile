@@ -1,6 +1,6 @@
 FROM debian:13-slim
 
-ARG MISE_VERSION=2026.12.1
+ARG MISE_VERSION=2026.12.20
 ARG TARGETARCH
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
